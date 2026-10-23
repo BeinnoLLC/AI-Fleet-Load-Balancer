@@ -1,0 +1,12 @@
+[Unit]
+Description=LAN proxy for the local Ollama daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/workspace/openjev-ollama/.venv/bin/python %h/workspace/openjev-ollama/fleet/ollama-proxy.py
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

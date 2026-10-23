@@ -1,4 +1,5 @@
 [
   {"name": "raider", "url": "http://192.168.1.11:11434"},
-  {"name": "hermes", "url": "http://192.168.1.12:11434"}
+  {"name": "hermes", "url": "http://192.168.1.12:11434"},
+  {"name": "sonic", "url": "http://192.168.1.83:11435", "ssh": "eslam@192.168.1.83", "role": "ollama"}
 ]
