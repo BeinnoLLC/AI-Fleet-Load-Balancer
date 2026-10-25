@@ -1,0 +1,15 @@
+name: video-creation-hermes
+description: "Hermes orchestrator bot for ComfyUI video generation"
+delegation:
+  primary: anthropic/claude-opus-5-5
+  enabled: true
+  max_spawn_depth: 2
+  max_concurrent_children: 4
+router:
+  default_provider: opencode-go
+  default_model: glm-5.3-flash
+env:
+  COMFYUI_URL: "http://127.0.0.1:8188"
+  COMFYUI_DEFAULT_MODEL: "minimax_h3"
+commands:
+  start: "hermes-orchestrate video-creation-hermes"

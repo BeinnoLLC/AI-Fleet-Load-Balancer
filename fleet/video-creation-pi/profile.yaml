@@ -1,0 +1,10 @@
+name: video-creation-pi
+description: "PI worker bot for executing ComfyUI video workflows"
+delegation:
+  primary: opencode-go/glm-5.3
+  enabled: false
+env:
+  COMFYUI_URL: "http://127.0.0.1:8188"
+  COMFYUI_OUTPUT_DIR: "/home/hazemhagrass/.hermes/cache/scratch/comfy-workflows/output"
+commands:
+  start: "bash $HOME/workspace/openjev-ollama/fleet/video-bot/pi-video-worker.sh"
