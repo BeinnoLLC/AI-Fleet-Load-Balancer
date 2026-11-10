@@ -1193,7 +1193,14 @@ def _build_app() -> FastAPI:
         msg = d.get("message") or {}
         out_msg: dict = {"role": msg.get("role", "assistant"),
                          "content": _oai_text(msg.get("content"))}
+        # Real ollama /v1 (verified 2026-11-10 against hermes's daemon):
+        # native message.thinking is surfaced as message/delta .reasoning.
+        th = msg.get("thinking")
+        if isinstance(th, str) and th:
+            out_msg["reasoning"] = th
         finish = "stop"
+        if d.get("done_reason") == "length":
+            finish = "length"   # num_predict truncation must not report "stop"
         tcs = msg.get("tool_calls")
         if isinstance(tcs, list) and tcs:
             oai = []
@@ -1209,6 +1216,7 @@ def _build_app() -> FastAPI:
             finish = "tool_calls"
         pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
         return {"id": rid, "object": "chat.completion", "created": created, "model": model,
+                "system_fingerprint": "fp_ollama",
                 "choices": [{"index": 0, "message": out_msg, "finish_reason": finish}],
                 "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
 
@@ -1229,7 +1237,7 @@ def _build_app() -> FastAPI:
 
         def sse(delta: dict, fr=None, usage=None) -> bytes:
             d = {"id": rid, "object": "chat.completion.chunk", "created": created,
-                 "model": model,
+                 "model": model, "system_fingerprint": "fp_ollama",
                  "choices": [{"index": 0, "delta": delta, "finish_reason": fr}]}
             if usage is not None:
                 d["usage"] = usage
@@ -1262,6 +1270,26 @@ def _build_app() -> FastAPI:
                 except ValueError:
                     continue
                 msg = d.get("message") or {}
+                delta: dict = {}
+                role_seen = False
+                # Real ollama /v1 shape (verified against hermes's daemon):
+                # reasoning chunks stream as {"content": "", "reasoning": t};
+                # content chunks stream as {"content": t}; the first frame
+                # carries the role alongside.
+                th = msg.get("thinking")
+                if isinstance(th, str) and th:
+                    # Real ollama reasoning frames carry content:"" alongside.
+                    mc = msg.get("content")
+                    delta = {"reasoning": th, "content": mc if isinstance(mc, str) else ""}
+                    role_seen = True
+                elif msg.get("content"):
+                    delta["content"] = msg["content"]
+                    role_seen = True
+                if delta:
+                    if not role_sent and role_seen:
+                        delta = {"role": msg.get("role") or "assistant", **delta}
+                        role_sent = True
+                    out.append(sse(delta))
                 if msg.get("tool_calls"):
                     tcs = []
                     for i, tc in enumerate(msg["tool_calls"]):
@@ -1273,14 +1301,13 @@ def _build_app() -> FastAPI:
                                     "function": {"name": fn.get("name", ""), "arguments": args}})
                     out.append(sse({"tool_calls": tcs}))
                     finish = "tool_calls"
-                elif msg.get("content"):
-                    delta = {"content": msg["content"]}
-                    if not role_sent:
-                        delta = {"role": msg.get("role") or "assistant", "content": msg["content"]}
-                        role_sent = True
-                    out.append(sse(delta))
                 if d.get("done"):
                     pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
+                    # Real ollama maps native done_reason to the OpenAI finish
+                    # reason: num_predict truncation reports "length", not
+                    # "stop"; a tool-call turn keeps "tool_calls".
+                    if d.get("done_reason") == "length" and finish != "tool_calls":
+                        finish = "length"
                     usage = None
                     if pt or ct:
                         usage = {"prompt_tokens": pt, "completion_tokens": ct,
