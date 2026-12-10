@@ -102,6 +102,26 @@ DEFAULT_QUESTIONS = {
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailer"}
 
+# --- /api/tags snapshot ---------------------------------------------------- #
+# Real Ollama re-parses GGUF metadata for every model on this endpoint; on a
+# FUSE-backed model store that takes tens of seconds and health pollers can
+# pile hundreds of concurrent requests onto the daemon.  Serve a short-lived
+# last-known-good snapshot and bound each upstream attempt instead.
+_TAGS_CACHE = {"models": [], "ts": 0.0}
+_TAGS_TTL = max(1.0, float(os.environ.get("OLLAMA_TAGS_CACHE_TTL", "10")))
+_TAGS_TIMEOUT = max(1.0, float(os.environ.get("OLLAMA_TAGS_TIMEOUT", "6")))
+_TAGS_SEED_TIMEOUT = max(_TAGS_TIMEOUT, float(os.environ.get("OLLAMA_TAGS_SEED_TIMEOUT", "180")))
+_TAGS_LOCK = asyncio.Lock()
+_TAGS_SEED_FILE = Path(__file__).resolve().parent / "ollama_tags_cache.json"
+try:
+    if _TAGS_SEED_FILE.exists():
+        _seed_models = (json.loads(_TAGS_SEED_FILE.read_text()).get("models") or [])
+        if _seed_models:
+            _TAGS_CACHE["models"] = _seed_models
+            _TAGS_CACHE["ts"] = time.monotonic()  # serve seed before first refresh
+except Exception:
+    pass
+
 
 def _load_questions() -> dict:
     raw = os.environ.get("JEV_DEFAULT_QUESTIONS")
@@ -170,6 +190,95 @@ def _queue_key(target, hosts):
     if target == UPSTREAM:
         return next((h["url"] for h in hosts if h.get("is_self")), target)
     return target
+
+
+_PROXY_CAP: list[int] = []
+
+
+def _proxy_cap() -> int:
+    """How many proxied inferences this host may run at once.
+
+    JEV_PROXY_CONCURRENCY overrides (0 disables admission control). The default
+    follows the VRAM actually present, so a 16 GB laptop GPU stops accepting
+    four 30B requests at once while a 2x24 GB box still keeps four slots.
+    """
+    if _PROXY_CAP:
+        return _PROXY_CAP[0]
+    cap = -1
+    raw = (os.environ.get("JEV_PROXY_CONCURRENCY") or "").strip()
+    if raw:
+        try:
+            cap = max(0, int(raw))
+        except ValueError:
+            cap = -1
+    if cap < 0:
+        total_mb = 0
+        try:
+            import subprocess
+            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total",
+                                  "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            total_mb = sum(int(x) for x in out.split() if x.strip().isdigit())
+        except Exception:
+            total_mb = 0
+        cap = 4 if total_mb >= 40000 else 3 if total_mb >= 20000 else 2
+    _PROXY_CAP.append(cap)
+    return cap
+
+
+def _proxy_queue_wait() -> float:
+    """Seconds a request may wait for a free slot before being shed (0 = no wait)."""
+    try:
+        return max(0.0, float(os.environ.get("JEV_QUEUE_MAX_WAIT", "20")))
+    except ValueError:
+        return 20.0
+
+
+def _proxy_busy_retry_after() -> int:
+    """Retry-After seconds advertised when the proxy sheds due to full capacity."""
+    try:
+        val = int(os.environ.get("JEV_BUSY_RETRY_AFTER", str(int(_proxy_queue_wait()))))
+        return max(1, val)
+    except ValueError:
+        return 20
+
+
+def _proxy_lease_retry_after() -> int:
+    """Retry-After seconds advertised when the GPU is reserved for a render lease."""
+    try:
+        val = int(os.environ.get("JEV_LEASE_RETRY_AFTER", "60"))
+        return max(1, val)
+    except ValueError:
+        return 60
+
+
+def _proxy_read_timeout() -> float:
+    """Max seconds to wait for the next byte from an inference upstream.
+
+    The shared httpx client has a 600 s timeout; a wedged daemon must not hold
+    an admission slot for ten minutes. Applied to the proxied send() and to
+    each upstream read below. Render relay keeps the client's long timeout.
+    """
+    try:
+        return max(1.0, float(os.environ.get("JEV_PROXY_READ_TIMEOUT", "120")))
+    except ValueError:
+        return 120.0
+
+
+async def _poll_client_disconnect(request: Request) -> None:
+    """Complete only when the client has gone away.
+
+    Racing this against the upstream read is what releases the slot when a
+    client aborts before the front has written a byte (Starlette then never
+    sees a send failure, so the async generator is never closed on its own).
+    """
+    while True:
+        try:
+            if await request.is_disconnected():
+                return
+        except Exception:
+            pass  # a broken receive channel must not stop us polling
+        await asyncio.sleep(0.25)
 
 
 def _warm_host(model, hosts, counts, affinity, now):
@@ -440,12 +549,24 @@ def _build_app() -> FastAPI:
     # ------------------------- model discovery ------------------------- #
     @app.get("/api/tags")
     async def tags():
-        try:
-            r = await state["client"].get(f"{UPSTREAM}/api/tags")
-            data = r.json()
-        except Exception:
-            data = {"models": []}
-        models = data.get("models") or []
+        # Keep a snapshot so a slow/500ing upstream cannot stall health checks.
+        now = time.monotonic()
+        if now - _TAGS_CACHE["ts"] >= _TAGS_TTL:
+            async with _TAGS_LOCK:
+                if time.monotonic() - _TAGS_CACHE["ts"] >= _TAGS_TTL:
+                    timeout = _TAGS_TIMEOUT if _TAGS_CACHE["models"] else _TAGS_SEED_TIMEOUT
+                    try:
+                        r = await state["client"].get(
+                            f"{UPSTREAM}/api/tags", timeout=timeout)
+                        r.raise_for_status()
+                        fresh = (r.json() or {}).get("models") or []
+                        if fresh:
+                            _TAGS_CACHE["models"] = fresh
+                    except Exception:
+                        pass  # keep the last-known-good snapshot
+                    _TAGS_CACHE["ts"] = time.monotonic()
+        data = {"models": list(_TAGS_CACHE["models"])}
+        models = data["models"]
         if not any((m.get("name") or m.get("model")) == STRATA_TAG for m in models):
             models.append({
                 "name": STRATA_TAG,
@@ -1029,25 +1150,21 @@ def _build_app() -> FastAPI:
             # table doesn't fill with one identical row per request.
             return False
         detail = ""
-        for attempt in (1, 2):
-            try:
-                r = await state["client"].post(f"{target}/api/create", timeout=180, json=body)
-                if r.status_code < 300:
-                    return True
-                raw = r.text or ""
-                detail = f"HTTP {r.status_code} {raw[:120]}".strip()
-            except Exception as e:
-                raw = f"{type(e).__name__}: {e}"
-                detail = raw
-            if await _variant_exists(target, variant):
+        # A create on a slow/FUSE-backed store can occupy the daemon for many
+        # minutes. Fail fast and remember ANY failure: retrying two 180 s
+        # creates on every request is what wedged the daemon (t_e9d04992).
+        try:
+            r = await state["client"].post(f"{target}/api/create", timeout=12, json=body)
+            if r.status_code < 300:
                 return True
-            # A read-only / full model store will never accept a variant: remember
-            # it and stop paying two failed creates on every single request.
-            if "read-only file system" in raw or "no space left" in raw:
-                _ctx_pin_blocked[target] = detail
-                break
-            if attempt == 1:
-                await asyncio.sleep(1.5)
+            raw = r.text or ""
+            detail = f"HTTP {r.status_code} {raw[:120]}".strip()
+        except Exception as e:
+            raw = f"{type(e).__name__}: {e}"
+            detail = raw
+        if await _variant_exists(target, variant):
+            return True
+        _ctx_pin_blocked[target] = detail or "variant create failed"
         events.log("routing", chosen_upstream=target, model=model,
                    why=f"num_ctx {n} variant create failed ({detail}); serving default window")
         return False
@@ -1071,6 +1188,12 @@ def _build_app() -> FastAPI:
         opts: dict = raw_opts if isinstance(raw_opts, dict) else {}
         raw_n = opts.get("num_ctx")
         is_v1 = path.startswith("/v1/")
+        if not is_v1:
+            # Native /api/chat|generate already honour options.num_ctx. Never
+            # issue metadata discovery just to inject a default window: on a
+            # slow FUSE-backed model store /api/show and /api/tags take minutes
+            # and wedge the daemon behind them (t_e9d04992).
+            return None
         num_ctx_hint = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else None
         if num_ctx_hint is not None:
             n = min(1 << (num_ctx_hint - 1).bit_length(), 262144) if num_ctx_hint > 0 else 0
@@ -1080,6 +1203,12 @@ def _build_app() -> FastAPI:
                 return None  # deliberate stub window, honour it
         else:
             n = NUM_CTX_MIN
+        if is_v1 and target in _ctx_pin_blocked:
+            # Metadata discovery is as slow as create on this store. Serve the
+            # OpenAI shape natively at the requested window instead.
+            suffix = f"-ctx{(n // 1024)}k"
+            base = model[: -len(suffix)] if model.endswith(suffix) else model
+            return {"v1_native": n, "model": base}
         kv_tok, weights = await _kv_stats(model, target)
         fitted = _fit_num_ctx(n, kv_tok, weights, target)
         if fitted is None:
@@ -1371,7 +1500,7 @@ def _build_app() -> FastAPI:
                        f"{'forwarded by a peer' if from_peer else 'no peer can take it'}); refusing instead of loading a model here")
                 events.log("routing", chosen_upstream="refused", why=why, model=model, client=client)
                 return JSONResponse({"error": "this host's GPU is reserved for a render; retry later or use another provider",
-                                     "lease_until": lease.get("until")}, status_code=503, headers={"Retry-After": "60"})
+                                     "lease_until": lease.get("until")}, status_code=503, headers={"Retry-After": str(_proxy_lease_retry_after())})
         if routed and with_suppress:
             patch = await _num_ctx_variant(path, with_suppress, target)
             v1_native = None
@@ -1404,15 +1533,71 @@ def _build_app() -> FastAPI:
         queue_target = _queue_key(target, gpu.snapshot()) if gpu is not None else target
         upstream_path = "/api/chat" if v1_native is not None else path
         url = f"{target}{upstream_path}"
+        # Per-request timeout belongs on build_request(): httpx >=0.20 stores
+        # it in request.extensions and send() deliberately has no timeout kwarg.
+        # The shared client keeps its 600 s timeout for non-inference traffic.
         req = state["client"].build_request(
             request.method, url, headers=headers, content=body,
             params=dict(request.query_params),
+            timeout=httpx.Timeout(_proxy_read_timeout(), connect=5.0),
         )
         if routed and gpu is not None:
-            gpu.begin_request(queue_target)
+            # ---- admission control ------------------------------------------
+            # Bound concurrent inference per upstream so a burst of large-prompt
+            # requests waits a SHORT, bounded time at the front and then gets a
+            # fast honest 503. Without this the daemon's OLLAMA_NUM_PARALLEL
+            # slots serialise them for minutes, every client hits its own 60 s
+            # timeout, retries, and the queue never drains (observed: 26k-token
+            # prefills stacked 4 deep on one 16 GB GPU => 350-430 s replies).
+            cap = _proxy_cap()
+            if cap > 0:
+                wait_s = _proxy_queue_wait()
+                deadline = time.monotonic() + wait_s
+                while gpu.inflight_counts().get(queue_target, 0) >= cap:
+                    if time.monotonic() >= deadline:
+                        events.log("routing", chosen_upstream="shed", model=model,
+                                   client=(request.client.host if request.client else None),
+                                   why=(f"{queue_target} at capacity {cap} for {wait_s:.0f}s "
+                                        f"— shedding instead of queueing past the client's timeout"))
+                        ra = _proxy_busy_retry_after()
+                        return JSONResponse(
+                            {"error": (f"fleet busy: {cap} request(s) already running on "
+                                       f"this host; retry shortly"),
+                             "retry_after": ra},
+                            status_code=503, headers={"Retry-After": str(ra)})
+                    await asyncio.sleep(0.25)
+            slot_token = gpu.begin_request(queue_target)
+        else:
+            slot_token = None
         status = None
+        send_watch = None
         try:
-            resp = await state["client"].send(req, stream=True)
+            # A client may abort while the upstream is still producing headers
+            # (cold model load can take minutes). The streaming watcher below
+            # starts only after send() returns, so race send() itself here —
+            # otherwise the slot booked above leaks until the read timeout.
+            send_task = asyncio.ensure_future(state["client"].send(req, stream=True))
+            send_watch = asyncio.ensure_future(_poll_client_disconnect(request))
+            try:
+                await asyncio.wait({send_task, send_watch},
+                                   return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                send_task.cancel()
+                raise
+            if send_watch.done() and not send_task.done():
+                # Client gone before headers: abandon the upstream call and
+                # release our admission slot immediately.
+                send_task.cancel()
+                if routed and gpu is not None:
+                    gpu.end_request(queue_target, slot_token)
+                events.log("error", path=path, model=model, stream=stream,
+                           client=request.client.host if request.client else None,
+                           chosen_upstream=target, status=499,
+                           why="client disconnected during upstream send — slot released",
+                           duration_ms=round((time.monotonic() - t0) * 1000, 1))
+                return Response(status_code=499)
+            send_watch.cancel()
+            resp = send_task.result()
             status = resp.status_code
             if routed and gpu is not None and status >= 500:
                 # Mark the host sick: an upstream 5xx (e.g. ollama failed to
@@ -1436,8 +1621,48 @@ def _build_app() -> FastAPI:
                 first_ts = None
                 body_bytes = 0
                 tail = b""
+                err_why = None
+                upstream_iter = resp.aiter_raw()
+                watch_task = asyncio.ensure_future(_poll_client_disconnect(request))
+                chunk_task = None
                 try:
-                    async for chunk in resp.aiter_raw():
+                    while True:
+                        chunk_task = asyncio.ensure_future(upstream_iter.__anext__())
+                        try:
+                            done, _ = await asyncio.wait(
+                                {chunk_task, watch_task},
+                                timeout=_proxy_read_timeout(),
+                                return_when=asyncio.FIRST_COMPLETED)
+                        except BaseException:
+                            chunk_task.cancel()
+                            raise
+                        if watch_task in done:
+                            # The client aborted before we wrote a byte to it:
+                            # Starlette sees no send failure, so without this
+                            # watcher the generator would sit on the upstream
+                            # read (600 s client timeout) holding the slot.
+                            chunk_task.cancel()
+                            err_why = "client disconnected - upstream stream abandoned"
+                            break
+                        if chunk_task not in done:
+                            # Upstream has not produced a byte within the read
+                            # timeout: stop holding an admission slot for it.
+                            chunk_task.cancel()
+                            if routed and gpu is not None:
+                                gpu.note_upstream_fail(queue_target)
+                            err_why = (f"upstream read timeout after "
+                                       f"{_proxy_read_timeout():g}s - abandoning stream")
+                            break
+                        try:
+                            chunk = chunk_task.result()
+                        except asyncio.CancelledError:
+                            raise
+                        except StopAsyncIteration:
+                            completed = True
+                            break
+                        except BaseException as _sx:
+                            err_why = f"upstream stream failed: {type(_sx).__name__}: {_sx}"
+                            break
                         if first_ts is None:  # first chunk: link+sched latency
                             first_ts = time.monotonic()
                         body_bytes += len(chunk)
@@ -1450,13 +1675,16 @@ def _build_app() -> FastAPI:
                                 yield piece
                         else:
                             yield chunk
-                    completed = True
-                    if conv is not None:
+                    if completed and conv is not None:
                         for piece in conv(b"", flush=True):
                             yield piece
                 finally:
+                    if not watch_task.done():
+                        watch_task.cancel()
+                    if chunk_task is not None and not chunk_task.done():
+                        chunk_task.cancel()
                     if routed and gpu is not None:
-                        gpu.end_request(queue_target)
+                        gpu.end_request(queue_target, slot_token)
                         if completed:
                             # Feed the smart router: measure first-byte latency
                             # and generation speed from the response.
@@ -1482,18 +1710,21 @@ def _build_app() -> FastAPI:
                         elif (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                             state["model_affinity"].pop(model, None)
                     if routed:
+                        extra = {"why": err_why} if err_why else {}
                         events.log("request" if completed else "error", path=path, model=model, stream=stream,
                                    client=request.client.host if request.client else None,
                                    chosen_upstream=target, status=status,
-                                   duration_ms=round((time.monotonic() - t0) * 1000, 1))
+                                   duration_ms=round((time.monotonic() - t0) * 1000, 1), **extra)
                     await resp.aclose()
             return StreamingResponse(_iter_with_release(), status_code=resp.status_code,
                                      headers=fwd, media_type=media_type_out)
         except httpx.TimeoutException as _tex:
+            if send_watch is not None and not send_watch.done():
+                send_watch.cancel()
             # Upstream never responded in time (send-phase timeout — nothing
             # was streamed yet). Clean 502 instead of a stack-trace 500.
             if routed and gpu is not None:
-                gpu.end_request(queue_target)
+                gpu.end_request(queue_target, slot_token)
                 gpu.note_upstream_fail(queue_target)
             if (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                 state["model_affinity"].pop(model, None)
@@ -1507,9 +1738,11 @@ def _build_app() -> FastAPI:
                 status_code=502,
             )
         except BaseException as exc:
+            if send_watch is not None and not send_watch.done():
+                send_watch.cancel()
             if routed:
                 if gpu is not None:
-                    gpu.end_request(queue_target)
+                    gpu.end_request(queue_target, slot_token)
                     gpu.note_upstream_fail(queue_target)
                     if (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                         state["model_affinity"].pop(model, None)
@@ -1680,3 +1913,5 @@ if __name__ == "__main__":
         await asyncio.gather(*(i.serve() for i in insts))
 
     asyncio.run(_serve_all(servers))
+
+# wedge restart marker 2026-12-07 (benign)
