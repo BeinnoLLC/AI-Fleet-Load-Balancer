@@ -95,7 +95,7 @@ def _gpu_power(name: str, total_mb: float) -> float:
         ("4070 ti", 0.9), ("4070", 0.75), ("5070 ti", 0.9), ("5070", 0.7),
         ("3070 ti", 0.55), ("3070", 0.45), ("3080 ti", 0.5), ("3080", 0.42),
         ("4060", 0.4), ("4050", 0.3), ("3060", 0.3), ("3050", 0.2),
-        ("3090 ti", 0.08),  # dead last: only used when nothing else fits
+        ("3090 ti", 0.85),  # real workhorse per user: use it FIRST for jobs it can handle
     ):
         if key in lname:
             return w
@@ -161,6 +161,16 @@ def _url_host(url: str) -> str:
     return url.split("://", 1)[-1].split("/", 1)[0].split(":")[0]
 
 
+def _url_port(url: str) -> int:
+    tail = url.split("://", 1)[-1].split("/", 1)[0]
+    if ":" in tail:
+        try:
+            return int(tail.rsplit(":", 1)[1])
+        except ValueError:
+            return 80
+    return 80
+
+
 class HostsFile:
     """Hot-reloading reader for the fleet host registry.
 
@@ -188,7 +198,7 @@ class HostsFile:
                 data = json.load(f)
             hosts = [h for h in data if h.get("name") and (h.get("url") or h.get("mode") == "push")]
             self._hosts = hosts
-            self._pollable = [h for h in hosts if h.get("url")]
+            self._pollable = [h for h in hosts if h.get("url") and h.get("mode", "pull") != "push"]
             self._mtime = mtime
         except Exception:
             pass  # keep last-known-good list rather than go blind on a bad edit
@@ -205,18 +215,56 @@ class FleetMonitor:
     remote hosts via their front's /gpu/status. Feeds routing decisions."""
 
     def __init__(self, hosts_file: str, self_name: Optional[str] = None,
-                 poll_interval: float = 5.0, stale_after: float = 30.0):
+                 poll_interval: float = 5.0, stale_after: float = 30.0,
+                 upstream_url: Optional[str] = None):
         self.hosts = HostsFile(hosts_file)
         self.self_name = self_name
         self.poll_interval = poll_interval
         self.stale_after = stale_after
         self.state: dict[str, dict] = {}  # name -> {url, gpus, ts, reachable, is_self}
         self._last_pick: Optional[str] = None  # routing stickiness (anti-flapping)
+        # Weaker-GPU preference (user directive): a host finishing within
+        # FIT_TOLERANCE of the best estimate still counts as "can do the job
+        # fine"; among those we prefer the least powerful card.
+        self.FIT_TOLERANCE = float(os.environ.get("FLEET_FIT_TOLERANCE", "1.8"))
+        # Serving-port viability: monitoring samples arriving via push say
+        # nothing about whether SERVING to this host works. Cached per poll
+        # cycle: url -> (ts, tcp_connect_ok).
+        self.serve_probe: dict[str, tuple[float, bool]] = {}
+        # Upstream health: hosts that just 500'd or timed out get a short
+        # cooldown so a burst of failures stops hitting the same sick host.
+        self.upstream_err: dict[str, float] = {}  # url -> last failure time.time()
+        self.FAIL_COOLDOWN_S = float(os.environ.get("FLEET_FAIL_COOLDOWN_S", "30"))
+        # Resident-fit headroom: a model file of N GB needs ~2x that in free
+        # VRAM once KV cache, context and CUDA workspace are added. Without
+        # this, small models got sent to hosts whose RAM was eaten by a big
+        # idle resident model and llama.cpp fell back to slow CPU offload.
+        self.VRAM_HEADROOM = float(os.environ.get("FLEET_VRAM_HEADROOM", "2.0"))
+        # Quick-window (user directive: "utilizing lower GPUs that can do the
+        # task fine before stronger GPU"). When the fastest host would finish
+        # in under this many seconds, a weak GPU that finishes within the same
+        # absolute window counts as "can do the task fine" no matter how many
+        # times slower it is — 2 s on the 4090 vs 5 s on the 3090 Ti is still
+        # quick, so spread the load instead of stacking the 4090.
+        self.QUICK_WINDOW_S = float(os.environ.get("FLEET_QUICK_WINDOW_S", "6.0"))
+        self._last_note: str = ""  # human-readable pick rationale for events
         # In-flight request registry per host URL — the backbone of queue-aware
         # routing. Each entry maps url -> list of monotonic start timestamps.
         self.inflight: dict[str, list[float]] = {}
         self._inflight_lock = threading.Lock()
-        self.max_req_seconds = float(os.environ.get("FLEET_MAX_REQ_SECONDS", "1800"))
+        # Safety net for a slot whose owner vanished before it could release.
+        # 1800 s let one aborted client shed "fleet busy" for half an hour;
+        # normal release is immediate (now with an exact token), so 120 s is
+        # ample. Override with FLEET_MAX_REQ_SECONDS if a site needs longer.
+        self.max_req_seconds = float(os.environ.get("FLEET_MAX_REQ_SECONDS", "120"))
+        self.upstream_url = upstream_url  # local Ollama, for self-models in routing
+        # Smart routing: per-host performance history (1 h rolling window) and a
+        # model-size registry. tok_s = measured generation speed from proxied
+        # completions; fb_ms = first-byte link latency per host. Feeds
+        # pick_host()'s "who finishes this job quickest" estimate.
+        self.perf: dict[str, dict] = {}  # url -> {"tok_s": deque[(ts, v)], "fb_ms": deque[(ts, v)]}
+        self.model_sizes: dict[str, float] = {}  # model name -> size GB (from /api/tags pushes)
+        self.PERF_WINDOW = float(os.environ.get("FLEET_PERF_WINDOW_S", "3600"))
         self._client = None
         self._task: Optional[asyncio.Task] = None
         self._local_ips = _local_ips()
@@ -249,12 +297,19 @@ class FleetMonitor:
                 continue
             for g in entry["gpus"]:
                 k = f"{name}·GPU{g.get('index', 0)}"
-                s = self.history.setdefault(k, {"t": [], "v": []})
+                s = self.history.setdefault(k, {"t": [], "v": [], "u": []})
+                s.setdefault("u", [])  # history files written before util tracking
                 s["t"].append(now_ms)
                 s["v"].append(round(g.get("memory_used_mb", 0) / 1024.0, 2))
+                s["u"].append(round(float(g.get("utilization_pct", 0) or 0), 1))
                 while s["t"] and now_ms - s["t"][0] > HISTORY_MS:
                     s["t"].pop(0)
                     s["v"].pop(0)
+                    if s["u"]:
+                        s["u"].pop(0)
+                # a restored file may predate util tracking: keep the arrays aligned
+                while len(s["u"]) < len(s["t"]):
+                    s["u"].insert(0, 0.0)
         # prune series not seen in the window
         for k in list(self.history.keys()):
             s = self.history[k]
@@ -306,32 +361,82 @@ class FleetMonitor:
             prev = self.state.get(name, {})
             if is_self:
                 gpus = await read_local_gpus()
+                models = None
+                if self.upstream_url and self._client:
+                    try:
+                        tags = (await self._client.get(f"{self.upstream_url}/api/tags", timeout=10.0)).json()
+                        models = [{"name": m.get("name"), "size": m.get("size")}
+                                  for m in (tags.get("models") or []) if m.get("name")]
+                    except Exception:
+                        models = None
                 self.state[name] = {"url": url, "gpus": gpus, "ts": time.time(),
-                                     "reachable": True, "is_self": True}
+                                     "reachable": True, "is_self": True, "models": models}
+                for m in (models or []):
+                    try:
+                        if m.get("name") and m.get("size"):
+                            self.model_sizes[m["name"]] = float(m["size"]) / 1e9
+                    except (TypeError, ValueError, AttributeError):
+                        pass
                 continue
             try:
                 r = await self._client.get(f"{url}/gpu/status", timeout=3.0)
                 data = r.json()
-                self.state[name] = {"url": url, "gpus": data.get("gpus", []),
-                                     "ts": time.time(), "reachable": True, "is_self": False}
+                # A peer whose GPU is leased for a render serves no LLM traffic: never route to it.
+                self.state[name] = {"url": url, "gpus": data.get("gpus", []), "leased": bool(data.get("leased")),
+                                    "ts": time.time(), "reachable": True, "is_self": False,
+                                    "models": data.get("models")}
+                for m in (data.get("models") or []):
+                    try:
+                        if m.get("name") and m.get("size"):
+                            self.model_sizes[m["name"]] = float(m["size"]) / 1e9
+                    except (TypeError, ValueError, AttributeError):
+                        pass
             except Exception:
                 # Keep last-known gpu reading (for display) but mark unreachable now;
                 # freshness check in snapshot() prevents stale data from being routed to.
                 self.state[name] = {**prev, "url": url, "reachable": False,
                                      "is_self": False, "ts": prev.get("ts", 0.0)}
+        # Serving-reachability probe: push agents report GPU samples on time
+        # while the host's serving port can be dead (firewall reject, stopped
+        # fleet proxy). Route data and serving viability are separate signals:
+        # probe every remote host's serve URL with a cheap TCP connect each
+        # poll cycle; pick_host() drops hosts with a fresh failing probe.
+        remote = [(n, str(u)) for n, e in self.state.items()
+                  if (u := e.get("url")) and not e.get("is_self")]
+
+        async def _probe(url: str):
+            hn, pn = _url_host(url), _url_port(url)
+            try:
+                _, w = await asyncio.wait_for(asyncio.open_connection(hn, pn), timeout=1.5)
+                w.close()
+                return url, True
+            except Exception:
+                return url, False
+
+        if remote:
+            now_t = time.time()
+            results = await asyncio.gather(*(_probe(u) for _, u in remote))
+            for (_, _url), outcome in zip(remote, results):
+                self.serve_probe[_url] = (now_t, outcome[1])
+            dead = [n for (n, _), (_, ok) in zip(remote, results) if not ok]
+            if dead:
+                print(f"[probe] serving port unreachable: {dead}", flush=True)
         # Drop hosts removed from the registry so the dashboard doesn't show ghosts.
+        # Push-mode hosts never appear in pull_hosts(), so keep them alive explicitly.
         known = {h["name"] for h in hosts}
+        known |= {h["name"] for h in self.hosts.load() if h.get("mode") == "push"}
         for stale_name in list(self.state.keys()):
             if stale_name not in known:
                 del self.state[stale_name]
         self._record_history()
 
-    def ingest_sample(self, name: str, gpus: list[dict]) -> bool:
+    def ingest_sample(self, name: str, gpus: list[dict], models: Optional[list] = None) -> bool:
         """Accept a pushed sample from a push-mode remote agent (out-of-LAN host).
 
         Mirrors what _poll_once does for pull hosts: update state so routing,
         history and the dashboard see it exactly like a polled host. Rejects
-        names not present in fleet_hosts.json with mode=push.
+        names not present in fleet_hosts.json with mode=push. Models (if provided)
+        are stored so routing can avoid hosts that don't have the requested model.
         """
         entry = next((h for h in self.hosts.load()
                       if h.get("name") == name and h.get("mode") == "push"), None)
@@ -339,7 +444,14 @@ class FleetMonitor:
             return False
         self.state[name] = {"url": entry.get("url"), "gpus": gpus if isinstance(gpus, list) else [],
                             "ts": time.time(), "reachable": True, "is_self": False,
-                            "mode": "push"}
+                            "mode": "push", "models": models if isinstance(models, list) else None}
+        if isinstance(models, list):
+            for m in models:
+                try:
+                    if m.get("name") and m.get("size"):
+                        self.model_sizes[m["name"]] = float(m["size"]) / 1e9
+                except (TypeError, ValueError, AttributeError):
+                    pass
         self._record_history()
         return True
 
@@ -361,6 +473,8 @@ class FleetMonitor:
                 "last_seen_s_ago": round(time.time() - entry["ts"], 1) if entry.get("ts") else None,
                 "gpus": entry.get("gpus", []),
                 "score": score,
+                "leased": entry.get("leased", False),
+                "models": entry.get("models"),
             })
         return out
 
@@ -373,21 +487,82 @@ class FleetMonitor:
         return out
 
     # -------------------------- queue tracking --------------------------- #
-    def begin_request(self, url: str) -> None:
-        """Register that one proxied inference request just started on `url`."""
-        with self._inflight_lock:
-            self.inflight.setdefault(url, []).append(time.monotonic())
+    def begin_request(self, url: str) -> float:
+        """Register that one proxied inference request started on `url`.
 
-    def end_request(self, url: str) -> None:
-        """Unregister a finished (or failed) request on `url`."""
+        Returns an opaque token (the monotonic booking time) identifying this
+        exact slot. Pass it to end_request() so overlapping requests release
+        their OWN booking instead of an arbitrary one.
+        """
+        token = time.monotonic()
+        with self._inflight_lock:
+            self.inflight.setdefault(url, []).append(token)
+        return token
+
+    def end_request(self, url: str, token: Optional[float] = None) -> None:
+        """Unregister a finished (or failed/aborted) request on `url`.
+
+        With a token, remove exactly that booking. The old lst.pop() removed
+        the NEWEST entry even when the finishing request was the oldest one,
+        so an aborted client's stale slot survived and shed 503s. Callers
+        without a token (legacy) remove the oldest booking instead.
+        """
         with self._inflight_lock:
             lst = self.inflight.get(url)
-            if lst:
-                lst.pop()  # requests finish ~FIFO per host
+            if not lst:
+                return
+            if token is None:
+                lst.pop(0)  # oldest first: aborts arrive in start order
+            else:
+                try:
+                    lst.remove(token)
+                except ValueError:
+                    pass  # already reaped by _reap_inflight — nothing to do
+            if not lst:
+                self.inflight.pop(url, None)
+
+    # ------------------------- performance history ------------------------- #
+    def record_req(self, url: str, first_ms: Optional[float] = None,
+                   tok_s: Optional[float] = None) -> None:
+        """Record one completed request's observed metrics for `url`.
+
+        first_ms = send→first-byte latency (link + upstream scheduling);
+        tok_s = measured generation speed (eval_count / eval_duration when the
+        upstream reports it). Both feed pick_host()'s speed estimate; both
+        keep a rolling window (PERF_WINDOW, default 1 h) so a host's recent
+        behaviour — including transient link slowness — dominates.
+        """
+        if not url or (first_ms is None and tok_s is None):
+            return
+        now = time.time()
+        p = self.perf.setdefault(url, {"tok_s": [], "fb_ms": []})
+        if tok_s is not None and tok_s > 0:
+            p["tok_s"].append((now, float(tok_s)))
+        if first_ms is not None and first_ms >= 0:
+            p["fb_ms"].append((now, float(first_ms)))
+        for key in ("tok_s", "fb_ms"):
+            lst = p[key]
+            while lst and now - lst[0][0] > self.PERF_WINDOW:
+                lst.pop(0)
+
+    def link_s(self, url: str) -> Optional[float]:
+        """Mean first-byte latency (s) over the window; None if unmeasured."""
+        p = self.perf.get(url)
+        if not p or not p["fb_ms"]:
+            return None
+        return sum(v for _, v in p["fb_ms"]) / len(p["fb_ms"]) / 1000.0
+
+    def hist_tok_s(self, url: str) -> Optional[float]:
+        """Mean measured generation speed (tok/s) over the window; None if unmeasured."""
+        p = self.perf.get(url)
+        if not p or not p["tok_s"]:
+            return None
+        return sum(v for _, v in p["tok_s"]) / len(p["tok_s"])
 
     def _reap_inflight(self) -> None:
-        """Drop entries older than max_req_seconds so a vanished client can't
-        permanently skew routing (belts-and-braces; end_request is the normal path)."""
+        """Drop entries older than max_req_seconds (default 120 s) so a vanished
+        client can't permanently skew routing (belts-and-braces; end_request is
+        the normal path)."""
         cutoff = time.monotonic() - self.max_req_seconds
         with self._inflight_lock:
             for url in list(self.inflight):
@@ -415,43 +590,230 @@ class FleetMonitor:
                             "age_ms": round((now - min(lst)) * 1000, 1)})
         return sorted(out, key=lambda q: q["count"], reverse=True)
 
-    def pick_host(self) -> Optional[str]:
+    def _serve_probe_ok(self, url: str, now_t: float) -> bool:
+        pb = self.serve_probe.get(url)
+        if pb is None:
+            return True  # no probe yet — allow through, fail open
+        if now_t - pb[0] > 45.0:
+            return True  # stale — allow through
+        return pb[1]
+
+    def note_upstream_fail(self, url: str) -> None:
+        """Record an upstream failure (5xx / timeout / proxy error) for cooldown."""
+        self.upstream_err[url] = time.time()
+
+    def note_upstream_ok(self, url: str) -> None:
+        """Clear any cooldown on a host that just completed a request fine."""
+        self.upstream_err.pop(url, None)
+
+    def _upstream_ok(self, url: str, now_t: float) -> bool:
+        last = self.upstream_err.get(url)
+        if last is None:
+            return True
+        return (now_t - last) >= self.FAIL_COOLDOWN_S
+
+    def pick_host(self, exclude_self: bool = False, model: Optional[str] = None,
+                  expect_tokens: float = 250.0) -> Optional[str]:
         """Return the front URL of the host that should take the next job.
 
-        Selection is queue-first: host with the FEWEST in-flight requests
-        wins; capacity is the tie-break within a tier, hysteresis kept inside
-        the zero-queue tier to stop flapping between idle hosts.
+        Smart selection (user directive: never jump to the strongest GPU by
+        default): for each candidate estimate the seconds to finish a typical
+        request and pick the MINIMUM:
 
-        Ranking is by `capacity` (from _score): a composite of GPU model
-        power, free VRAM, current utilization headroom and thermals — so a
-        3090 Ti idling at 38C beats a 4090 running at 95% and 80C, but a
-        busy high-end card still beats an idle weak one when it has room.
+            est = link_overhead          (measured mean first-byte latency,
+                                         trailing ~1 h window)
+                + load_penalty           (model not resident → cold load cost,
+                                         ~1.5 GB/s NVMe offload estimate; only
+                                         when the model's size is known)
+                + queue_penalty          (already-busy hosts: ~25 s penalty per
+                                         queued/serving request)
+                + gen_time               (expect_tokens / est_tok_s; est_tok_s =
+                                         measured history speed if ≥3 samples,
+                                         else capability-based: 55 tok/s on a
+                                         power-1.0 GPU × power × thermal/util
+                                         headroom — so a weak card that fits
+                                         the model comfortably beats a busy
+                                         strong one)
+
+        The model must fit: a host whose best GPU has less free VRAM than the
+        model size (when known) is not selectable for it. Hosts with a fresh
+        failing serving-port probe are never candidates.
+
+        Weaker-GPU preference (user directive: don't let the strongest GPU do
+        everything): hosts finishing within FIT_TOLERANCE (env
+        FLEET_FIT_TOLERANCE, default 1.8x) of the best estimate all count as
+        "can do the job fine"; among those the weakest wins (largest gen_time
+        = least powerful card), tie-broken by lower GPU utilization, then
+        faster est. Anti-flap: the previous pick is kept while it remains
+        equally-weak (its gen_time within 15% of the chosen one).
         """
         self._reap_inflight()
+        # fleet_hosts.json escape hatch: entry with "route": false never takes
+        # LLM traffic (keeps GPU-reporter/link roles). Lives in the hosts file
+        # so both the hub front and every peer front enforce it with one edit.
+        no_route = {h.get("name") for h in self.hosts.load() if h.get("route") is False}
         candidates = [h for h in self.snapshot()
                       if h["online"] and h["score"] and h["score"]["gpu_count"] > 0
-                      and h["score"]["capacity"] > 0]
+                      and h["score"]["capacity"] > 0
+                      and h.get("name") not in no_route
+                      and not (exclude_self and h.get("is_self"))
+                      and not h.get("leased")]
         if not candidates:
             return None
+
+        # Model-aware candidate pruning: a host that declares its models (push
+        # hosts) and doesn't have this one cannot serve it. Hosts without a
+        # declared list (poll hosts) are assumed pull-capable / resident.
+        size_gb = self.model_sizes.get(model) if model else None
+        if model:
+            kept = []
+            for h in candidates:
+                mlist = h.get("models") or []
+                names = {m.get("name") if isinstance(m, dict) else m for m in mlist}
+                names.discard(None)
+                # declared-but-lacking -> reject; undeclared/empty -> keep as
+                # assumed pull-capable. Tolerate ollama's ":latest" suffix.
+                if names and model not in names and f"{model}:latest" not in names:
+                    continue
+                kept.append(h)
+            if kept:
+                candidates = kept
+            else:
+                # Nobody declares the model: only fall back to hosts with NO
+                # declared list (assumed pull-capable). Never route to a push
+                # host that explicitly lacks the model — that 404s instantly.
+                candidates = [h for h in candidates if not h.get("models")]
+                print(f"[pick_host] {model!r} nobody-declared fallback -> {[h['name'] for h in candidates]}", flush=True)
+            if not candidates:
+                print(f"[pick_host] {model!r} raw={[h['name'] for h in candidates]} -> None", flush=True)
+                return None  # caller fails soft to local
+
+        # Serving-port viability: a host whose samples arrive via push but
+        # whose serving port just failed a TCP probe cannot take requests.
+        now_t = time.time()
+        kept = [h for h in candidates if h.get("is_self") or self._serve_probe_ok(h["url"], now_t)]
+        if len(kept) < len(candidates):
+            ok_urls = {h["url"] for h in kept}
+            print(f"[pick_host] dropped unreachable-serving candidates: "
+                  f"{[h['name'] for h in candidates if h['url'] not in ok_urls]}", flush=True)
+        if not kept:
+            print(f"[pick_host] serving probes all failing, data fresh "
+                  f"{[h['name'] for h in candidates]} -> None", flush=True)
+            return None  # caller fails soft to local
+        candidates = kept
+
+        # Upstream cooldown: a host that just 500'd / timed out gets a short
+        # penalty — skip it while fresh failures are cooling down.
+        cool = [h for h in candidates if h.get("is_self") or self._upstream_ok(h["url"], now_t)]
+        if len(cool) < len(candidates):
+            bad = [h["name"] for h in candidates if h["url"] not in {c["url"] for c in cool}]
+            print(f"[pick_host] cooling down failed hosts {bad} "
+                  f"({self.FAIL_COOLDOWN_S:g}s)", flush=True)
+            candidates = cool
+        if not candidates:
+            self._last_note = "all remote candidates cooling down after failures"
+            print(f"[pick_host] {self._last_note} -> None (fail soft to local)", flush=True)
+            return None
+
         counts = self.inflight_counts()
-        # Tier 0: zero in-flight — rank by capacity with anti-flapping.
-        # Tier 1+: already busy — fewest-queue first, capacity tie-break.
-        zero = [h for h in candidates if counts.get(h["url"], 0) == 0]
-        pool = zero or candidates
-        if zero:
-            ranked = sorted(pool, key=lambda h: h["score"]["capacity"], reverse=True)
-        else:
-            ranked = sorted(pool, key=lambda h: (counts.get(h["url"], 0),
-                                                 -h["score"]["capacity"]))
-        best = ranked[0]
-        if zero:
-            holder = next((c for c in ranked if c["url"] == self._last_pick), None)
-            if holder is not None and holder is not best \
-                    and best["score"]["capacity"] < holder["score"]["capacity"] * 1.15:
-                self._last_pick = holder["url"]
-                return holder["url"]
-        self._last_pick = best["url"]
-        return best["url"]
+
+        def est_secs(h: dict) -> "tuple[float, float]":
+            # Generation speed: trust history when measurable (≥3 samples).
+            hist = self.hist_tok_s(h["url"])
+            if hist and len(self.perf.get(h["url"], {}).get("tok_s", [])) >= 3:
+                tok = hist
+            else:
+                # Capability estimate from its best (highest-power) GPU.
+                tok = 0.0
+                for g in h.get("gpus", []):
+                    pw = _gpu_power(g.get("name", ""), g.get("memory_total_mb", 8000) or 8000)
+                    if pw is None:
+                        continue
+                    util = g.get("utilization_pct", g.get("util", 0)) or 0
+                    temps = _temp_factor(g.get("temperature_c", g.get("temp_c", 60)) or 60)
+                    load_head = 1.0 - min(0.85, util / 100.0 * 0.85)
+                    tok = max(tok, 55.0 * pw * temps * load_head)
+                tok = min(max(tok, 3.0), 400.0)
+                if tok < 1:
+                    tok = 30.0
+            gen = expect_tokens / max(1.0, tok)
+            # Capability gen for the weak-first preference: derived from the GPU
+            # power table (NOT measured speed). History-measured tok/s would
+            # invert it whenever a weak host happens to be faster for the same
+            # model (e.g. hot 3b on 2×3090 Ti at 238 tok/s vs idle 4090), and
+            # the pick would flip back to the strong GPU mid-wave. Capability
+            # stays stable, so small jobs stay on the weak host while it's fit.
+            # Capability gen for the weak-first preference is taken from the
+            # host's STRONGEST single GPU (max, not sum): a job lands on one
+            # card, so summing a 2×3090 host made it look stronger than the
+            # 4090's 82.5 and the "prefer the weaker host" rule then chose the
+            # 4090 for every small job (verified live: 8/8 qwen2.5:3b burst
+            # stack on raider while both 3090s sat idle).
+            cap = 0.0
+            for g in h.get("gpus", []):
+                pw = _gpu_power(g.get("name", ""), g.get("memory_total_mb", 8000) or 8000)
+                if pw is not None:
+                    cap = max(cap, 55.0 * pw)
+            gen_c = expect_tokens / max(3.0, cap) if cap else gen
+            # Utilization brake: a host actively generating is slower than its
+            # idle numbers imply. (Schema note: realtime samples carry
+            # "utilization_pct"; older snapshots may still say "util".)
+            util = max((g.get("utilization_pct", g.get("util", 0)) or 0)
+                       for g in h.get("gpus", [])) if h.get("gpus") else 0
+            gen *= 1.0 + min(1.2, util / 100.0)
+            # VRAM fit: when the size is known, require headroom for KV cache,
+            # context and CUDA workspace (~VRAM_HEADROOM × file size, default
+            # 2x). A model file that nominally "fits" in 2.5 GB free still
+            # slow-loads when a big resident model ate the GPU — treat that as
+            # a CPU/RAM-hybrid-bound host.
+            if size_gb and h.get("gpus"):
+                free_best = max((g.get("memory_total_mb", 0) - g.get("memory_used_mb", 0)) / 1024.0
+                                for g in h["gpus"])
+                need_gb = size_gb * self.VRAM_HEADROOM
+                if free_best < need_gb:
+                    # Weight must live mostly in system RAM: measured CPU-offload
+                    # throughput is ~10-30x slower than a resident fit, so only
+                    # ever prefer this over a host whose queue has stacked up.
+                    gen *= 10.0
+            # Queue cost scales with THIS host's throughput: a fast host burns
+            # queued small jobs in well under a second each, so the old flat
+            # 25 s/queued inflated every burst onto whichever host looked
+            # least-loaded. Cap at 25 s = the old per-job worst case.
+            queue_cost = min(25.0, gen)
+            est = (self.link_s(h["url"]) or 0.0) + queue_cost * counts.get(h["url"], 0)
+            # Cold-load penalty: only if we know the size AND the host declares
+            # a models list that lacks the model. DeclaredResidents skip it.
+            mlist = h.get("models")
+            if size_gb and mlist is not None and model not in mlist:
+                est += size_gb * 2.0  # ~1.5 GB/s load → ~2 s per GB
+            return est + gen, gen_c
+
+        parts = {h["url"]: est_secs(h) for h in candidates}
+        est_best = min(p[0] for p in parts.values())
+        tol = self.FIT_TOLERANCE
+        # Quick-window: tiny jobs on the strongest GPU count as "quick" even
+        # when the weak GPU would take several times longer — spread them.
+        if est_best <= self.QUICK_WINDOW_S:
+            tol = max(tol, self.QUICK_WINDOW_S / max(est_best, 0.1))
+        eligible = [h for h in candidates if parts[h["url"]][0] <= est_best * tol]
+
+        def util_of(h: dict) -> float:
+            return max((g.get("utilization_pct", g.get("util", 0)) or 0)
+                       for g in h.get("gpus", [])) if h.get("gpus") else 0.0
+
+        # Weakest-but-fine preference (user directive: the strongest GPU stops
+        # taking everything): among hosts that finish within tol of the best,
+        # route to the least powerful one — largest gen_time. Lower
+        # utilization, then faster est, break ties.
+        pick = min(eligible or candidates,
+                   key=lambda h: (-parts[h["url"]][1], util_of(h), parts[h["url"]][0]))
+        note = (f"weak-fit: {pick.get('name')} est={parts[pick['url']][0]:.1f}s "
+                f"gen={parts[pick['url']][1]:.1f}s best={est_best:.1f}s tol={tol:g} "
+                f"eligible={[h.get('name') for h in eligible]}"
+                + (" · quick-window" if est_best <= self.QUICK_WINDOW_S else ""))
+        self._last_pick = pick["url"]
+        self._last_note = note
+        return pick["url"]
 
 
 DASHBOARD_HTML = """<!doctype html>
@@ -466,7 +828,21 @@ radial-gradient(1200px 600px at 70% -10%,#16202e 0%,var(--bg) 60%);color:var(--f
 margin:0;padding:2rem 2.5rem}
 h1{font-size:1.45rem;margin:0;letter-spacing:.01em}
 .sub{color:var(--mut);font-size:.83rem;margin:.3rem 0 1.6rem}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:1.1rem;max-width:1200px;margin:0 auto}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1.1rem;max-width:1200px;margin:0 auto}
+.c-share{grid-column:span 1}.c-hist{grid-column:span 2}
+.c-queue{grid-column:span 1}.c-gpu{grid-column:span 2}
+@media(max-width:1099px){
+  .grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .c-hist{grid-column:span 2}
+  .c-gpu{grid-column:span 2}
+  .c-share,.c-queue{grid-column:span 1}
+}
+@media(max-width:699px){
+  .grid{grid-template-columns:1fr}
+  .chartbox{height:170px!important}
+  .qchart-wrap{height:130px}
+}
+@media(max-width:549px){body{padding:1rem .7rem}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:1.1rem 1.2rem;min-width:0}
 .card h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.07em;color:var(--mut);margin:0 0 .8rem;font-weight:600}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px}
@@ -478,17 +854,32 @@ h1{font-size:1.45rem;margin:0;letter-spacing:.01em}
 .routehost{color:var(--green);font-size:.72rem;border:1px solid var(--green);border-radius:10px;padding:1px 8px;margin-left:6px}
 .chartbox{position:relative;height:200px}
 canvas{max-width:100%}
-.fleetwrap{position:relative;height:230px;max-width:280px;margin:0 auto}
+.fleetwrap{position:relative;height:230px;width:230px;max-width:100%;margin:0 auto}
 .fleetcenter{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);text-align:center;pointer-events:none}
 .fleetcenter b{font-size:1.35rem;display:block}
 .fleetcenter span{color:var(--mut);font-size:.68rem;text-transform:uppercase;letter-spacing:.06em}
 table{width:100%;border-collapse:collapse;font-size:.85rem}
 th,td{padding:.3rem .4rem;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
 th{color:var(--mut);font-weight:600;font-size:.7rem;text-transform:uppercase;letter-spacing:.05em}
+#t{font-size:.78rem;table-layout:fixed;width:100%}
+#t td,#t th{overflow:hidden;text-overflow:ellipsis}
+#t th:nth-child(1),#t td:nth-child(1){width:20%}
+#t th:nth-child(2),#t td:nth-child(2){width:28%}
+#t th:nth-child(3),#t td:nth-child(3){width:12%}
+#t th:nth-child(4),#t td:nth-child(4){width:19%}
+#t th:nth-child(5),#t td:nth-child(5){width:10%}
+#t th:nth-child(6),#t td:nth-child(6){width:11%}
+#t th,#t td{padding:.25rem .3rem}
+#t td:first-child{white-space:normal}
+@media(max-width:1099px){#t th:nth-child(5),#t td:nth-child(5){display:none}}
+@media(max-width:849px){#t th:nth-child(6),#t td:nth-child(6){display:none}}
 tr:last-child td{border-bottom:none}
 .chip{display:inline-block;padding:1px 7px;border-radius:8px;font-size:.7rem;font-weight:600}
 .c-ok{background:rgba(63,185,80,.15);color:var(--green)}
 .c-warn{background:rgba(210,153,34,.18);color:var(--amber)}
+.c-dim{background:rgba(139,148,158,.15);color:#8b949e}
+.whycell{max-width:420px;white-space:normal;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;line-height:1.35;font-size:11px}
+.dimcell{color:#5b6472}
 .c-hot{background:rgba(248,81,73,.18);color:var(--red)}
 .qtrack{display:flex;gap:10px;align-items:center;padding:6px 0;position:relative;min-height:26px}
 .qtrack .qlane{position:relative;flex:1;height:22px;background:linear-gradient(90deg,transparent,var(--card) 20%,var(--card) 80%,transparent);border-top:1px dashed var(--line);border-bottom:1px dashed var(--line);overflow:hidden;border-radius:6px}
@@ -501,8 +892,15 @@ tr:last-child td{border-bottom:none}
 .qempty{padding:.6rem 0;color:var(--mut);font-size:.82rem}
 .qempty .zzz{display:inline-block;animation:zzzFloat 2.6s ease-in-out infinite}
 @keyframes zzzFloat{0%,100%{transform:translateY(0);opacity:.5}50%{transform:translateY(-3px);opacity:1}}
-.qsankey{width:100%;height:280px;background:linear-gradient(135deg,rgba(88,166,255,.03),rgba(139,92,246,.03));border:1px solid var(--line);border-radius:8px;margin-bottom:.8rem}
-.qsankey svg{display:block;width:100%;height:100%}
+.qbars{display:flex;flex-direction:column;gap:.5rem;margin-bottom:.65rem}
+.qbar-row{display:flex;align-items:center;gap:.55rem}
+.qbar-name{width:96px;font-size:.76rem;font-weight:600;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:none}
+.qbar-track{flex:1;height:16px;background:#232b38;border-radius:5px;overflow:hidden}
+.qbar-fill{height:100%;border-radius:5px;transition:width .5s}
+.qbar-meta{font-size:.66rem;color:var(--mut);flex:none;text-align:right;white-space:nowrap}
+.qbar-idle{font-size:.8rem;color:var(--mut);padding:.45rem 0}
+.qchart-wrap{height:150px;position:relative;background:rgba(88,166,255,.03);border:1px solid var(--line);border-radius:8px;padding:.5rem}
+.qchart-lbl{font-size:.7rem;color:var(--mut);margin:.25rem 0 .35rem .1rem;text-transform:uppercase;letter-spacing:.06em}
 .utilbar{width:100%;height:6px;background:#232b38;border-radius:3px;overflow:hidden;margin-top:3px}
 .utilbar>i{display:block;height:100%;background:linear-gradient(90deg,var(--blue),var(--purple));transition:width .6s}
 .qcard h2{font-size:.8rem;text-transform:uppercase;letter-spacing:.07em;color:var(--mut);margin:0 0 .8rem;font-weight:600}
@@ -512,6 +910,7 @@ tr:last-child td{border-bottom:none}
 border:1px solid var(--line);border-radius:12px;padding:.7rem 1.1rem;margin-bottom:1.1rem;
 display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:.5rem}
 .route-banner .lbl{color:var(--mut);font-size:.78rem;text-transform:uppercase;letter-spacing:.07em}
+.route-banner>div{flex:1 1 300px;min-width:0}
 .route-banner .tgt{font-weight:700;color:var(--green)}
 .score{font-size:.72rem;color:var(--mut)}
 .tabs{display:flex;gap:.4rem;max-width:1200px;margin:0 auto 1.1rem;border-bottom:1px solid var(--line)}
@@ -556,7 +955,7 @@ display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap
 @keyframes sp{to{transform:rotate(360deg)}}
 .mtrend{display:inline-flex;align-items:center;gap:.3rem;height:24px}
 .mtrend-bar{display:inline-block;width:3px;height:100%;background:var(--blue);opacity:.6;margin:0 1px}
-footer{position:sticky;bottom:0;z-index:50;border-top:1px solid var(--line);padding:.8rem 1.5rem;margin-top:2rem;text-align:center;color:var(--mut);font-size:.85rem;background:var(--bg);backdrop-filter:blur(8px);background:color-mix(in srgb,var(--bg) 88%,transparent)}
+footer{border-top:1px solid var(--line);padding:.9rem 1.5rem 1.4rem;margin-top:1.2rem;text-align:center;color:var(--mut);font-size:.85rem;background:var(--bg)}
 footer a{color:var(--blue);text-decoration:none;transition:color .2s}
 footer a:hover{color:var(--fg)}
 #visgraph{filter:drop-shadow(0 2px 8px rgba(0,0,0,0.5));border-radius:10px}
@@ -615,21 +1014,25 @@ function toast(kind,title,sub,ttl){
   <div><span class="lbl">Decision basis</span><br><span class="score" id="why">—</span></div>
 </div>
 <div class="grid">
-  <div class="card"><h2>Fleet capacity share</h2>
+  <div class="card c-share"><h2>Fleet capacity share</h2>
     <div class="fleetwrap">
       <canvas id="pie"></canvas>
       <div class="fleetcenter"><b id="fleetcap">—</b><span>total capacity</span></div>
     </div>
   </div>
-  <div class="card" style="grid-column:span 2"><h2>All GPUs — utilization history (10 min)</h2>
+  <div class="card c-hist"><h2>All GPUs — VRAM (GB) &amp; utilization (%) · 10 min</h2>
     <div class="chartbox" style="height:260px"><canvas id="allgpu"></canvas></div>
   </div>
-  <div class="card qcard"><h2>Queue — request flow to GPUs <span id="qtotal" class="chip c-ok">0</span></h2>
-    <div id="qvis" class="qsankey"><svg id="qsan"></svg></div>
-    <div id="qstats" style="font-size:.8rem;color:var(--mut);display:flex;gap:2rem;flex-wrap:wrap"></div>
+  <div class="card c-queue qcard"><h2>GPU queue <span id="qtotal" class="chip c-ok">0</span></h2>
+    <div id="qbars" class="qbars"></div>
+    <div class="qchart-lbl">Serving activity — completed reqs / min (30m)</div>
+    <div class="qchart-wrap"><canvas id="qhist"></canvas></div>
   </div>
-  <div class="card" style="grid-column:1/-1"><h2>Per-GPU detail</h2>
+  <div class="card c-gpu" style="overflow-x:auto"><h2>Per-GPU detail</h2>
     <table id="t"><thead><tr><th>Host</th><th>GPU</th><th>Utilization</th><th>VRAM</th><th>Temp</th><th>Last seen</th></tr></thead><tbody></tbody></table>
+  </div>
+  <div class="card" style="grid-column:1/-1"><h2>Delegated background tasks</h2>
+    <table id="tasks"><thead><tr><th>Host</th><th>Task</th><th>State</th><th>Progress</th><th>Detail</th></tr></thead><tbody></tbody></table>
   </div>
 </div>
 </div>
@@ -671,15 +1074,16 @@ function mkPie(){
   pie=new Chart(document.getElementById('pie'),{
     type:'doughnut',
     data:{labels:[],datasets:[{data:[],backgroundColor:[],borderColor:'#131822',borderWidth:3}]},
-    options:{cutout:'68%',plugins:{legend:{position:'bottom',labels:{color:'#c9d1d9',boxWidth:10,font:{size:11}}},tooltip:{callbacks:{label:c=>` ${c.label}: ${c.parsed.toFixed(1)} pts (${(c.parsed/ (pie._total||1) *100).toFixed(0)}%)`}}}}
+    options:{cutout:'68%',animation:false,resizeDelay:0,plugins:{legend:{position:'bottom',labels:{color:'#c9d1d9',boxWidth:10,font:{size:11}}},tooltip:{callbacks:{label:c=>` ${c.label}: ${c.parsed.toFixed(1)} pts (${(c.parsed/ (pie._total||1) *100).toFixed(0)}%)`}}}}
   });
+  pie.draw();   // paint immediately: rAF-driven first draw never lands on background tabs
 }
 const HIST_MS=10*60*1000;
 let histSeeded=false, histLastTs=0;
 function seedHistory(){ // pull server-side 10-min window so a fresh page shows full history
   fetch('/gpu/history').then(r=>r.json()).then(h=>{
     allGpuHist={};
-    for(const [k,s] of Object.entries(h.series||{})) allGpuHist[k]={t:[...s.t], v:[...s.v]};
+    for(const [k,s] of Object.entries(h.series||{})) allGpuHist[k]={t:[...s.t], v:[...s.v], u:[...(s.u||[])]};
     if(Object.keys(allGpuHist).length){
       histLastTs=Math.max(...Object.values(allGpuHist).map(s=>s.t[s.t.length-1]||0));
       drawAllGpuChart(null);
@@ -695,9 +1099,11 @@ function drawAllGpuChart(hosts){
       if(!h.online||!h.gpus) continue;
       for(const g of h.gpus){
         const k=`${h.name}·GPU${g.index}`;
-        const s=allGpuHist[k]||(allGpuHist[k]={t:[],v:[]});
+        const s=allGpuHist[k]||(allGpuHist[k]={t:[],v:[],u:[]});
+        if(!s.u)s.u=[];
         s.t.push(now); s.v.push(+(g.memory_used_mb/1024).toFixed(1));
-        while(s.t.length&&now-s.t[0]>HIST_MS){s.t.shift();s.v.shift();}
+        s.u.push(+(g.utilization_pct||0).toFixed(1));
+        while(s.t.length&&now-s.t[0]>HIST_MS){s.t.shift();s.v.shift();s.u.shift();}
       }
     }
   }
@@ -707,151 +1113,147 @@ function drawAllGpuChart(hosts){
     if(!s.t.length||now-s.t[s.t.length-1]>HIST_MS) delete allGpuHist[k];
   }
   const keys=Object.keys(allGpuHist);
-  const labels=keys.length?allGpuHist[keys[0]].t.map(t=>new Date(t).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})):[];
-  const datasets=keys.map((k,i)=>({
-    label:k, data:allGpuHist[k].v,
-    borderColor:(colors[i%colors.length]||'#58a6ff'), backgroundColor:'transparent',
-    borderWidth:1.6, pointRadius:0, tension:.25, fill:false}));
+  // Two metrics per GPU on one card: VRAM (solid, left axis, GB) and real GPU
+  // utilization (dashed, right axis, %). Plotting VRAM alone made a busy card
+  // look idle, since VRAM plateaus while a resident model is generating.
+  //
+  // Every series carries its own timestamps. Sharing one label array built from
+  // the first GPU put the other hosts' samples at the wrong x positions and drew
+  // long straight "empty" lines wherever a host had fewer samples.
+  const gapMs=Math.max(15000, Math.round(HIST_MS/40));
+  const pts=(ts,vals)=>{
+    const out=[];
+    for(let i=0;i<ts.length;i++){
+      if(i && ts[i]-ts[i-1] > gapMs) out.push({x:ts[i-1]+1, y:null}); // real gap, don't fake a line
+      out.push({x:ts[i], y:vals[i]});
+    }
+    return out;
+  };
+  const datasets=[];
+  keys.forEach((k,i)=>{
+    const c=colors[i%colors.length]||'#58a6ff';
+    const s=allGpuHist[k];
+    const idle=(s.u||[]).length && (s.u||[]).every(v=>!(v>3));
+    datasets.push({label:`${k} VRAM`,data:pts(s.t,s.v),yAxisID:'y',
+      borderColor:c,backgroundColor:'transparent',borderWidth:1.8,
+      pointRadius:0,tension:.25,fill:false,spanGaps:false});
+    datasets.push({label:`${k} util${idle?' · idle':''}`,data:pts(s.t,s.u||[]),yAxisID:'y1',
+      borderColor:c,backgroundColor:'transparent',borderWidth:1.1,
+      borderDash:[4,3],pointRadius:0,tension:.2,fill:false,spanGaps:false});
+  });
   if(!allGpuChart){
     allGpuChart=new Chart(document.getElementById('allgpu'),{
       type:'line',
-      data:{labels,datasets},
-      options:{responsive:true,maintainAspectRatio:false,animation:false,
-        plugins:{legend:{display:true,labels:{color:'#8b949e',boxWidth:10,font:{size:10}}}},
-        scales:{x:{ticks:{color:'#8b949e',font:{size:9},maxTicksLimit:8},grid:{color:'#1f2632'}},
-                y:{beginAtZero:true,ticks:{color:'#8b949e',font:{size:10},callback:v=>v+'G'},grid:{color:'#1f2632'},
-                   title:{display:true,text:'VRAM used (GB)',color:'#8b949e',font:{size:10}}}}}
+      data:{datasets},
+      options:{responsive:true,maintainAspectRatio:false,animation:false,parsing:false,
+        spanGaps:false,
+        interaction:{mode:'nearest',axis:'x',intersect:false},
+        plugins:{legend:{display:true,labels:{color:'#8b949e',boxWidth:10,font:{size:9},usePointStyle:true}},
+                  tooltip:{callbacks:{label:c=>` ${c.dataset.label}: ${c.parsed.y}${c.dataset.yAxisID==='y1'?'%':' GB'}`}}},
+        scales:{x:{type:'linear',ticks:{color:'#8b949e',font:{size:9},maxTicksLimit:8,
+                     callback:v=>new Date(v).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'})},
+                   grid:{color:'#1f2632'}},
+                y:{beginAtZero:true,position:'left',ticks:{color:'#8b949e',font:{size:10},callback:v=>v+'G'},grid:{color:'#1f2632'},
+                   title:{display:true,text:'VRAM used (GB)',color:'#8b949e',font:{size:10}}},
+                y1:{beginAtZero:true,max:100,position:'right',ticks:{color:'#8b949e',font:{size:10},callback:v=>v+'%'},
+                    grid:{drawOnChartArea:false,color:'#1f2632'},
+                    title:{display:true,text:'GPU utilization (%)',color:'#8b949e',font:{size:10}}}}
+      }
     });
   }else{
-    allGpuChart.data.labels=labels;
     allGpuChart.data.datasets=datasets;
     allGpuChart.update('none');
   }
 }
-function drawQueueVis(qq){
-  const svg=document.getElementById('qsan');
-  if(!svg) return;
-  if(!qq.length){
-    svg.innerHTML='';
-    document.getElementById('qstats').innerHTML='<div style="color:var(--mut)">🟢 All GPUs idle — no requests in flight</div>';
-    return;
+let qhist=null,qhistTick=0;
+function qstr(u){u=String(u==null?'':u);if(u.slice(0,7)==='http://')return u.slice(7);if(u.slice(0,8)==='https://')return u.slice(8);return u}
+function qesc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}
+function drawQueueVis(qq, hosts){
+  const wrap=document.getElementById('qbars');
+  if(!wrap) return;
+  const rows=(qq||[]).slice().sort((a,b)=>b.count-a.count);
+  const maxC=rows.reduce((m,q)=>Math.max(m,q.count),0)||1;
+  if(!rows.length){
+    wrap.innerHTML='<div class="qbar-idle">🟢 All hosts idle — no requests in flight</div>';
+  }else{
+    wrap.innerHTML=rows.map(q=>{
+      const w=Math.max(14,Math.round(100*(q.count/maxC)));
+      const col=q.count>=4?'linear-gradient(90deg,#f87171,#ef4444)':(q.count>=2?'linear-gradient(90deg,#fbbf24,#d97706)':'linear-gradient(90deg,#38bdf8,#0ea5e9)');
+      const nm=(q.name||qstr(q.url||'local'));
+      const age=(q.age_ms/1000).toFixed(1);
+      return `<div class="qbar-row">
+        <div class="qbar-name" title="${qesc(q.url||'local')}">${qesc(nm)}</div>
+        <div class="qbar-track"><div class="qbar-fill" style="width:${w}%;background:${col}"></div></div>
+        <div class="qbar-meta">${q.count} in flight · oldest ${age}s</div>
+      </div>`;
+    }).join('');
   }
-  const W=svg.parentElement.offsetWidth-4, H=280;
-  svg.setAttribute('viewBox',`0 0 ${W} ${H}`);
-  svg.innerHTML='';
-  // Left: request sources (incoming), Right: GPU destinations
-  const PAD=40, COL_L=PAD, COL_R=W-PAD;
-  const colors=['#38bdf8','#a371f7','#4ade80','#f472b6','#fca5a5','#fbbf24','#2dd4bf','#818cf8'];
-  
-  // Group by upstream URL (request source)
-  const srcGroups={};
-  qq.forEach(q=>{
-    const src=q.url||'unknown';
-    if(!srcGroups[src]) srcGroups[src]={url:src,count:0,age:0};
-    srcGroups[src].count+=q.count;
-    srcGroups[src].age=Math.max(srcGroups[src].age,q.age_ms);
-  });
-  const srcs=Object.values(srcGroups);
-  
-  // Draw columns
-  const g=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','g');
-  
-  // Left column: request sources (batched by URL)
-  const srcH=Math.min(40, Math.max(20, (H-60)/srcs.length));
-  srcs.forEach((s,i)=>{
-    const y=40+i*srcH;
-    const tot=s.count;
-    const col=tot>=4?'#f87171':(tot>=2?'#fbbf24':'#38bdf8');
-    const r=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','rect');
-    r.setAttribute('x',COL_L-25);r.setAttribute('y',y-10);r.setAttribute('width',50);r.setAttribute('height',20);
-    r.setAttribute('rx',4);r.setAttribute('fill',col);r.setAttribute('opacity',.7);
-    g.appendChild(r);
-    const t=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','text');
-    t.setAttribute('x',COL_L);t.setAttribute('y',y+3);t.setAttribute('text-anchor','middle');
-    t.setAttribute('font-size','11');t.setAttribute('fill','#fff');t.setAttribute('font-weight','700');
-    t.textContent=tot;g.appendChild(t);
-    const lbl=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','text');
-    lbl.setAttribute('x',COL_L+35);lbl.setAttribute('y',y+4);lbl.setAttribute('font-size','9');
-    lbl.setAttribute('fill','var(--fg)');lbl.textContent=s.url.split('/').pop()||'api';
-    g.appendChild(lbl);
-  });
-  
-  // Right column: GPU targets (per host from fleet data, stub)
-  const targets=[{name:'GPU0',load:0},{name:'GPU1',load:0}];
-  targets.forEach((t,i)=>{
-    const y=60+i*60;
-    const r=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','rect');
-    r.setAttribute('x',COL_R-20);r.setAttribute('y',y-12);r.setAttribute('width',40);r.setAttribute('height',24);
-    r.setAttribute('rx',4);r.setAttribute('fill','#4ade80');r.setAttribute('opacity',.6);
-    g.appendChild(r);
-    const txt=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','text');
-    txt.setAttribute('x',COL_R);txt.setAttribute('y',y+4);txt.setAttribute('text-anchor','middle');
-    txt.setAttribute('font-size','10');txt.setAttribute('fill','#fff');txt.setAttribute('font-weight','700');
-    txt.textContent=t.name;g.appendChild(txt);
-  });
-  
-  // Flow curves (Bezier from source to targets)
-  srcs.forEach((s,si)=>{
-    const sy=40+si*srcH;
-    const flowPerReq=s.count;
-    // Animate 1-3 flowing circles per source
-    const nFlow=Math.min(8,flowPerReq);
-    for(let fi=0;fi<nFlow;fi++){
-      const ty=60+Math.random()*120;
-      const path=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','path');
-      const cp1X=COL_L+80, cp1Y=sy;
-      const cp2X=COL_R-80, cp2Y=ty;
-      path.setAttribute('d',`M ${COL_L} ${sy} C ${cp1X} ${cp1Y} ${cp2X} ${cp2Y} ${COL_R} ${ty}`);
-      path.setAttribute('stroke','none');path.setAttribute('fill','none');
-      path.setAttribute('stroke-width',1);
-      g.appendChild(path);
-      
-      const circle=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','circle');
-      const col=flowPerReq>=4?'#f87171':(flowPerReq>=2?'#fbbf24':'#38bdf8');
-      circle.setAttribute('r',4);circle.setAttribute('fill',col);
-      circle.setAttribute('opacity',.8);
-      
-      const anim=svg.ownerDocument.createElementNS('http://www.w3.org/2000/svg','animateMotion');
-      anim.setAttribute('dur',(2.5+Math.random()*.8).toFixed(2)+'s');anim.setAttribute('repeatCount','indefinite');
-      anim.setAttribute('path',`M ${COL_L} ${sy} C ${cp1X} ${cp1Y} ${cp2X} ${cp2Y} ${COL_R} ${ty}`);
-      circle.appendChild(anim);
-      g.appendChild(circle);
-    }
-  });
-  
-  svg.appendChild(g);
-  
-  // Stats row
-  const tot=srcs.reduce((a,s)=>a+s.count,0);
-  const maxAge=srcs.reduce((a,s)=>Math.max(a,s.age),0);
-  document.getElementById('qstats').innerHTML=`
-    <div><strong>Total in-flight:</strong> ${tot} request(s)</div>
-    <div><strong>Oldest request:</strong> ${(maxAge/1000).toFixed(1)}s ago</div>
-    <div><strong>Sources:</strong> ${srcs.length} upstream(s)</div>
-  `;
+  qhistTick++;
+  if(qhistTick%3===1) refreshQhist(hosts);
 }
+function refreshQhist(hosts){
+  fetch('/gpu/events?kind=request&limit=400').then(r=>r.json()).then(d=>{
+    const canvas=document.getElementById('qhist');
+    if(!canvas||!window.Chart) return;
+    const now=Date.now();
+    const localHost=(hosts||[]).find(h=>h.is_self);
+    const localName=localHost?localHost.name:'local';
+    const hostNameOf=e=>{
+      const u=String(e.chosen_upstream||'local');
+      if(u==='local'||u.indexOf('127.0.0.1')>=0||u.indexOf('localhost')>=0) return localName+' (here)';
+      const h=(hosts||[]).find(x=>x.url===u);
+      return h?h.name+(h.is_self?' (here)':''):qstr(u);
+    };
+    const series={};
+    let done=0;
+    for(const e of (d.events||[])){
+      if(!e.ts_iso) continue;
+      const t=new Date(e.ts_iso); if(isNaN(t)) continue;
+      const dm=Math.floor((now-t.getTime())/60000); if(dm<0||dm>29) continue;
+      const nm=hostNameOf(e);
+      const s=series[nm]||(series[nm]={counts:new Array(30).fill(0),color:colors[Object.keys(series).length%colors.length]});
+      s.counts[29-dm]++; done++;
+    }
+    const labels=[];
+    for(let i=29;i>=0;i--) labels.push(i===0?'now':(i%5===0?i+'m':''));
+    const datasets=Object.keys(series).sort().map(nm=>({label:nm,data:series[nm].counts,backgroundColor:series[nm].color,stack:'s',borderRadius:2,maxBarThickness:12}));
+    const opts={responsive:true,maintainAspectRatio:false,animation:false,
+      interaction:{mode:'index',intersect:false},
+      plugins:{legend:{display:datasets.length>1,position:'bottom',labels:{color:'#8b949e',boxWidth:8,boxHeight:8,font:{size:9},padding:6}}},
+      scales:{x:{stacked:true,grid:{display:false},ticks:{color:'#8b949e',font:{size:8},autoSkip:false,maxRotation:0}},
+              y:{stacked:true,beginAtZero:true,grid:{color:'rgba(139,148,158,.1)'},ticks:{color:'#8b949e',font:{size:8},precision:0}}}};
+    if(!qhist){
+      qhist=new Chart(canvas.getContext('2d'),{type:'bar',data:{labels,datasets},options:opts});
+    }else{
+      qhist.data.labels=labels;
+      qhist.data.datasets=datasets;
+      qhist.options.plugins.legend.display=datasets.length>1;
+      qhist.update('none');
+    }
+    if(qhist.$done!==undefined && qhist.$done!==done){/* noop */}
+    qhist.$done=done;
+    const holder=canvas.parentElement;
+    if(holder && done===0 && !holder._emptyNote){
+      holder._emptyNote=document.createElement('div');
+      holder._emptyNote.textContent='no completed requests in the last 30 min';
+      holder._emptyNote.style.cssText='position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:.75rem;color:var(--mut);pointer-events:none';
+      holder.appendChild(holder._emptyNote);
+    }else if(holder && done>0 && holder._emptyNote){
+      holder._emptyNote.remove();holder._emptyNote=null;
+    }
+  }).catch(()=>{});
+}
+
 function tick(){
   fetch('/gpu/fleet').then(r=>r.json()).then(d=>{
     document.getElementById('err').textContent='';
     if(!pie && window.Chart) mkPie();
     // queue panel
-    const q=document.getElementById('queuebody');
-    if(q){
-      const qq=(d.queue||[]);
-      drawQueueVis(qq);
-      if(!qq.length){
-        q.innerHTML='<tr><td colspan="4" style="color:var(--mut)">queue empty — all GPUs idle</td></tr>';
-      } else {
-        q.innerHTML=qq.map(x=>{
-          const c=x.count, cls=c>=4?'c-hot':(c>=2?'c-warn':'c-ok');
-          return `<tr><td>${x.name||x.url}</td><td><span class="chip ${cls}">${c}</span></td>`+
-                 `<td>${(x.age_ms/1000).toFixed(1)}s</td><td>${x.url||''}</td></tr>`;
-        }).join('');
-      }
-      const tot=qq.reduce((s,x)=>s+x.count,0);
-      const qEl=document.getElementById('qtotal');
-      if(qEl){qEl.textContent=tot;qEl.className='chip '+(tot>=4?'c-hot':(tot>=1?'c-warn':'c-ok'));}
-    }
+    const qq=(d.queue||[]);
+    drawQueueVis(qq, d.hosts||[]);
+    const tot=qq.reduce((s,x)=>s+x.count,0);
+    const qEl=document.getElementById('qtotal');
+    if(qEl){qEl.textContent=tot;qEl.className='chip '+(tot>=4?'c-hot':(tot>=1?'c-warn':'c-ok'));}
     // route banner
     const route=d.would_route_to||'(local fallback — routing off or no candidates)';
     const el=document.getElementById('route');
@@ -866,6 +1268,7 @@ function tick(){
       pie.data.datasets[0].backgroundColor=hosts.map((h,i)=>colors[i%colors.length]);
       const rr=hosts.map(h=>h.url===d.would_route_to);
       pie.update('none');
+      pie.draw();
       document.getElementById('fleetcap').textContent=pie._total.toFixed(1);
       document.getElementById('why').textContent=hosts.map(h=>`${h.name} ${h.score.capacity.toFixed(1)}pts (free ${(h.score.free_mb/1024).toFixed(1)}GB, util ${h.score.avg_util}%, ${h.score.max_temp}°C)`).join(' · ');
     }
@@ -873,21 +1276,34 @@ function tick(){
     // detail table
     const tb=document.querySelector('#t tbody');tb.innerHTML='';
     for(const h of (d.hosts||[])){
-      const gpus=h.gpus&&h.gpus.length?h.gpus:[{name:'—',utilization_pct:0,memory_used_mb:0,memory_total_mb:0,temperature_c:0}];
+      const offline = !h.online;
+      const gpus=(h.gpus&&h.gpus.length)?h.gpus:[{name:offline?'not reporting':'—',utilization_pct:0,memory_used_mb:0,memory_total_mb:0,temperature_c:0}];
       for(const [i,g] of gpus.entries()){
         const tr=document.createElement('tr');
+        if(offline) tr.style.opacity='.55';
         const utilCls=g.utilization_pct>90?'c-hot':(g.utilization_pct>60?'c-warn':'c-ok');
         const tCls=g.temperature_c>=85?'c-hot':(g.temperature_c>=75?'c-warn':'c-ok');
         const tBad = h.mode==='push' ? ' <span class="hbadge" style="background:rgba(163,113,247,.18);color:#a371f7" title="push-mode: agent POSTs samples to hub">📡 PUSH</span>' : (h.is_self?' <span style="color:#58a6ff">·</span>':'');
-        tr.innerHTML=`<td>${i===0?h.name+tBad:''}</td>
+        const tOff = offline ? ' <span class="chip c-hot" title="no samples received from this host — daemon down or agent not running">OFFLINE</span>' : '';
+        tr.innerHTML=`<td>${i===0?h.name+tBad+tOff:''}</td>
           <td>${g.name}</td>
-          <td><span class="chip ${utilCls}">${g.utilization_pct}%</span><div class="utilbar"><i style="width:${g.utilization_pct}%"></i></div></td>
-          <td>${(g.memory_used_mb/1024).toFixed(1)} / ${(g.memory_total_mb/1024).toFixed(1)} GB</td>
-          <td><span class="chip ${tCls}">${g.temperature_c}°C</span></td>
-          <td>${h.last_seen_s_ago!=null?h.last_seen_s_ago.toFixed(0)+'s':'—'}</td>`;
+          <td><span class="chip ${utilCls}">${offline?'—':g.utilization_pct+'%'}</span><div class="utilbar"><i style="width:${offline?0:g.utilization_pct}%"></i></div></td>
+          <td>${offline?'—':(g.memory_used_mb/1024).toFixed(1)+' / '+(g.memory_total_mb/1024).toFixed(1)+' GB'}</td>
+          <td><span class="chip ${tCls}">${offline?'—':g.temperature_c+'°C'}</span></td>
+          <td>${h.last_seen_s_ago!=null?h.last_seen_s_ago.toFixed(0)+'s':(offline?'never':'—')}</td>`;
         tb.appendChild(tr);
       }
     }
+    fetch('/gpu/tasks').then(r=>r.json()).then(td=>{
+      const t=document.querySelector('#tasks tbody'); if(!t) return;
+      const stCls=s=>s==='done'?'c-ok':s==='blocked'?'c-hot':s==='active'?'c-warn':'c-ok';
+      t.innerHTML=(td.tasks||[]).map(x=>
+        `<tr><td>${x.host}</td><td>${x.kind||x.id}</td>`+
+        `<td><span class="chip ${stCls(x.state)}">${x.state}</span></td>`+
+        `<td>${x.pct!=null?x.pct+'%':'—'}</td><td class="score" style="white-space:normal">${x.detail||''}</td></tr>`
+      ).join('')||'<tr><td colspan="5" class="score">no delegated tasks</td></tr>';
+      if(!(td.tasks||[]).length) t.innerHTML='<tr><td colspan="5" class="score">no delegated tasks</td></tr>';
+    }).catch(()=>{});
   }).catch(e=>{document.getElementById('err').textContent='poll failed: '+e;});
 }
 function drawEvents(){
@@ -903,7 +1319,7 @@ function drawEvents(){
       const eid=e.id!=null?e.id:(e.ts_iso+e.kind);
       if(lastEventId && eid>lastEventId){
         const upRaw=String(e.chosen_upstream||'');
-        const gpuHost=(e.why||'').trim()||upRaw.replace(/^https?:\/\//,'').replace(/:1143[45]$/,'');
+        const gpuHost=(e.why||'').trim()||qstr(upRaw).replace(/:1143[45]$/,'');
         if(e.kind==='request'&&e.duration_ms!=null){
           toast('done',(e.model||e.path||'request')+' — done',
             `${((e.duration_ms/1000).toFixed(1))}s · GPU: ${gpuHost||'?'} · status ${e.status||e.status_code||'200'}`,7000);
@@ -917,18 +1333,22 @@ function drawEvents(){
         }
       }
       if(typeof eid==='number') lastEventId=Math.max(lastEventId,eid);
+      // Never dress an unknown kind up as a "request" — that made ingest
+      // heartbeats look like empty request rows.
       const kindChip = e.kind==='routing'?'<span class="chip c-warn">routing</span>':
                       e.kind==='error'?'<span class="chip c-hot">error</span>':
+                      e.kind==='gpu_ingest'?'<span class="chip c-dim">ingest</span>':
+                      e.kind?`<span class="chip c-ok">${e.kind}</span>`:
                       '<span class="chip c-ok">request</span>';
       const up=e.chosen_upstream||'';
       const upShort=up.replace('http://','').replace(':11434','').replace(':11435','');
       const when=e.ts_iso?e.ts_iso.slice(11,19):'';
       return `<tr><td>${when}</td><td>${kindChip}</td>
-        <td>${e.model?e.model:(e.path||'')}</td>
-        <td>${upShort}</td>
-        <td class="score" style="white-space:normal">${e.why||''}</td>
-        <td>${e.status||''}</td>
-        <td>${e.duration_ms!=null?(e.duration_ms/1000).toFixed(2)+'s':''}</td></tr>`;
+        <td>${e.model?e.model:(e.path?e.path:'<span class="dimcell">—</span>')}</td>
+        <td>${upShort||'<span class="dimcell">—</span>'}</td>
+        <td class="score whycell" title="${esc(e.why||'')}">${e.why?esc(e.why):'<span class="dimcell">—</span>'}</td>
+        <td>${e.status||'<span class="dimcell">—</span>'}</td>
+        <td>${e.duration_ms!=null?(e.duration_ms/1000).toFixed(2)+'s':'<span class="dimcell">—</span>'}</td></tr>`;
     }).join('');
   }).catch(()=>{});
 }
