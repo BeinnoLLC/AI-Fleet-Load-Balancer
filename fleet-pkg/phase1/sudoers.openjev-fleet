@@ -1,0 +1,12 @@
+# /etc/sudoers.d/openjev-fleet - what the `fleet` user (used by Hermes/Claude on the main machine) may do as root.
+# Everything goes through ONE root-owned wrapper with fixed subcommands; arbitrary commands, shells,
+# package installs and editing files are NOT allowed.
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root update
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root update --check
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root update --force
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root update --version *
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root rollback
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root restart
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root apt-update
+fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root apt-upgrade
+fleet ALL=(root) NOPASSWD: /usr/bin/tailscale status

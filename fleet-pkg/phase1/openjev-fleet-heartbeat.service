@@ -1,0 +1,17 @@
+[Unit]
+Description=OpenJev site controller heartbeat (outbound only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/openjev-fleet/current/fleetctl.py run-heartbeat
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=full
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/openjev-fleet /etc/openjev
+
+[Install]
+WantedBy=multi-user.target

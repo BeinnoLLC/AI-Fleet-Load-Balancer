@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""fleetctl - control the OpenJev fleet from the site controller VM (and the hub operator on .11).
+
+On the VM:   fleetctl version | status | update [--check] | rollback | logs [-n N] | restart | selfcheck
+             fleetctl nodes|deploy|rollout|exec   (placeholders until phase 2: Windows nodes)
+On the hub:  fleetctl hub init|token|nodes|approve|revoke|publish|audit|config   (needs fleet_node.py)
+Over SSH:    fleetctl gate --mode ro|rw   (use as an authorized_keys forced command; allowlist only)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fleet_client as fc  # noqa: E402
+import fleet_platform as fp  # noqa: E402
+
+ROOT_WRAPPER = "/usr/local/sbin/openjev-fleet-root"
+RO_CMDS = {"version", "status", "logs", "nodes", "selfcheck", "audit"}
+RW_CMDS = RO_CMDS | {"update", "rollback", "restart"}
+
+
+def out(o) -> None:
+    print(o if isinstance(o, str) else json.dumps(o, indent=2, default=str))
+
+
+def need_root(cmd: list) -> int:
+    """update/rollback/restart act on /opt and systemd: go through the fixed sudo wrapper when not root."""
+    if hasattr(os, "geteuid") and os.geteuid() != 0 and not os.environ.get("FLEET_NO_SUDO"):
+        return subprocess.call(["sudo", "-n", ROOT_WRAPPER] + cmd)
+    return -1
+
+
+def cmd_version(a) -> int:
+    rel = fc.current_release()
+    from_ = fc.load_state().get("last_update")
+    out({"version": rel.get("version"), "build": rel.get("build"), "channel": rel.get("channel"), "last_update": from_})
+    return 0
+
+
+def cmd_status(a) -> int:
+    cfg = fp.load_conf()
+    node = fc.load_node()
+    rel = fc.current_release()
+    hb = {}
+    try:
+        with open(os.path.join(fp.DATA_DIR, "heartbeat.json")) as fh:
+            hb = json.load(fh)
+    except (OSError, ValueError):
+        pass
+    hub = fc.hub_url(cfg, node) or hb.get("hub") or ""
+    node = node or {"name": hb.get("name")}
+    hub_ok = None
+    if hub:
+        try:
+            hub_ok = fc.http_json("GET", hub + "/fleet/pubkey", timeout=5, cfg=cfg)[0] == 200
+        except Exception:
+            hub_ok = False
+    cur = os.path.join(fp.APP_ROOT, "current")
+    out({"name": node.get("name"), "joined": bool(node.get("token") or hb.get("name")), "hub": hub, "hub_reachable": hub_ok,
+         "version": rel.get("version"), "current": fp.os.path.basename(os.path.realpath(cur)) if os.path.islink(cur) else None,
+         "heartbeat": {"age_s": round(time.time() - hb["ts"]) if hb.get("ts") else None, "ok": hb.get("ok"), "err": hb.get("err")},
+         "services": {s: fp.service_active(s) for s in ("heartbeat",)}, "timer_active": subprocess.call(["systemctl", "is-active", "--quiet", "openjev-fleet-update.timer"]) == 0,
+         "stats": fp.host_stats()})
+    return 0
+
+
+def cmd_update(a) -> int:
+    r = need_root(["update"] + (["--check"] if a.check else []) + (["--force"] if a.force else []) + (["--version", a.version] if a.version else []))
+    if r >= 0:
+        return r
+    import fleet_update as fu
+    res = fu.update(fp.load_conf(), force=a.force, version=a.version, dry_run=a.check)
+    out(res)
+    return 0 if res["result"] in ("up-to-date", "updated", "available") else 1
+
+
+def cmd_rollback(a) -> int:
+    r = need_root(["rollback"])
+    if r >= 0:
+        return r
+    import fleet_update as fu
+    res = fu.rollback("manual")
+    out(res)
+    return 0 if res.get("ok") else 1
+
+
+def cmd_restart(a) -> int:
+    r = need_root(["restart"])
+    if r >= 0:
+        return r
+    return 0 if fp.service_restart("heartbeat") else 1
+
+
+def cmd_logs(a) -> int:
+    return subprocess.call(["journalctl", "--no-pager", "-n", str(max(1, min(a.n, 2000))), "-u", "openjev-fleet-*"])
+
+
+def cmd_selfcheck(a) -> int:
+    import fleet_sign, fleet_update  # noqa: F401  (imports are the check)
+    seed = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"
+    ok = fleet_sign.verify(fleet_sign.public_key(seed), b"", fleet_sign.sign(seed, b""))
+    out({"ok": ok, "release": fc.current_release()})
+    return 0 if ok else 1
+
+
+def cmd_run_heartbeat(a) -> int:
+    fc.heartbeat_loop(fp.load_conf())
+    return 0
+
+
+def cmd_placeholder(a) -> int:
+    out({"error": f"'{a.cmd}' arrives with phase 2 (Windows GPU nodes). Phase 1 manages this controller only."})
+    return 3
+
+
+def _hub_state():
+    try:
+        import fleet_node
+    except ImportError:
+        sys.exit("hub commands need fleet_node.py (hub-side file, not part of the site-controller bundle)")
+    return fleet_node.FleetState()
+
+
+def _ttl(s: str) -> int:
+    m = re.match(r"^(\d+)([smhd]?)$", s)
+    if not m:
+        raise SystemExit("ttl like 3600, 90m, 24h, 7d")
+    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+
+
+def cmd_hub(a) -> int:
+    st = _hub_state()
+    act = a.hub_cmd
+    if act == "init":
+        pub = st.init_keys()
+        tok = st.init_admin(rotate=a.rotate)
+        out({"root_pubkey": pub, "fingerprint": __import__("fleet_sign").fingerprint(pub), "state_dir": st.dir,
+             "admin_token": tok or "(already exists; use --rotate to create a new one)"})
+    elif act == "token":
+        if a.tok_cmd == "create":
+            out({"join_token": st.create_join_token(a.label, _ttl(a.ttl), a.max_uses, a.auto_approve, a.channel), "note": "shown once; hand it to the installer, never commit it"})
+        elif a.tok_cmd == "list":
+            out(st.list_join_tokens())
+        else:
+            out({"revoked": st.revoke_join_token(a.id)})
+    elif act == "nodes":
+        out(st.nodes())
+    elif act in ("approve", "revoke"):
+        out({act: st.set_status(a.name, "approved" if act == "approve" else "revoked")})
+    elif act == "publish":
+        m = st.publish(a.channel, a.src or os.path.dirname(os.path.abspath(__file__)))
+        out({k: m[k] for k in ("channel", "version", "build", "sha256", "size")})
+    elif act == "audit":
+        out(st.audit_tail(a.n))
+    elif act == "config":
+        if a.kv:
+            vals = {}
+            for kv in a.kv:
+                k, v = kv.split("=", 1)
+                vals[k] = json.loads(v) if v[:1] in "[{0123456789tfn" else v
+            out(st.set_config(**vals))
+        else:
+            out(st.config())
+    return 0
+
+
+def cmd_gate(a) -> int:
+    """SSH forced-command filter: only allowlisted fleetctl subcommands, no shell."""
+    raw = os.environ.get("SSH_ORIGINAL_COMMAND", "")
+    try:
+        t = shlex.split(raw)
+    except ValueError:
+        t = []
+    if t and os.path.basename(t[0]) == "fleetctl":
+        t = t[1:]
+    allowed = RW_CMDS if a.mode == "rw" else RO_CMDS
+    if not t or t[0] not in allowed:
+        print(f"fleetctl gate ({a.mode}): command not allowed: {raw!r}. allowed: {sorted(allowed)}", file=sys.stderr)
+        return 126
+    return main(t)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="fleetctl", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = p.add_subparsers(dest="cmd", required=True)
+    s.add_parser("version").set_defaults(fn=cmd_version)
+    s.add_parser("status").set_defaults(fn=cmd_status)
+    u = s.add_parser("update"); u.add_argument("--check", action="store_true"); u.add_argument("--force", action="store_true"); u.add_argument("--version")
+    u.set_defaults(fn=cmd_update)
+    s.add_parser("rollback").set_defaults(fn=cmd_rollback)
+    s.add_parser("restart").set_defaults(fn=cmd_restart)
+    lg = s.add_parser("logs"); lg.add_argument("-n", type=int, default=100); lg.set_defaults(fn=cmd_logs)
+    s.add_parser("selfcheck").set_defaults(fn=cmd_selfcheck)
+    s.add_parser("run-heartbeat", help="service entry point (systemd)").set_defaults(fn=cmd_run_heartbeat)
+    for n in ("nodes", "deploy", "rollout", "exec"):
+        pp = s.add_parser(n); pp.add_argument("rest", nargs="*"); pp.set_defaults(fn=cmd_placeholder)
+    g = s.add_parser("gate"); g.add_argument("--mode", choices=("ro", "rw"), default="ro"); g.set_defaults(fn=cmd_gate)
+    h = s.add_parser("hub"); hs = h.add_subparsers(dest="hub_cmd", required=True); h.set_defaults(fn=cmd_hub)
+    i = hs.add_parser("init"); i.add_argument("--rotate", action="store_true")
+    t = hs.add_parser("token"); ts = t.add_subparsers(dest="tok_cmd", required=True)
+    tc = ts.add_parser("create"); tc.add_argument("--label", default=""); tc.add_argument("--ttl", default="24h"); tc.add_argument("--max-uses", type=int, default=1)
+    tc.add_argument("--auto-approve", action="store_true"); tc.add_argument("--channel", default="site-controller")
+    ts.add_parser("list"); tr = ts.add_parser("revoke"); tr.add_argument("id")
+    hs.add_parser("nodes")
+    for n in ("approve", "revoke"):
+        hs.add_parser(n).add_argument("name")
+    pb = hs.add_parser("publish"); pb.add_argument("--channel", default="site-controller"); pb.add_argument("--src")
+    au = hs.add_parser("audit"); au.add_argument("-n", type=int, default=50)
+    cf = hs.add_parser("config"); cf.add_argument("kv", nargs="*")
+    return p
+
+
+def main(argv=None) -> int:
+    a = build_parser().parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -2400,6 +2400,15 @@ def _build_app() -> FastAPI:
             return JSONResponse({"ok": False, "error": "lease is local-only"}, status_code=403)
         return await _relay(request, f"{base}/gpu/lease")
 
+    # Fleet control channel (join / heartbeat / signed releases / admin): only when FLEET_ROLE=hub|site-hub.
+    # Must be registered before the catch-all proxy route below.
+    try:
+        import fleet_node
+        if fleet_node.enabled():
+            fleet_node.mount(app, lambda: [h.get("name") for h in (state["gpu"].hosts.load() if state.get("gpu") else [])])
+    except Exception as e:  # never let the optional control channel stop the front
+        print(f"fleet_node: control channel NOT mounted: {e}", flush=True)
+
     @app.api_route("/{path:path}",
                    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
     async def catchall(path: str, request: Request):

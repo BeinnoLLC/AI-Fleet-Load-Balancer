@@ -1,0 +1,19 @@
+#!/bin/bash
+# Root-side helper for the `fleet` user (only entry point the sudoers drop-in allows). Fixed subcommands, validated args.
+set -euo pipefail
+FC=/opt/openjev-fleet/current/fleetctl.py
+case "${1:-}" in
+  update)
+    shift
+    ARGS=()
+    while [ $# -gt 0 ]; do case "$1" in
+      --check|--force) ARGS+=("$1"); shift;;
+      --version) [[ "${2:-}" =~ ^[A-Za-z0-9._+-]{1,64}$ ]] || { echo "bad version" >&2; exit 2; }; ARGS+=("$1" "$2"); shift 2;;
+      *) echo "bad argument" >&2; exit 2;; esac; done
+    exec python3 "$FC" update "${ARGS[@]}";;
+  rollback) exec python3 "$FC" rollback;;
+  restart) exec python3 "$FC" restart;;
+  apt-update) exec /usr/bin/apt-get update;;
+  apt-upgrade) export DEBIAN_FRONTEND=noninteractive; exec /usr/bin/apt-get -y -o Dpkg::Options::=--force-confold upgrade;;
+  *) echo "usage: openjev-fleet-root update [--check|--force|--version V] | rollback | restart | apt-update | apt-upgrade" >&2; exit 2;;
+esac

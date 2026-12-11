@@ -1,0 +1,9 @@
+[Unit]
+Description=OpenJev site controller self-update (signed release, health check, rollback)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/openjev-fleet/current/fleetctl.py update
+TimeoutStartSec=600
