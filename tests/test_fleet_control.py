@@ -133,6 +133,42 @@ class Release(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.d, "escape.txt")))
 
 
+def start_fake_edge(target, cf):
+    """Stand-in for Cloudflare Access + NginxProxyManager: demands the service-token headers, adds the
+    forwarding headers a real proxy adds (so the hub sees a proxied client), and relays the request."""
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class H(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def handle_any(self):
+            if self.headers.get("CF-Access-Client-Id") != cf["CF_ACCESS_CLIENT_ID"] or self.headers.get("CF-Access-Client-Secret") != cf["CF_ACCESS_CLIENT_SECRET"]:
+                self.send_response(403); self.end_headers(); self.wfile.write(b"cf access denied"); return
+            body = self.rfile.read(int(self.headers.get("Content-Length") or 0)) or None
+            hdrs = {k: v for k, v in self.headers.items() if k.lower() not in ("host", "connection", "content-length")}
+            hdrs.update({"X-Forwarded-For": "203.0.113.9", "CF-Connecting-IP": "203.0.113.9", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "fleet.example.test"})
+            req = urllib.request.Request(target + self.path, data=body, headers=hdrs, method=self.command)
+            try:
+                r = urllib.request.urlopen(req, timeout=30)
+            except urllib.error.HTTPError as e:
+                r = e
+            data = r.read()
+            self.send_response(r.status if hasattr(r, "status") else r.code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = handle_any
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+
 def free_port():
     s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
 
@@ -158,15 +194,17 @@ class E2E(unittest.TestCase):
         py = os.path.join(ROOT, ".venv", "bin", "python")
         cls.proc = subprocess.Popen([py if os.path.exists(py) else sys.executable, os.path.join(ROOT, "ollama_front.py")], cwd=cls.d, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.direct = f"http://127.0.0.1:{cls.port}"
+        cls.cf = {"CF_ACCESS_CLIENT_ID": "test-id.access", "CF_ACCESS_CLIENT_SECRET": "test-secret"}
         for _ in range(60):
             try:
-                if fc.http_json("GET", cls.url + "/fleet/pubkey", timeout=2)[0] == 200:
+                if fc.http_json("GET", cls.direct + "/fleet/pubkey", timeout=2)[0] == 200:
                     break
             except Exception:
                 time.sleep(0.5)
         else:
             raise RuntimeError("front did not start")
+        cls.proxy, cls.url = start_fake_edge(cls.direct, cls.cf)
         # act as the VM
         cls.old = (fp.APP_ROOT, fp.DATA_DIR)
         fp.APP_ROOT, fp.DATA_DIR = os.path.join(cls.d, "app"), os.path.join(cls.d, "data")
@@ -175,6 +213,7 @@ class E2E(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         fp.APP_ROOT, fp.DATA_DIR = cls.old
+        cls.proxy.shutdown()
         cls.proc.terminate()
         try:
             cls.proc.wait(8)
@@ -187,7 +226,7 @@ class E2E(unittest.TestCase):
 
     def _raw(self, op, headers, args):
         import urllib.request, urllib.error
-        req = urllib.request.Request(self.url + "/fleet/admin/call", data=json.dumps({"op": op, "args": args}).encode(), headers={"Content-Type": "application/json", **headers})
+        req = urllib.request.Request(self.direct + "/fleet/admin/call", data=json.dumps({"op": op, "args": args}).encode(), headers={"Content-Type": "application/json", **headers})
         try:
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, json.loads(r.read())
@@ -207,7 +246,7 @@ class E2E(unittest.TestCase):
         zp = os.path.join(self.d, "v1.zip")
         code, _ = 0, fc.http_download  # (bundle pulled via the hub below once joined)
         jt = self.st.create_join_token("sim", ttl_s=600)
-        cfg = {"FLEET_HUB_URL": self.url, "FLEET_JOIN_TOKEN": jt, "FLEET_NODE_NAME": "site-vm", "FLEET_ROLE": "site-controller"}
+        cfg = {**self.cf, "FLEET_HUB_URL": self.url, "FLEET_JOIN_TOKEN": jt, "FLEET_NODE_NAME": "site-vm", "FLEET_ROLE": "site-controller"}
 
         # 1. join -> pending; heartbeat refused until approved
         node = fc.ensure_joined(cfg)
@@ -218,7 +257,7 @@ class E2E(unittest.TestCase):
         code, hb = fc.heartbeat_once(cfg, node)
         self.assertEqual(code, 200)
         self.assertEqual(hb["latest"]["version"], m1["version"])
-        sites = fc.http_json("GET", self.url + "/fleet/sites")[1]["sites"]
+        sites = fc.http_json("GET", self.url + "/fleet/sites", cfg=cfg)[1]["sites"]
         self.assertTrue(sites[0]["online"])
         self.assertNotIn("token", json.dumps(sites))
         # revoked tokens stop working immediately
@@ -269,9 +308,26 @@ class E2E(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertEqual(fu.link_target(cur), m1["version"])
 
-        # 7. unauthenticated release access is refused
-        self.assertEqual(fc.http_json("GET", self.url + "/fleet/release/latest?channel=site-controller")[0], 401)
-        self.assertEqual(fc.http_json("GET", self.url + "/fleet/release/latest?channel=site-controller", token="fnt-bogus")[0], 401)
+        # 7. unauthenticated release access is refused (at the hub), and the edge refuses calls without the CF token
+        self.assertEqual(fc.http_json("GET", self.url + "/fleet/release/latest?channel=site-controller", cfg=cfg)[0], 401)
+        self.assertEqual(fc.http_json("GET", self.url + "/fleet/release/latest?channel=site-controller", token="fnt-bogus", cfg=cfg)[0], 401)
+        self.assertEqual(fc.http_json("GET", self.url + "/fleet/sites")[0], 403)
+        # 8. admin is refused when the request comes through the proxy even with the right admin token + CF token
+        self.assertEqual(fc.http_json("POST", self.url + "/fleet/admin/call", {"op": "nodes"}, cfg=cfg)[0], 403)
+        import urllib.request as ur
+        rq = ur.Request(self.url + "/fleet/admin/call", data=b'{"op":"nodes"}', headers={**fc.cf_headers(cfg), "X-Fleet-Admin": self.admin, "Content-Type": "application/json"})
+        with self.assertRaises(Exception):
+            ur.urlopen(rq, timeout=5)  # 403 from the hub
+        # 9. bootstrap package + one-line installer are served through the edge
+        bd = os.path.join(self.sdir, "bootstrap"); os.makedirs(bd, exist_ok=True)
+        open(os.path.join(bd, "site-controller.zip"), "wb").write(b"PK-test"); open(os.path.join(bd, "main-key.pub"), "w").write("ssh-ed25519 AAAA test\n")
+        rq = ur.Request(self.url + "/fleet/bootstrap/install", headers=fc.cf_headers(cfg))
+        script = ur.urlopen(rq, timeout=5).read().decode()
+        self.assertIn("https://fleet.example.test", script)  # public URL derived from X-Forwarded-Proto/Host
+        self.assertNotIn("__HUB__", script)
+        self.assertEqual(ur.urlopen(ur.Request(self.url + "/fleet/bootstrap/site-controller.zip", headers=fc.cf_headers(cfg)), timeout=5).read(), b"PK-test")
+        self.assertEqual(self.st.audit_tail(100)[-1]["event"] != "", True)
+        self.assertTrue(any(e["event"] == "join_from" and e.get("ip") == "203.0.113.9" for e in self.st.audit_tail(100)))
         audit = [e["event"] for e in self.st.audit_tail(100)]
         for ev in ("join", "node_approved", "node_revoked", "release_published"):
             self.assertIn(ev, audit)

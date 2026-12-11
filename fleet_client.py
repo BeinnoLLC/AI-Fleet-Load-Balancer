@@ -25,10 +25,17 @@ def _ctx(cfg: dict):
     return None
 
 
+def cf_headers(cfg: dict | None) -> dict:
+    """Cloudflare Access service-token headers (site.env: CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET)."""
+    cfg = cfg or {}
+    i, sec = cfg.get("CF_ACCESS_CLIENT_ID"), cfg.get("CF_ACCESS_CLIENT_SECRET")
+    return {"CF-Access-Client-Id": i, "CF-Access-Client-Secret": sec} if i and sec else {}
+
+
 def http_json(method: str, url: str, body=None, token: str | None = None, timeout: float = 15, cfg: dict | None = None):
     """-> (status, parsed-json-or-{}); HTTP errors come back as a status, network errors raise."""
     data = json.dumps(body).encode() if body is not None else None
-    headers = {"Content-Type": "application/json", "User-Agent": "openjev-fleet/1"}
+    headers = {"Content-Type": "application/json", "User-Agent": "openjev-fleet/1", **cf_headers(cfg)}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
@@ -45,7 +52,7 @@ def http_json(method: str, url: str, body=None, token: str | None = None, timeou
 
 def http_download(url: str, dest: str, token: str | None, timeout: float = 60, cfg: dict | None = None):
     """Stream to dest; returns (sha256_hex, size). Caller verifies against the signed manifest."""
-    headers = {"User-Agent": "openjev-fleet/1"}
+    headers = {"User-Agent": "openjev-fleet/1", **cf_headers(cfg)}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(url, headers=headers)

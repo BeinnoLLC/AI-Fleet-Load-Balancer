@@ -34,7 +34,7 @@ def load_conf(path: str | None = None) -> dict:
     except OSError:
         pass
     for k, v in os.environ.items():
-        if k.startswith("FLEET_"):
+        if k.startswith("FLEET_") or k in ("CF_ACCESS_CLIENT_ID", "CF_ACCESS_CLIENT_SECRET"):
             cfg[k] = v
     return cfg
 
@@ -92,9 +92,6 @@ def host_stats(extra_paths=()) -> dict:
         st["mem_mb"] = {"total": mem.get("MemTotal"), "available": mem.get("MemAvailable")}
     except (OSError, ValueError):
         pass
-    ts = tailscale_ip()
-    if ts:
-        st["tailscale_ip"] = ts
     return st
 
 

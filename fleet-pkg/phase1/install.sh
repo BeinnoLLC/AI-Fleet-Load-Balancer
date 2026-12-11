@@ -5,20 +5,19 @@
 # stored in /etc/openjev/site.env (mode 600). Nothing here listens on a network port.
 set -euo pipefail
 
-HUB="" NAME="" MAINKEY="" ROOTPUB="" SSH_FROM='100.64.0.0/10,fd7a:115c:a1e0::/48'
-JOIN_FILE="" DRY=0 INSTALL_TS=ask TRUST_KEY=0 RECONF=0
+HUB="https://fleet.beinno.com" NAME="" MAINKEY="" ROOTPUB="" SSH_FROM=any
+JOIN_FILE="" DRY=0 TRUST_KEY=0 RECONF=0
 SRC="$(cd "$(dirname "$0")" && pwd)"
 
 usage() { sed -n '2,6p' "$0"; cat <<U
 Options:
-  --hub URL              main hub, e.g. http://100.x.y.z:11434 (Tailscale IP of .11) or https://llmstudio1.hazemhagrass.com
+  --hub URL              main hub (default https://fleet.beinno.com, behind a Cloudflare Access service token)
   --name NAME            this controller's name on the hub (a-z 0-9 _ -), default: hostname
   --main-key FILE|STRING public SSH key of the main machine (e.g. ~/.ssh/id_fleet.pub copied here)
-  --ssh-from CIDRS       only accept that key from these networks (default: tailnet $SSH_FROM); 'any' to disable
+  --ssh-from CIDRS       only accept that key from these source networks (default: any; SSH arrives from localhost via cloudflared)
   --join-token-file F    read the join token from F instead of prompting
   --root-pubkey HEX      pin the hub's release-signing key (otherwise fetched and shown for confirmation)
   --trust-hub-key        non-interactive: accept the fetched hub key without asking
-  --install-tailscale / --no-install-tailscale   (default: ask)
   --reconfigure          overwrite an existing /etc/openjev/site.env
   --dry-run              print what would be done, change nothing
 U
@@ -27,7 +26,6 @@ while [ $# -gt 0 ]; do case "$1" in
   --hub) HUB="${2%/}"; shift 2;; --name) NAME="$2"; shift 2;; --main-key) MAINKEY="$2"; shift 2;;
   --ssh-from) SSH_FROM="$2"; shift 2;; --join-token-file) JOIN_FILE="$2"; shift 2;;
   --root-pubkey) ROOTPUB="$2"; shift 2;; --trust-hub-key) TRUST_KEY=1; shift;;
-  --install-tailscale) INSTALL_TS=yes; shift;; --no-install-tailscale) INSTALL_TS=no; shift;;
   --reconfigure) RECONF=1; shift;; --dry-run) DRY=1; shift;; -h|--help) usage; exit 0;;
   *) echo "unknown option $1" >&2; usage >&2; exit 2;; esac; done
 
@@ -39,7 +37,6 @@ die() { echo "install: $*" >&2; exit 1; }
 command -v systemctl >/dev/null || die "systemd required"
 command -v python3 >/dev/null || die "python3 required (apt install python3)"
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' || die "python3 >= 3.9 required"
-[ -n "$HUB" ] || die "--hub is required"
 [ -n "$MAINKEY" ] || die "--main-key is required (public key only)"
 NAME="${NAME:-$(hostname | tr 'A-Z.' 'a-z-')}"
 [[ "$NAME" =~ ^[a-z0-9][a-z0-9_-]{1,40}$ ]] || die "bad --name '$NAME'"
@@ -52,12 +49,16 @@ case "$KEYLINE" in ssh-ed25519\ *|ssh-rsa\ *|ecdsa-sha2-*\ *|sk-ssh-ed25519@open
 case "$KEYLINE" in *PRIVATE*) die "that is a private key - pass the .pub file";; esac
 KEYBLOB="$(echo "$KEYLINE" | awk '{print $2}')"
 
-# ---- Tailscale (no auth key is ever handled here) ---------------------------
-say "Tailscale"
-if ! command -v tailscale >/dev/null; then
-  if [ "$INSTALL_TS" = ask ]; then read -r -p "Tailscale is not installed. Install it with the official script (https://tailscale.com/install.sh)? [Y/n] " a; [[ "${a:-y}" =~ ^[Yy] ]] && INSTALL_TS=yes || INSTALL_TS=no; fi
-  if [ "$INSTALL_TS" = yes ]; then run bash -c 'curl -fsSL https://tailscale.com/install.sh | sh'; else echo "skipped - install Tailscale (or WireGuard, see DEPLOY-PHASE1.md) yourself before the hub URL can be reached"; fi
+# ---- Cloudflare Access service token (hidden input or env; never echoed, never in argv) ----
+CFID="${CF_ACCESS_CLIENT_ID:-}"; CFSEC="${CF_ACCESS_CLIENT_SECRET:-}"
+if [ -z "$CFID" ] && [ "$DRY" != 1 ] && [[ "$HUB" == https://* ]]; then
+  read -r -s -p "Cloudflare Access client id (input hidden, empty = none): " CFID < /dev/tty; echo
+  [ -z "$CFID" ] || { read -r -s -p "Cloudflare Access client secret (hidden): " CFSEC < /dev/tty; echo; }
 fi
+cfget() { # cfget URL  -> stdout; headers passed through curl -K on stdin so they never appear in `ps`
+  if [ -n "$CFID" ]; then printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' "$CFID" "$CFSEC" | curl -fsS -m 15 -K - "$1"
+  else curl -fsS -m 15 "$1"; fi
+}
 
 # ---- fleet user + ssh key ---------------------------------------------------
 say "User 'fleet' and SSH key"
@@ -101,19 +102,19 @@ else
   JT=""
   if [ -n "$JOIN_FILE" ]; then JT="$(head -n1 "$JOIN_FILE" | tr -d '[:space:]')"
   elif [ "$DRY" = 1 ]; then JT="(prompted)"
-  else read -r -s -p "Join token from the hub operator (input hidden): " JT; echo; fi
+  else read -r -s -p "Join token from the hub operator (input hidden): " JT < /dev/tty; echo; fi
   [ -n "$JT" ] || die "join token required"
   if [ -z "$ROOTPUB" ] && [ "$DRY" != 1 ]; then
-    J="$(curl -fsS -m 10 "$HUB/fleet/pubkey" 2>/dev/null || true)"
+    J="$(cfget "$HUB/fleet/pubkey" 2>/dev/null || true)"
     ROOTPUB="$(printf '%s' "$J" | python3 -c 'import sys,json
 try: print(json.load(sys.stdin)["pubkey"])
 except Exception: pass')"
     FP="$(printf '%s' "$J" | python3 -c 'import sys,json
 try: print(json.load(sys.stdin)["fingerprint"])
 except Exception: pass')"
-    [ -n "$ROOTPUB" ] || die "could not fetch the hub release key from $HUB/fleet/pubkey (is the hub reachable / Tailscale up?). Re-run with --root-pubkey HEX"
+    [ -n "$ROOTPUB" ] || die "could not fetch the hub release key from $HUB/fleet/pubkey (is the hub reachable and the Cloudflare Access token right?). Re-run with --root-pubkey HEX"
     echo "Hub release-signing key fingerprint: $FP   (compare with 'fleetctl hub init' output on the main machine)"
-    if [ "$TRUST_KEY" != 1 ]; then read -r -p "Pin this key? [y/N] " a; [[ "$a" =~ ^[Yy] ]] || die "aborted - key not trusted"; fi
+    if [ "$TRUST_KEY" != 1 ]; then read -r -p "Pin this key? [y/N] " a < /dev/tty; [[ "$a" =~ ^[Yy] ]] || die "aborted - key not trusted"; fi
   fi
   if [ "$DRY" = 1 ]; then echo "[dry-run] would write site.env (mode 600): hub=$HUB name=$NAME role=site-controller"; else
     umask 077
@@ -125,6 +126,8 @@ FLEET_ROLE=site-controller
 FLEET_HEARTBEAT_S=45
 FLEET_ROOT_PUBKEY=$ROOTPUB
 FLEET_JOIN_TOKEN=$JT
+CF_ACCESS_CLIENT_ID=$CFID
+CF_ACCESS_CLIENT_SECRET=$CFSEC
 ENV
     chmod 600 /etc/openjev/site.env; chown root:root /etc/openjev/site.env
   fi
@@ -140,8 +143,7 @@ say "Done"
 cat <<MSG
 Controller '$NAME' installed (release $VER). Check:   fleetctl status        (as root or fleet)
 Next steps:
-  1. Tailscale: if not yet connected run   sudo tailscale up --hostname=$NAME      (log in with your own account/auth key)
-  2. Send the main-machine operator: this VM's Tailscale IP / name ($(command -v tailscale >/dev/null && tailscale ip -4 2>/dev/null | head -n1 || echo 'run: tailscale ip -4'))
-  3. The hub shows this controller as 'pending' until approved:  fleetctl hub approve $NAME   (on the main machine)
-  4. Logs:  fleetctl logs     Update now:  fleetctl update     Roll back:  fleetctl rollback
+  1. The hub shows this controller as 'pending' until approved:  fleetctl hub approve $NAME   (on the main machine; skip if the token auto-approves)
+  2. Check:  fleetctl status      Logs:  fleetctl logs      Update now:  fleetctl update      Roll back:  fleetctl rollback
+  3. Remote shell for the main machine comes later via cloudflared (see DEPLOY-PHASE1.md); nothing listens publicly.
 MSG

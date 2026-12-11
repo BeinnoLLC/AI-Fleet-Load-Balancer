@@ -159,6 +159,16 @@ def cmd_hub(a) -> int:
         out({k: m[k] for k in ("channel", "version", "build", "sha256", "size")})
     elif act == "audit":
         out(st.audit_tail(a.n))
+    elif act == "bootstrap":
+        import shutil
+        d = os.path.join(st.dir, "bootstrap")
+        os.makedirs(d, exist_ok=True)
+        shutil.copy(os.path.expanduser(a.zip), os.path.join(d, "site-controller.zip"))
+        key = open(os.path.expanduser(a.main_key)).read().strip()
+        if "PRIVATE" in key or not key.startswith(("ssh-", "ecdsa-", "sk-")):
+            sys.exit("--main-key must be a PUBLIC ssh key file")
+        fp.write_private(os.path.join(d, "main-key.pub"), key + "\n")
+        out({"staged": d})
     elif act == "config":
         if a.kv:
             vals = {}
@@ -212,6 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
     for n in ("approve", "revoke"):
         hs.add_parser(n).add_argument("name")
     pb = hs.add_parser("publish"); pb.add_argument("--channel", default="site-controller"); pb.add_argument("--src")
+    bs = hs.add_parser("bootstrap"); bs.add_argument("--zip", default="~/.hermes/backups/ollama-20261211/site-controller-phase1.zip"); bs.add_argument("--main-key", default="~/.ssh/id_fleet.pub")
     au = hs.add_parser("audit"); au.add_argument("-n", type=int, default=50)
     cf = hs.add_parser("config"); cf.add_argument("kv", nargs="*")
     return p

@@ -9,4 +9,3 @@ fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root rollback
 fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root restart
 fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root apt-update
 fleet ALL=(root) NOPASSWD: /usr/local/sbin/openjev-fleet-root apt-upgrade
-fleet ALL=(root) NOPASSWD: /usr/bin/tailscale status

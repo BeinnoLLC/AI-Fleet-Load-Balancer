@@ -315,6 +315,26 @@ def admin_network_ok(client_host: str, headers) -> bool:
     return any(ip in n for n in _PRIV_NETS)
 
 
+BOOTSTRAP_SH = r"""#!/bin/sh
+# OpenJev site controller bootstrap. Needs CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET in the environment
+# (run through sudo -E). Downloads the package from the hub, unpacks it, runs install.sh.
+set -eu
+HUB="${FLEET_HUB_URL:-__HUB__}"
+[ -n "${CF_ACCESS_CLIENT_ID:-}" ] && [ -n "${CF_ACCESS_CLIENT_SECRET:-}" ] || { echo "CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET not set" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run as root: sudo -E sh $0" >&2; exit 1; }
+D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
+get() { printf 'header = "CF-Access-Client-Id: %s"
+header = "CF-Access-Client-Secret: %s"
+' "$CF_ACCESS_CLIENT_ID" "$CF_ACCESS_CLIENT_SECRET" | curl -fsS -K - -o "$1" "$2"; }
+get "$D/pkg.zip" "$HUB/fleet/bootstrap/site-controller.zip"
+get "$D/main-key.pub" "$HUB/fleet/bootstrap/main-key.pub"
+python3 -m zipfile -e "$D/pkg.zip" "$D"
+chmod +x "$D"/openjev-site-controller/install.sh
+cd "$D/openjev-site-controller"
+./install.sh --hub "$HUB" --main-key "$D/main-key.pub" "$@"
+"""
+
+
 def enabled() -> bool:
     return os.environ.get("FLEET_ROLE", "").lower() in ("hub", "site-hub")
 
@@ -322,7 +342,7 @@ def enabled() -> bool:
 def mount(app, static_names_fn=lambda: ()):
     """Register /fleet/* routes on the FastAPI app (call BEFORE the catch-all proxy route)."""
     from fastapi import Request
-    from fastapi.responses import FileResponse, JSONResponse
+    from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
     fst = FleetState()
     fst.init_keys()
@@ -357,6 +377,8 @@ def mount(app, static_names_fn=lambda: ()):
             return err(str(e), e.code)
         except Exception:
             return err("bad request", 400)
+        # forwarded headers are trusted for LOGGING ONLY (never for any access decision)
+        fst.audit("join_from", name=(b.get("name") or "")[:41], ip=(req.headers.get("cf-connecting-ip") or req.headers.get("x-forwarded-for") or (req.client.host if req.client else ""))[:64])
         return {"ok": True, **res, "root_pubkey": fst.root_pubkey()}
 
     @app.post("/fleet/heartbeat")
@@ -403,6 +425,27 @@ def mount(app, static_names_fn=lambda: ()):
         except FleetError as e:
             return err(str(e), e.code)
         return FileResponse(p, media_type="application/zip") if p else err("unknown version", 404)
+
+    # ---- bootstrap package (no secrets inside; the edge's Cloudflare Access service token is the gate) ----
+    bdir = os.path.join(fst.dir, "bootstrap")
+
+    @app.get("/fleet/bootstrap/site-controller.zip")
+    async def f_boot_zip():
+        p = os.path.join(bdir, "site-controller.zip")
+        return FileResponse(p, media_type="application/zip") if os.path.isfile(p) else err("no bootstrap package staged (fleetctl hub bootstrap)", 404)
+
+    @app.get("/fleet/bootstrap/main-key.pub")
+    async def f_boot_key():
+        p = os.path.join(bdir, "main-key.pub")
+        return PlainTextResponse(open(p).read()) if os.path.isfile(p) else err("no main key staged", 404)
+
+    @app.get("/fleet/bootstrap/install")
+    async def f_boot_install(req: Request):
+        pub = os.environ.get("FLEET_PUBLIC_URL", "").rstrip("/")
+        if not pub:
+            proto = req.headers.get("x-forwarded-proto", req.url.scheme)
+            pub = f"{proto}://{req.headers.get('x-forwarded-host') or req.headers.get('host', '')}"
+        return PlainTextResponse(BOOTSTRAP_SH.replace("__HUB__", pub))
 
     @app.get("/fleet/sites")
     async def f_sites():
