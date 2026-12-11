@@ -380,3 +380,105 @@ def perf_summary(perf: dict, url: str) -> dict:
     tk = sorted(v for _, v in list(p.get("tok_s") or []))
     return {"ttft_p50_ms": _pct(fb, .5), "ttft_p95_ms": _pct(fb, .95), "ttft_n": len(fb),
             "tok_s_p50": _pct(tk, .5), "tok_s_p95": _pct(tk, .95), "tok_s_n": len(tk)}
+
+
+# ---------------------------------------------------------------------------- nodes
+TUNNEL_SUFFIX = ".tunnel.fleet"
+_SAFE_PC_KEYS = ("name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
+                 "gpus", "models", "loaded", "agent", "version", "last_seen_s_ago", "user", "customer_active",
+                 "gizmo", "gizmo_user", "installed", "ollama_ok", "slots", "inflight")
+
+
+def _host_of(url: Optional[str]) -> Optional[str]:
+    if not url:
+        return None
+    return url.split("//", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0] or None
+
+
+def _pc_row(p: dict, site: str) -> dict:
+    """One machine behind a site controller, from the tunnel state frame (tolerant of missing fields)."""
+    r = {k: p.get(k) for k in _SAFE_PC_KEYS if k in p}
+    gpus = p.get("gpus") or []
+    if not r.get("gpu") and gpus:
+        r["gpu"] = gpus[0].get("name") if isinstance(gpus[0], dict) else str(gpus[0])
+    models = p.get("models") or []
+    r["models"] = [m.get("name") if isinstance(m, dict) else str(m) for m in models][:60]
+    r.pop("gpus", None)
+    r.setdefault("name", "?")
+    r["site"] = site
+    r["kind"] = "pc"
+    return r
+
+
+def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
+    """Every server connected to the fleet, read-only and without secrets.
+
+    router_hosts: rows from /gpu/overview (home GPU hosts + any dynamic ones).
+    fst: fleet_node.FleetState when FLEET_ROLE=hub (site controllers / registered nodes).
+    tunnels: fleet_tunnel.Registry (live reverse tunnels and their latest state frames).
+    """
+    sessions = dict(getattr(tunnels, "sessions", {}) or {}) if tunnels is not None else {}
+    home, tunnel_rows = [], {}
+    for h in router_hosts:
+        host = _host_of(h.get("url")) or ""
+        row = {"kind": "host", "name": h.get("name"), "site": "home",
+               "role": "hub" if h.get("is_self") else ("push" if h.get("mode") == "push" else "peer"),
+               "secondary": h.get("secondary"), "state": h.get("state"), "online": h.get("online"),
+               "yielded": h.get("yielded"), "yield_until": h.get("yield_until"), "yield_reason": h.get("yield_reason"),
+               "retry_in_s": h.get("retry_in_s"), "last_error": h.get("last_error"),
+               "last_seen_s_ago": h.get("last_seen_s_ago"), "ip": host, "gpus": h.get("gpus") or [],
+               "loaded": [m.get("name") for m in (h.get("loaded") or [])], "models_count": h.get("models_count"),
+               "inflight": h.get("inflight"), "slots": h.get("slots"), "version": None}
+        if host.endswith(TUNNEL_SUFFIX):
+            tunnel_rows[host[: -len(TUNNEL_SUFFIX)]] = row
+        else:
+            home.append(row)
+    sites = []
+    reg_nodes = []
+    try:
+        reg_nodes = fst.nodes() if fst is not None else []
+    except Exception:
+        reg_nodes = []
+    seen = set()
+    for n in reg_nodes:
+        name = n.get("name")
+        if n.get("role") == "pc":
+            continue  # PCs registered directly are listed under their site below when the frame names them
+        seen.add(name)
+        sess = sessions.get(name)
+        st = (getattr(sess, "state", None) or {}) if sess else {}
+        stats = n.get("stats") or {}
+        mem = stats.get("mem_mb") or {}
+        pcs = [_pc_row(p, name) for p in (st.get("nodes") or n.get("reachable_nodes") or []) if isinstance(p, dict)]
+        tr = tunnel_rows.pop(name, None)
+        sites.append({"kind": "site", "name": name, "site": name, "role": n.get("role") or "site-controller",
+                      "status": n.get("status"), "online": n.get("online"), "tunnel": sess is not None,
+                      "version": n.get("version") or st.get("version"), "channel": n.get("channel"),
+                      "last_seen_s_ago": n.get("last_seen_s_ago"), "ip": _host_of(n.get("serve_url")),
+                      "load": stats.get("load"), "uptime_s": stats.get("uptime_s"),
+                      "mem_total_mb": mem.get("total"), "mem_available_mb": mem.get("available"),
+                      "slots": st.get("slots"), "yielded": st.get("yielded"), "yield_reason": st.get("yield_reason"),
+                      "yield_until": st.get("yield_until"),
+                      "gpus": st.get("gpus") or [], "models": [m.get("name") if isinstance(m, dict) else str(m)
+                                                               for m in (st.get("models") or [])][:60],
+                      "router": tr, "pcs": pcs})
+    for name, sess in sessions.items():  # tunnel up but not (or no longer) in the registry view
+        if name in seen:
+            continue
+        st = getattr(sess, "state", None) or {}
+        sites.append({"kind": "site", "name": name, "site": name, "role": "site-controller", "status": "?",
+                      "online": True, "tunnel": True, "version": st.get("version"), "gpus": st.get("gpus") or [],
+                      "models": [m.get("name") if isinstance(m, dict) else str(m) for m in (st.get("models") or [])][:60],
+                      "slots": st.get("slots"), "yielded": st.get("yielded"), "yield_reason": st.get("yield_reason"),
+                      "router": tunnel_rows.pop(name, None),
+                      "pcs": [_pc_row(p, name) for p in (st.get("nodes") or []) if isinstance(p, dict)]})
+    for name, row in tunnel_rows.items():  # router knows a tunnel host but the hub registry is not mounted here
+        sites.append({"kind": "site", "name": name, "site": name, "role": "site-controller", "status": None,
+                      "online": row.get("online"), "tunnel": True, "router": row, "gpus": row.get("gpus"),
+                      "models": row.get("loaded"), "pcs": []})
+    sites.sort(key=lambda s: s["name"] or "")
+    npcs = sum(len(s["pcs"]) for s in sites)
+    return {"ts": time.time(), "hub_registry": fst is not None, "home": home, "sites": sites,
+            "counts": {"home": len(home), "sites": len(sites), "pcs": npcs,
+                       "online": sum(1 for h in home if h.get("online")) + sum(1 for s in sites if s.get("online"))
+                       + sum(1 for s in sites for p in s["pcs"] if p.get("online"))}}

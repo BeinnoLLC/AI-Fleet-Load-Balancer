@@ -75,6 +75,10 @@ DEFAULTS = {
     "session_yield": True, "session_sustain_s": 10,
     "cpu_cores": 0.6,          # interactive apps burning >= this many cores (sum) = user signal
     "per_gpu_placement": False,  # True only if the backend can pin a request to one GPU
+    "watch_signals": True,       # idle inhibitors / audio playing / NVDEC-NVENC, together with an unlocked active session
+    "inhibit_ignore": ["caffeine", "keep-awake", "keepawake", "hermes", "openjev", "fleet", "hex", "conduit", "claude"],
+    "audio_ignore": ["hermes", "conduit", "hex", "speech", "voice", "kokoro", "piper", "whisper", "ollama", "comfy", "openjev", "fleet"],
+    "inflight_abort_s": None,    # None: in-flight requests finish. N: abort local in-flight requests N s after the host yields
     "vm_counts_as_user": False,  # user decision 2026-12-11: VM guests never count as user activity (set true to count them)
     "vm_allow": [],              # VM names (libvirt "guest=NAME") that never count as user activity
 }
@@ -132,6 +136,8 @@ class Proc:
     name: str
     cmd: str = ""
     gpu: int = 0
+    dec: float = 0.0      # NVDEC %, from pmon -s u
+    enc: float = 0.0      # NVENC %
 
     def type_is_graphics(self) -> bool:
         return "G" in (self.kind or "")
@@ -224,7 +230,7 @@ def read_gpu_procs() -> list[Proc]:
             gidx = int(row.get("gpu", 0))
         except ValueError:
             gidx = 0
-        procs.append(Proc(pid, row.get("type", ""), num("sm"), num("fb"), name, cmd, gidx))
+        procs.append(Proc(pid, row.get("type", ""), num("sm"), num("fb"), name, cmd, gidx, num("dec"), num("enc")))
     return procs
 
 
@@ -267,10 +273,70 @@ def _mutter_idle_s(uid: int | None = None) -> float | None:
         return None
 
 
+def _session_bus_env() -> dict:
+    return {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.getuid()}/bus",
+            "XDG_RUNTIME_DIR": os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"}
+
+
+def _gdbus(path: str, method: str, *args, timeout=4) -> str:
+    try:
+        return subprocess.run(["gdbus", "call", "--session", "--dest", "org.gnome.SessionManager",
+                               "--object-path", path, "--method", method, *args],
+                              capture_output=True, text=True, timeout=timeout, env=_session_bus_env()).stdout
+    except Exception:
+        return ""
+
+
+def idle_inhibitors() -> list:
+    """Active idle inhibitors (GNOME SessionManager flag 8): [(app_id, reason)]. On GNOME Wayland an app that
+    uses the idle-inhibit protocol (fullscreen/playing video in a browser or player) shows up as app 'mutter'."""
+    import re
+    out = []
+    for path in re.findall(r"/org/gnome/SessionManager/Inhibitor\d+", _gdbus("/org/gnome/SessionManager", "org.gnome.SessionManager.GetInhibitors")):
+        flags = re.search(r"uint32\s+(\d+)", _gdbus(path, "org.gnome.SessionManager.Inhibitor.GetFlags"))
+        if not flags or not (int(flags.group(1)) & 8):
+            continue
+        app = re.search(r"'([^']*)'", _gdbus(path, "org.gnome.SessionManager.Inhibitor.GetAppId"))
+        why = re.search(r"'([^']*)'", _gdbus(path, "org.gnome.SessionManager.Inhibitor.GetReason"))
+        out.append((app.group(1) if app else "", why.group(1) if why else ""))
+    return out
+
+
+def audio_playing() -> list:
+    """Running (not corked, not muted) PipeWire/Pulse playback streams: [application name/binary]."""
+    try:
+        txt = subprocess.run(["pactl", "list", "sink-inputs"], capture_output=True, text=True, timeout=5,
+                             env=_session_bus_env()).stdout
+    except Exception:
+        return []
+    out = []
+    for blk in txt.split("Sink Input #")[1:]:
+        if "Corked: no" not in blk or "Mute: yes" in blk:
+            continue
+        import re
+        name = re.search(r'application.name = "([^"]*)"', blk)
+        binary = re.search(r'application.process.binary = "([^"]*)"', blk)
+        out.append(((name.group(1) if name else "") + "|" + (binary.group(1) if binary else "")).strip("|"))
+    return out
+
+
+def watching_signals(cfg: dict | None = None) -> dict:
+    """Someone may be watching or listening without touching input. Returns {"inhibitors": [...], "audio": [...]}
+    after removing our own / configured background apps. Only meaningful together with an unlocked active session."""
+    c = {**DEFAULTS, **(cfg or {})}
+    if not c.get("watch_signals", True):
+        return {}
+    ig_i = [x.lower() for x in c.get("inhibit_ignore") or []]
+    ig_a = [x.lower() for x in c.get("audio_ignore") or []]
+    inh = [f"{a or '?'}: {r}" for a, r in idle_inhibitors() if not any(i in (a + " " + r).lower() for i in ig_i)]
+    aud = [n for n in audio_playing() if not any(i in n.lower() for i in ig_a)]
+    return {"inhibitors": inh, "audio": aud}
+
+
 def session_activity(idle_s: int = 300) -> dict:
     """Is a person at this machine? Active, unlocked graphical/remote-desktop user session whose
     last input is younger than idle_s. Returns {active, idle_s, session, user, source}."""
-    best = {"active": False, "idle_s": None, "session": None, "user": None, "source": None}
+    best = {"active": False, "idle_s": None, "session": None, "user": None, "source": None, "present": False}
     for line in _run(["loginctl", "list-sessions", "--no-legend"]).splitlines():
         sid = line.split()[0] if line.split() else ""
         if not sid:
@@ -294,11 +360,13 @@ def session_activity(idle_s: int = 300) -> dict:
         else:
             active, src = info.get("IdleHint") == "no", "logind"
             idle = 0.0 if active else None
-        cand = {"active": active, "idle_s": idle, "session": sid, "user": info.get("Name"), "source": src}
+        cand = {"active": active, "idle_s": idle, "session": sid, "user": info.get("Name"), "source": src, "present": True}
+        if cand["present"]:
+            best["present"] = True
         if active and (not best["active"] or (idle or 0) < (best["idle_s"] or 1e9)):
             best = cand
         elif not best["active"] and best["session"] is None:
-            best = cand
+            best = {**cand, "present": True}
     return best
 
 
@@ -315,10 +383,12 @@ def _session_text(sa) -> str:
     return f"input {when}, session {sa.get('session')} ({sa.get('user')}, via {sa.get('source')})"
 
 
-def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str = "", cpu_procs=None) -> Verdict:
+def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str = "", cpu_procs=None, watch=None) -> Verdict:
     c = {**DEFAULTS, **(cfg or {})}
+    present = bool(session_active)
     if isinstance(session_active, dict):
         session_detail = session_detail or _session_text(session_active)
+        present = bool(session_active.get("present", session_active.get("active")))
         session_active = bool(session_active.get("active"))
     ign = {x.lower() for x in DEFAULT_IGNORE} | {x.lower() for x in (c.get("ignore") or [])}
     ign_cmd = [x.lower() for x in DEFAULT_IGNORE_CMD] + [x.lower() for x in (c.get("ignore_cmd") or [])]
@@ -340,7 +410,11 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
     by_gpu: dict = {}
     for p in user:
         by_gpu.setdefault(p.gpu, []).append(p)
+    dec_hits: list = []
     for gi, ps in sorted(by_gpu.items()):
+        for p in ps:
+            if p.dec > 0 or p.enc > 0:
+                dec_hits.append((gi, p))
         for p in ps:
             if (p.name.lower() in deny or any(p.name.lower().startswith(d) for d in deny)) and (p.fb_mb >= 150 or p.sm >= 2):
                 gpus[gi] = f"deny-listed {p.name} (pid {p.pid}, {p.fb_mb:.0f} MB, sm {p.sm:.0f}%)"
@@ -384,6 +458,19 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
     if session_active and c.get("session_yield", True):
         extra = "; " + "; ".join(sig) if sig else ""
         return Verdict(True, f"USER ACTIVE: {session_detail or 'desktop session in use'}{extra}", user, "session", gpus, sig)
+    # --- watching / listening without input: idle inhibitor, audio, video decode, with an unlocked active session ---
+    if present and c.get("watch_signals", True):
+        parts = []
+        w = watch or {}
+        if w.get("inhibitors"):
+            parts.append("idle inhibited by " + ", ".join(w["inhibitors"][:3]))
+        if w.get("audio"):
+            parts.append("audio playing: " + ", ".join(w["audio"][:3]))
+        for gi, p in dec_hits:
+            parts.append(f"video decode/encode on GPU{gi} ({p.name}, dec {p.dec:.0f}% enc {p.enc:.0f}%)")
+            gpus.setdefault(gi, f"video decode/encode by {p.name}")
+        if parts:
+            return Verdict(True, "USER ACTIVE: watching/listening - " + "; ".join(parts), user, "watching", gpus, sig + parts)
     if gpus:
         return Verdict(True, "USER ACTIVE: " + "; ".join(f"GPU{g}: {w}" for g, w in gpus.items()), user, "gpu", gpus, sig)
     if cpu_hit:
@@ -398,11 +485,13 @@ class YieldState:
     `recheck_s` and the window slides forward, so it resumes only after `minutes` without activity.
     """
 
-    def __init__(self, cfg: dict | None = None, sampler=None, session_fn=None, now=time.time, cpu_fn=None):
+    def __init__(self, cfg: dict | None = None, sampler=None, session_fn=None, now=time.time, cpu_fn=None, watch_fn=None):
         self.cfg = {**DEFAULTS, **(cfg or {})}
         self.sampler = sampler or read_gpu_procs
         self._cpu = cpu_fn if cpu_fn is not None else (CpuSampler().sample if sampler is None else (lambda: []))
         self.gpus: dict = {}
+        self._watch = watch_fn if watch_fn is not None else ((lambda: watching_signals(self.cfg)) if sampler is None else (lambda: {}))
+        self.yield_started = 0.0
         self.session_fn = session_fn or (lambda: session_activity(self.cfg["idle_s"]))
         self.now = now
         self.hot_since: float | None = None
@@ -429,6 +518,8 @@ class YieldState:
                 # per-GPU view: which GPUs the user is on right now (index -> reason). A host whose backend
                 # cannot pin work to one GPU (per_gpu_placement false) yields as a whole when any is set.
                 "user_gpus": {str(k): v for k, v in self.gpus.items()} if y else {},
+                "yield_started": self.yield_started or None,
+                "inflight_abort_s": self.cfg.get("inflight_abort_s"),
                 "per_gpu_placement": bool(self.cfg.get("per_gpu_placement"))}
 
     def _eval(self) -> Verdict:
@@ -436,7 +527,9 @@ class YieldState:
         ff = self.cfg.get("force_file") or os.path.expanduser("~/.cache/openjev/force-yield")
         if os.path.exists(ff):
             return Verdict(True, f"forced by {ff}", kind="forced")
-        v = evaluate(self.sampler(), self.cfg, self.session_fn(), cpu_procs=self._cpu())
+        sa = self.session_fn()
+        v = evaluate(self.sampler(), self.cfg, sa, cpu_procs=self._cpu(),
+                     watch=self._watch() if (isinstance(sa, dict) and sa.get("present", sa.get("active"))) or sa is True else {})
         self.gpus = dict(v.gpus)
         return v
 
@@ -450,7 +543,7 @@ class YieldState:
         if self.yielded and self.kind == "forced":
             ff = self.cfg.get("force_file") or os.path.expanduser("~/.cache/openjev/force-yield")
             if not os.path.exists(ff):  # manual switch released: no 15 min tail
-                self.until, self.reason, self.kind, self.gpus = 0.0, "", "", {}
+                self.until, self.reason, self.kind, self.gpus, self.yield_started = 0.0, "", "", {}, 0.0
                 self.events.append((t, "resume", "force file removed"))
                 return "resume"
         if self.yielded:
@@ -475,12 +568,14 @@ class YieldState:
                 self.until = t + minutes
                 self.reason, self.kind = v.reason, v.kind
                 self.last_activity = t
+                self.yield_started = self.yield_started or t
                 self.events.append((t, "extend", v.reason))
                 return "extend"
             self.until = 0.0
             self.hot_since = None
             self.events.append((t, "resume", self.reason))
             r, self.reason, self.kind = self.reason, "", ""
+            self.yield_started = 0.0
             return "resume"
         v = self._eval()
         if not v.in_use:
@@ -488,11 +583,12 @@ class YieldState:
             return None
         if self.hot_since is None:
             self.hot_since = t
-        need = 0 if v.kind == "forced" else (self.cfg["session_sustain_s"] if v.kind == "session" else self.cfg["sustain_s"])
+        need = 0 if v.kind == "forced" else (self.cfg["session_sustain_s"] if v.kind in ("session", "watching") else self.cfg["sustain_s"])
         if t - self.hot_since >= need:
             self.until = t + minutes
             self.reason, self.kind = v.reason, v.kind
             self.last_activity = t
+            self.yield_started = t
             self._last_check = t
             self._last_extend_ev = t
             self.hot_since = None

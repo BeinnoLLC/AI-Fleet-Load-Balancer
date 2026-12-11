@@ -544,9 +544,20 @@ def _build_app() -> FastAPI:
                     elif ev == "resume":
                         events.log("routing", chosen_upstream="yield", why="resume: user GPU use ended, host back in the fleet")
                         print("[yield] resume", flush=True)
+                    # optional hard stop: abort local in-flight requests N s after the host yields
+                    ab = w.cfg.get("inflight_abort_s")
+                    if ab is not None and w.yielded and w.yield_started and time.time() - w.yield_started >= float(ab):
+                        live = list(state.get("local_resps", ()))
+                        if live:
+                            for r in live:
+                                asyncio.ensure_future(r.aclose())
+                            events.log("routing", chosen_upstream="yield",
+                                       why=f"aborted {len(live)} in-flight local request(s) {ab}s after the host yielded ({w.reason})")
+                            await _unload_local_models(w.reason)
                 except Exception as exc:  # never let the watcher die
                     print(f"[yield] watcher error: {exc}", flush=True)
-                await asyncio.sleep(5)
+                _fast = w.yielded and w.cfg.get("inflight_abort_s") is not None
+                await asyncio.sleep(1 if _fast else 5)
         state["yield_task"] = asyncio.ensure_future(loop())
     def _loaded_pick(model, snap, excl):
         """A healthy host with a free slot that already has `model` resident.
@@ -2157,6 +2168,8 @@ def _build_app() -> FastAPI:
             send_watch.cancel()
             resp = send_task.result()
             status = resp.status_code
+            if target == UPSTREAM:  # tracked so a yielded host can abort in-flight work (user_yield.inflight_abort_s)
+                state.setdefault("local_resps", set()).add(resp)
             if (routed and gpu is not None and target != UPSTREAM
                     and not getattr(request.state, "tried", None)
                     and (status in (404, 502, 503, 504))
@@ -2254,6 +2267,7 @@ def _build_app() -> FastAPI:
                         for piece in conv(b"", flush=True):
                             yield piece
                 finally:
+                    state.get("local_resps", set()).discard(resp)
                     if not watch_task.done():
                         watch_task.cancel()
                     if chunk_task is not None and not chunk_task.done():

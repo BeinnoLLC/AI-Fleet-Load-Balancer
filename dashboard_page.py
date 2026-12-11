@@ -163,19 +163,59 @@ th .sub{display:block;font-size:.6rem;font-weight:600;letter-spacing:.04em;color
 .code.c499{background:color-mix(in srgb,var(--amber) 14%,transparent);color:var(--amber)}
 .code.cshed{background:color-mix(in srgb,var(--purple) 14%,transparent);color:var(--purple)}
 .hostchips{display:flex;gap:.25rem;flex-wrap:wrap}
-#mx td.cell{padding:.3rem}
-.hm{border-radius:9px;padding:.4rem .5rem;min-width:118px;line-height:1.25;border:1px solid transparent}
-.hm b{font-size:.92rem}
-.hm .sub{font-size:.66rem}
-.hm.g{background:color-mix(in srgb,var(--green) 16%,transparent);border-color:color-mix(in srgb,var(--green) 30%,transparent)}
-.hm.g b{color:var(--green)}
-.hm.a{background:color-mix(in srgb,var(--amber) 16%,transparent);border-color:color-mix(in srgb,var(--amber) 32%,transparent)}
-.hm.a b{color:var(--amber)}
-.hm.r{background:color-mix(in srgb,var(--red) 15%,transparent);border-color:color-mix(in srgb,var(--red) 32%,transparent)}
-.hm.r b{color:var(--red)}
-.hm.n{background:color-mix(in srgb,var(--mut) 9%,transparent);color:var(--mut)}
-.hm.dem{box-shadow:inset 0 0 0 2px color-mix(in srgb,var(--red) 70%,transparent)}
-.hm.none{opacity:.35;text-align:center}
+/* ---------- badges / popover / nodes ---------- */
+.badges{display:flex;flex-wrap:wrap;gap:.3rem;align-items:center;min-width:220px;max-width:620px}
+.bsite{font-size:.6rem;font-weight:800;color:var(--dim);text-transform:uppercase;letter-spacing:.08em;margin:0 .1rem 0 .25rem}
+.bsite:first-child{margin-left:0}
+.bdg{appearance:none;display:inline-flex;align-items:center;gap:.3rem;font:600 .7rem/1 inherit;padding:.28rem .45rem;border-radius:7px;cursor:pointer;border:1px solid transparent;color:var(--fg2);white-space:nowrap}
+.bdg b{font-weight:800}
+.bdg.g{background:color-mix(in srgb,var(--green) 15%,transparent);border-color:color-mix(in srgb,var(--green) 30%,transparent)}.bdg.g b{color:var(--green)}
+.bdg.a{background:color-mix(in srgb,var(--amber) 15%,transparent);border-color:color-mix(in srgb,var(--amber) 32%,transparent)}.bdg.a b{color:var(--amber)}
+.bdg.r{background:color-mix(in srgb,var(--red) 14%,transparent);border-color:color-mix(in srgb,var(--red) 32%,transparent)}.bdg.r b{color:var(--red)}
+.bdg.n{background:color-mix(in srgb,var(--mut) 10%,transparent);border-color:color-mix(in srgb,var(--mut) 18%,transparent)}.bdg.n b{color:var(--mut)}
+.bdg i{font-style:normal;font-size:.7rem}
+.bdg .dm{color:var(--red);font-weight:900}
+.bdg .ps{color:var(--amber)}
+.bmore{appearance:none;border:1px dashed var(--line2);background:none;color:var(--mut);font:700 .68rem/1 inherit;padding:.3rem .5rem;border-radius:7px;cursor:pointer}
+#bpop{position:fixed;z-index:50;background:var(--card);border:1px solid var(--line2);border-radius:12px;box-shadow:0 12px 36px rgba(0,0,0,.45);padding:.7rem .8rem;font-size:.78rem}
+#bpop .pt{font-weight:700;margin-bottom:.35rem}
+#bpop .pg{display:grid;grid-template-columns:1fr 1fr;gap:.25rem .8rem}
+#bpop .pg div{display:flex;justify-content:space-between;gap:.5rem}
+#bpop .pg span,#bpop .pg b{white-space:nowrap}
+#nt tr.ngrp td{background:var(--card2);font-size:.66rem;font-weight:800;color:var(--mut);text-transform:uppercase;letter-spacing:.09em;padding:.4rem .55rem}
+#nt tr.nsite td{background:color-mix(in srgb,var(--amber) 4%,transparent)}
+#nt td{vertical-align:top}
+@media (max-width:760px){
+  #nt thead{display:none}
+  #nt,#nt tbody{display:block;width:100%}
+  #nt tr{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name st" "role seen" "gpu gpu" "mod mod" "act act" "ip ip";gap:.3rem .6rem;padding:.65rem .55rem;border-bottom:1px solid var(--line)}
+  #nt tr.npc{margin-left:.9rem;border-left:2px solid var(--line2)}
+  #nt tr.ngrp{display:block;padding:0;border:0}
+  #nt tr.ngrp td{display:block}
+  #nt td{display:block;border:0;padding:0;min-width:0}
+  #nt td.empty{grid-column:1/-1}
+  #nt .n-name{grid-area:name;white-space:normal!important}#nt .n-st{grid-area:st;text-align:right}
+  #nt .n-role{grid-area:role}#nt .n-seen{grid-area:seen}#nt .n-gpu{grid-area:gpu}
+  #nt .n-mod{grid-area:mod}#nt .n-act{grid-area:act}#nt .n-ip{grid-area:ip;color:var(--mut)}
+  #nt .n-site,#nt .n-ver{display:none}
+  #nt .n-gpu:has(> .muted:only-child),#nt .n-mod:has(> .muted:only-child){display:none}
+  #nt tbody tr:hover td{background:none}
+}
+.ml{display:none}
+@media (max-width:760px){
+  #mt thead{display:none}
+  #mt,#mt tbody{display:block;width:100%}
+  #mt tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"name name" "rpm err" "req lat" "hosts hosts";gap:.3rem .8rem;padding:.7rem .5rem;border-bottom:1px solid var(--line)}
+  #mt td{display:block;border:0;padding:0;text-align:left!important;min-width:0!important}
+  #mt td.empty{grid-column:1/-1}
+  #mt .m-name{grid-area:name;font-size:.92rem}#mt .m-rpm{grid-area:rpm}#mt .m-err{grid-area:err}
+  #mt .m-req{grid-area:req}#mt .m-lat{grid-area:lat}#mt .m-hosts{grid-area:hosts;margin-top:.2rem}
+  #mt .m-lat .sub{display:inline;margin-left:.3rem}
+  #mt td.hide-sm{display:none}
+  #mt .ml{display:inline;color:var(--mut);font-size:.7rem;font-weight:600}
+  #mt .badges{min-width:0;max-width:none}
+  #mt tbody tr:hover td{background:none}
+}
 /* ---------- toolbar ---------- */
 .toolbar{display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-bottom:.8rem}
 .chipbtn{appearance:none;border:1px solid var(--line);background:var(--card);color:var(--mut);font:600 .74rem/1 inherit;padding:.45rem .7rem;border-radius:999px;cursor:pointer;display:inline-flex;gap:.35rem;align-items:center}
@@ -216,6 +256,8 @@ details.cat[open] summary::before{content:"▾ "}
   .chart{height:200px}
   .hide-sm{display:none}
   .why{min-width:220px}
+  .badges{min-width:180px}
+  td.bcell{min-width:200px}
 }
 </style></head>
 <body>
@@ -228,6 +270,7 @@ details.cat[open] summary::before{content:"▾ "}
   <div class="hdr-right">
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="nodes">Nodes</button>
       <button class="tab" data-tab="models">Models</button>
       <button class="tab" data-tab="events">Events</button>
     </nav>
@@ -260,27 +303,40 @@ details.cat[open] summary::before{content:"▾ "}
   </div>
 </section>
 
+<!-- ================= NODES ================= -->
+<section id="tab-nodes" class="hide">
+  <div class="kpis" id="nkpis"></div>
+  <div class="toolbar" style="margin-top:.9rem">
+    <select class="in" id="nsite"><option value="">All sites</option></select>
+    <input class="in" id="nq" placeholder="Search name, IP, GPU, model…" style="flex:1;max-width:320px">
+    <span class="muted" style="font-size:.74rem" id="nnote"></span>
+  </div>
+  <div class="card"><div class="tbl-wrap"><table id="nt"><thead><tr>
+    <th>Name</th><th>Site</th><th>Role</th><th>Status</th><th>Version</th>
+    <th>GPU / VRAM</th><th>Models</th><th>Activity</th><th class="r">Last seen</th><th>IP</th>
+  </tr></thead><tbody></tbody></table></div></div>
+</section>
+
 <!-- ================= MODELS ================= -->
 <section id="tab-models" class="hide">
   <div class="toolbar">
     <input class="in" id="msearch" placeholder="Filter models…" style="flex:1;max-width:320px">
+    <select class="in" id="msortsel" title="Sort"><option value="n24">most requests</option><option value="rpm_15m">req/min</option><option value="err_pct_15m">error rate</option><option value="lat_p50_ms_15m">latency</option><option value="last_ts">last seen</option><option value="model">name</option></select>
     <label class="chipbtn" id="mactive-l"><input type="checkbox" id="mactive" checked style="margin:0"> active in 24 h</label>
     <span class="muted" style="font-size:.74rem" id="mnote"></span>
   </div>
-  <div class="card" style="margin-bottom:.9rem"><h2>Success rate · model × host · 24 h <span class="r legend"><span><i style="background:var(--green)"></i>≥ 95%</span><span><i style="background:var(--amber)"></i>80–95%</span><span><i style="background:var(--red)"></i>&lt; 80%</span><span><i style="background:var(--dim)"></i>&lt; 5 samples</span><span>⬇ demoted by router</span></span></h2>
-    <div class="tbl-wrap"><table id="mx"><thead></thead><tbody></tbody></table></div>
-    <div class="muted" style="font-size:.7rem;margin-top:.5rem" id="mxnote"></div></div>
-  <div class="card"><h2>Per-model traffic <span class="r muted">latency = full request time (ok only); TTFT/tok-s are per host on the Overview</span></h2>
+  <div class="card"><h2>Models <span class="r legend"><span><i style="background:var(--green)"></i>≥ 95%</span><span><i style="background:var(--amber)"></i>80–95%</span><span><i style="background:var(--red)"></i>&lt; 80%</span><span><i style="background:var(--dim)"></i>&lt; 5 samples</span><span>⬇ demoted</span><span>⏸ user active</span></span></h2>
     <div class="tbl-wrap"><table id="mt"><thead><tr>
       <th class="sortable" data-k="model">Model</th>
       <th class="sortable r" data-k="rpm_15m">Req/min<span class="sub">15 m</span></th>
       <th class="sortable r" data-k="n24">Requests<span class="sub">15 m · 24 h</span></th>
       <th class="sortable r" data-k="err_pct_15m">Errors<span class="sub">15 m · 24 h</span></th>
-      <th>Codes (24 h)</th>
+      <th class="hide-sm">Codes (24 h)</th>
       <th class="sortable r" data-k="lat_p50_ms_15m">Latency<span class="sub">p50 · p95</span></th>
-      <th class="hide-sm">Served by</th>
+      <th>Hosts<span class="sub">success per host · tap for details</span></th>
       <th class="sortable r hide-sm" data-k="last_ts">Last</th>
     </tr></thead><tbody></tbody></table></div>
+    <div class="muted" style="font-size:.7rem;margin-top:.5rem" id="mxnote"></div>
   </div>
   <details class="cat card" style="margin-top:.9rem" id="catalog">
     <summary>Model catalog &amp; smoke test</summary>
@@ -305,6 +361,7 @@ details.cat[open] summary::before{content:"▾ "}
     <th>Time</th><th>Event</th><th>Host</th><th class="hide-sm">Model</th><th>Detail</th><th class="r hide-sm">Status</th>
   </tr></thead><tbody></tbody></table></div></div>
 </section>
+<div id="bpop" class="hide"></div>
 <div class="foot">read-only view · overview refreshes every 5 s (paused while hidden) · <a href="/status">/status</a> · <a href="/health">/health</a> · <a href="/gpu/fleet">/gpu/fleet</a> · <a href="/gpu/overview">/gpu/overview</a></div>
 </main>
 
@@ -370,7 +427,7 @@ function renderKPIs(d){
 function hostState(h){
   if(!h.online&&h.state!=='down')return {cls:'p-dim',txt:'OFFLINE',card:'st-off'};
   if(h.state==='down')return {cls:'p-bad',txt:'CIRCUIT OPEN',card:'st-bad'};
-  if(h.yielded)return {cls:'p-warn',txt:'YIELDED',card:'st-warn'};
+  if(h.yielded)return {cls:'p-warn',txt:'USER ACTIVE',card:'st-warn'};
   if(h.state==='half_open')return {cls:'p-warn',txt:'HALF-OPEN',card:'st-warn'};
   if(h.route===false)return {cls:'p-dim',txt:'NO ROUTE',card:''};
   if((h.inflight||0)>=(h.slots||1))return {cls:'p-info',txt:'SATURATED',card:''};
@@ -546,73 +603,197 @@ async function loadEvents(){
   }catch(e){}
 }
 
-/* ---------- models ---------- */
+/* ---------- models: one row per model, hosts as success badges grouped by site ---------- */
 let msort={k:'n24',asc:false};
-function renderModels(){
-  if(!OV)return;
-  const st=OV.stats||{},q=$('#msearch').value.toLowerCase().trim(),act=$('#mactive').checked;
-  let rows=(st.models||[]).filter(m=>(!q||m.model.toLowerCase().includes(q))&&(!act||m.n24>0));
-  const k=msort.k;rows.sort((a,b)=>{const x=a[k]??-1,y=b[k]??-1;return (typeof x==='string'?x.localeCompare(y):x-y)*(msort.asc?1:-1)});
-  const known=new Set((OV.hosts||[]).map(h=>h.name));
-  setHTML($('#mt tbody'),rows.map(m=>{
-    const codes=Object.entries(m.codes24||{}).sort((a,b)=>b[1]-a[1]).map(([c,n])=>`<span class="code ${c==='499'?'c499':''}" title="${c==='cut'?'stream cut before completion':c==='proxy'?'proxy failure, no status':'HTTP '+c}">${c} × ${n}</span>`).join('')+(m.shed24?`<span class="code cshed" title="503 fleet busy (shed before routing)">shed × ${m.shed24}</span>`:'');
-    const hosts=Object.entries(m.hosts||{}).map(([h,n])=>`<span class="tag" ${known.has(h)?'':'style="opacity:.6"'}>${esc(String(h).replace(/^https?:\/\//,''))} ${n}</span>`).join('');
-    const p50=m.lat_p50_ms_15m??m.lat_p50_ms_24h,p95=m.lat_p95_ms_15m??m.lat_p95_ms_24h,w=m.lat_p50_ms_15m!=null?'15 m':'24 h';
-    return `<tr><td><b>${esc(m.model)}</b></td><td class="r num">${m.rpm_15m.toFixed(2)}</td>
-      <td class="r num">${m.n15} <span class="muted">· ${fmtN(m.n24)}</span></td>
-      <td class="r num"><span class="${errCls(m.err_pct_15m)}">${fmtPct(m.err_pct_15m)}</span> <span class="muted">·</span> <span class="${errCls(m.err_pct_24h)}">${fmtPct(m.err_pct_24h)}</span></td>
-      <td><div class="codes">${codes||'<span class="muted">—</span>'}</div></td>
-      <td class="r num">${fmtMs(p50)} <span class="muted">· ${fmtMs(p95)}</span><span class="sub">${p50!=null?w:''}</span></td>
-      <td class="hide-sm"><div class="hostchips">${hosts}</div></td><td class="r num muted hide-sm" style="white-space:nowrap">${m.last_ts?ago(m.last_ts):'—'}</td></tr>`}).join('')||'<tr><td colspan="8" class="empty">No model traffic matches.</td></tr>');
-  loadRouterStats().then(renderMatrix);
-  $('#mnote').textContent=`${rows.length} model(s) · stats computed in ${st.compute_ms??'?'} ms, cached 15 s`;
-  document.querySelectorAll('#mt th.sortable').forEach(th=>{th.classList.toggle('sorted',th.dataset.k===msort.k);th.classList.toggle('asc',th.dataset.k===msort.k&&msort.asc)});
-}
-/* model x host success matrix: events-table view, merged with the router's own
-   per-(model,host) stats (/gpu/stats/models, owned by the routing code) when that endpoint exists. */
-let RS=null,rsAt=0;
+const MEXP=new Set();          // models whose badge list is expanded
+const BMAX=8;                  // badges shown before "+N more"
+let RS=null,rsAt=0,BADGE={};   // router pair stats, badge id -> detail
 async function loadRouterStats(){
-  if(Date.now()-rsAt<20000)return;rsAt=Date.now();
+  if(Date.now()-rsAt<15000)return;rsAt=Date.now();
   try{const r=await fetch('/gpu/stats/models',{cache:'no-store'});RS=r.ok?await r.json():null}catch(e){RS=null}
 }
-function routerCells(){ // tolerant reader: list of rows, {rows|models|stats:[...]}, or {model:{host:{...}}}
+function mk(n){n=String(n||'').trim().replace(/-ctx\d+k$/,'');return n.includes(':')?n:n+':latest'}
+function routerPairs(){ // {model|host -> pair}; /gpu/stats/models returns {pairs:[{model,host,url,...}]}
   const out={};if(!RS)return out;
-  const put=(m,h,v)=>{if(m&&h&&v&&typeof v==='object')out[mk(m)+'|'+h]=v};
-  let rows=Array.isArray(RS)?RS:(RS.rows||RS.stats||RS.models||RS.pairs);
-  if(Array.isArray(rows))rows.forEach(r=>put(r.model,r.host||r.host_name||r.name,r));
-  else{const obj=(rows&&typeof rows==='object')?rows:RS;
-    for(const [m,hs] of Object.entries(obj))if(hs&&typeof hs==='object')for(const [h,v] of Object.entries(hs))put(m,h,v)}
+  const rows=Array.isArray(RS)?RS:(RS.pairs||RS.rows||[]);
+  (rows||[]).forEach(r=>{if(r&&r.model&&(r.host||r.url))out[mk(r.model)+'|'+(r.host||r.url)]=r});
   return out;
 }
-function mk(n){n=String(n||'').trim().replace(/-ctx\d+k$/,'');return n.includes(':')?n:n+':latest'}
-const hostLabel=(OV0,h)=>{const x=(OV0.hosts||[]).find(z=>z.url===h||z.name===h);return x?x.name:String(h).replace(/^https?:\/\//,'')};
-function renderMatrix(){
-  if(!OV)return;
-  const cells=((OV.stats||{}).matrix_24h)||[],rc=routerCells(),q=$('#msearch').value.toLowerCase().trim();
-  const known=(OV.hosts||[]).map(h=>h.name);
-  const byM={};cells.forEach(c=>{(byM[c.model]=byM[c.model]||{})[c.host]=c});
-  for(const [k,v] of Object.entries(rc)){const [m,h0]=k.split('|'),h=hostLabel(OV,h0);(byM[m]=byM[m]||{});byM[m][h]=Object.assign({model:m,host:h,n:0,ok:0},byM[m][h]||{},{router:v})}
-  const hosts=[...known,...new Set(Object.values(byM).flatMap(o=>Object.keys(o)).filter(h=>!known.includes(h)&&/[a-z]/i.test(h)&&!h.includes('127.0.0.1')))];
-  const models=Object.keys(byM).filter(m=>!q||m.toLowerCase().includes(q))
-    .sort((a,b)=>Object.values(byM[b]).reduce((s,c)=>s+c.n,0)-Object.values(byM[a]).reduce((s,c)=>s+c.n,0));
-  $('#mx thead').innerHTML='<tr><th>Model</th>'+hosts.map(h=>`<th>${esc(h)}</th>`).join('')+'</tr>';
-  setHTML($('#mx tbody'),models.map(m=>'<tr><td><b>'+esc(m)+'</b></td>'+hosts.map(h=>{
-    const c=byM[m][h];if(!c)return '<td class="cell"><div class="hm none">—</div></td>';
-    const r=c.router||{};
-    const rn=r.requests??r.n??r.count??r.total;
-    // router success_rate is a 0..1 fraction (time-decayed); *_pct fields are percentages
-    const useR=rn>0&&r.success_rate!=null;
-    const sr=useR?r.success_rate*100:(c.n?c.success_pct:null);
-    const n=c.n||rn||0;
-    const ttft=r.ttft_ms_median??r.ttft_p50_ms??null;
-    const dem=!!(r.demoted||r.demote||r.penalized||r.penalised||(r.state&&/demot|penal/.test(r.state)));
-    const cls=(useR?rn:c.n)<5||sr==null?'n':(sr>=95?'g':(sr>=80?'a':'r'));
-    return `<td class="cell"><div class="hm ${cls} ${dem?'dem':''}" title="${esc(m)} on ${esc(h)}: ${c.ok}/${c.n} ok in 24 h (events log)${c.n1h?`; last hour ${c.ok1h}/${c.n1h}`:''}${rn!=null?`; router: ${rn} samples`:''}${dem?'; router is demoting this host for this model'+(r.next_probe_s!=null?' (recovery probe in '+r.next_probe_s+'s)':''):''}${r.last_fail_why?'; last failure: '+esc(r.last_fail_why):''}${r.tok_s_median!=null?'; '+Math.round(r.tok_s_median)+' tok/s':''}">
-      <b class="num">${sr==null?'—':fmtPct(sr)}</b>${dem?' <span class="bad" style="font-weight:800">⬇ demoted</span>':''}
-      <span class="sub num">n=${fmtN(n)}${ttft!=null?' · TTFT '+fmtMs(ttft):''}${c.lat_p50_ms!=null?' · p50 '+fmtMs(c.lat_p50_ms):''}</span></div></td>`}).join('')+'</tr>').join('')||`<tr><td class="empty">No traffic in 24 h.</td></tr>`);
-  $('#mxnote').textContent=RS?'Success rate (time-decayed, 2 h half-life), TTFT and demotion come from the router (/gpu/stats/models); pairs it has not seen fall back to the events log. p50 = full request time of ok requests.'
-    :'From the events log (request + error rows, 24 h). Per-pair TTFT and demotion appear once the router exposes /gpu/stats/models. p50 = full request time of ok requests.';
+function siteOf(h){return (h.tunnel||/\.tunnel\.fleet/.test(h.url||''))?h.name:'home'}
+function badgeFor(model,h,cell,rp){
+  const rn=rp?(rp.requests??0):0,useR=rn>0&&rp.success_rate!=null;
+  const sr=useR?rp.success_rate*100:(cell&&cell.n?cell.success_pct:null);
+  const samples=useR?rn:(cell?cell.n:0);
+  const cls=samples<5||sr==null?'n':(sr>=95?'g':(sr>=80?'a':'r'));
+  const dem=!!(rp&&rp.demoted),paused=!!(h&&(h.yielded||h.state==='down'||h.online===false));
+  const id='b'+Object.keys(BADGE).length;
+  BADGE[id]={model,host:h?h.name:'?',site:h?siteOf(h):'?',sr,samples,cell,rp,dem,paused,
+             why:h&&h.yielded?(h.yield_reason||'user active'):(h&&h.state==='down'?'circuit open':(h&&h.online===false?'offline':''))};
+  return {id,cls,dem,paused,samples,html:`<button class="bdg ${cls}" data-b="${id}"><span>${esc(h?h.name:'?')}</span><b class="num">${sr==null?'—':fmtPct(sr)}</b>${dem?'<i class="dm">⬇</i>':''}${paused?'<i class="ps">⏸</i>':''}</button>`};
 }
+function renderModels(){
+  if(!OV)return;
+  BADGE={};
+  const st=OV.stats||{},q=$('#msearch').value.toLowerCase().trim(),act=$('#mactive').checked;
+  const hosts=(OV.hosts||[]),rp=routerPairs();
+  const cells={};((st.matrix_24h)||[]).forEach(c=>cells[c.model+'|'+c.host]=c);
+  const stats={};(st.models||[]).forEach(m=>stats[m.model]=m);
+  const all=new Set(Object.keys(stats));
+  if(!act)hosts.forEach(h=>(h.model_names||[]).forEach(n=>all.add(mk(n))));
+  Object.keys(rp).forEach(k=>all.add(k.split('|')[0]));
+  const empty=m=>({model:m,n15:0,n24:0,rpm_15m:0,err_pct_15m:null,err_pct_24h:null,codes24:{},shed24:0,last_ts:0});
+  let rows=[...all].map(m=>stats[m]||empty(m)).filter(m=>(!q||m.model.toLowerCase().includes(q))&&(!act||m.n24>0||Object.keys(rp).some(k=>k.startsWith(m.model+'|')&&rp[k].requests>0)));
+  const k=msort.k;rows.sort((a,b)=>{const x=a[k]??-1,y=b[k]??-1;return (typeof x==='string'?x.localeCompare(y):x-y)*(msort.asc?1:-1)});
+  setHTML($('#mt tbody'),rows.map(m=>{
+    const codes=Object.entries(m.codes24||{}).sort((a,b)=>b[1]-a[1]).map(([c,n])=>`<span class="code ${c==='499'?'c499':''}" title="${c==='cut'?'stream cut before completion':c==='proxy'?'proxy failure, no status':'HTTP '+c}">${c} × ${n}</span>`).join('')+(m.shed24?`<span class="code cshed" title="503 fleet busy (shed before routing)">shed × ${m.shed24}</span>`:'');
+    // badges: every host that has the model in its catalog, served it (events) or the router tracks
+    const groups={};
+    hosts.forEach(h=>{
+      const cell=cells[m.model+'|'+h.name],p=rp[m.model+'|'+h.name]||rp[m.model+'|'+h.url];
+      const has=(h.model_names||[]).some(n=>mk(n)===m.model);
+      if(!has&&!cell&&!p)return;
+      (groups[siteOf(h)]=groups[siteOf(h)]||[]).push(badgeFor(m.model,h,cell,p));
+    });
+    const order=Object.keys(groups).sort((a,b)=>(a==='home'?-1:b==='home'?1:a.localeCompare(b)));
+    let shown=0,total=0;const exp=MEXP.has(m.model);
+    const parts=order.map(site=>{
+      const bs=groups[site].sort((a,b)=>b.samples-a.samples);total+=bs.length;
+      const vis=exp?bs:bs.slice(0,Math.max(0,BMAX-shown));shown+=vis.length;
+      if(!vis.length)return '';
+      return `<span class="bsite">${esc(site)}</span>${vis.map(b=>b.html).join('')}`;
+    }).join('');
+    const more=total>BMAX?`<button class="bmore" data-m="${esc(m.model)}">${exp?'show less':'+'+(total-shown)+' more'}</button>`:'';
+    const p50=m.lat_p50_ms_15m??m.lat_p50_ms_24h,p95=m.lat_p95_ms_15m??m.lat_p95_ms_24h,w=m.lat_p50_ms_15m!=null?'15 m':'24 h';
+    return `<tr><td class="m-name"><b>${esc(m.model)}</b></td><td class="m-rpm r num"><span class="ml">req/min </span>${(m.rpm_15m||0).toFixed(2)}</td>
+      <td class="m-req r num"><span class="ml">requests </span>${m.n15} <span class="muted">· ${fmtN(m.n24)}</span></td>
+      <td class="m-err r num"><span class="ml">errors </span><span class="${errCls(m.err_pct_15m)}">${fmtPct(m.err_pct_15m)}</span> <span class="muted">·</span> <span class="${errCls(m.err_pct_24h)}">${fmtPct(m.err_pct_24h)}</span></td>
+      <td class="m-codes hide-sm"><div class="codes">${codes||'<span class="muted">—</span>'}</div></td>
+      <td class="m-lat r num"><span class="ml">latency </span>${fmtMs(p50)} <span class="muted">· ${fmtMs(p95)}</span><span class="sub">${p50!=null?w:''}</span></td>
+      <td class="m-hosts bcell"><div class="badges">${parts||'<span class="muted">—</span>'}${more}</div></td>
+      <td class="m-last r num muted hide-sm" style="white-space:nowrap">${m.last_ts?ago(m.last_ts):'—'}</td></tr>`}).join('')||'<tr><td colspan="8" class="empty">No models match.</td></tr>');
+  loadRouterStats();
+  $('#mnote').textContent=`${rows.length} model(s) · stats computed in ${st.compute_ms??'?'} ms, cached 15 s`;
+  $('#mxnote').textContent=(RS?'Badge colour = router success rate per host (time-decayed, 2 h half-life; /gpu/stats/models), events log where the router has no samples.':'Badge colour = success rate per host from the events log (24 h).')+' Latency = full request time of ok requests.';
+  document.querySelectorAll('#mt th.sortable').forEach(th=>{th.classList.toggle('sorted',th.dataset.k===msort.k);th.classList.toggle('asc',th.dataset.k===msort.k&&msort.asc)});
+}
+function popover(btn){
+  const d=BADGE[btn.dataset.b];if(!d)return;
+  const pop=$('#bpop'),c=d.cell||{},r=d.rp||{};
+  const line=(k,v)=>v==null||v===''?'':`<div><span class="muted">${k}</span><b class="num">${v}</b></div>`;
+  pop.innerHTML=`<div class="pt">${esc(d.model)}<span class="muted"> on </span>${esc(d.host)} <span class="tag">${esc(d.site)}</span></div>`+
+    (d.paused?`<div class="banner warn" style="margin:.35rem 0">⏸ ${esc(d.why)}</div>`:'')+
+    (d.dem?`<div class="banner bad" style="margin:.35rem 0">⬇ demoted by the router${r.next_probe_s!=null?` · recovery probe in ${dur(r.next_probe_s)}`:''}</div>`:'')+
+    `<div class="pg">`+line('Success',d.sr==null?'—':fmtPct(d.sr))+line('Samples',fmtN(d.samples))+
+    line('TTFT median',r.ttft_ms_median!=null?fmtMs(r.ttft_ms_median):null)+line('tok/s median',r.tok_s_median!=null?Math.round(r.tok_s_median):null)+
+    line('24 h ok / total',c.n?`${c.ok} / ${c.n}`:null)+line('Last hour',c.n1h?`${c.ok1h} / ${c.n1h}`:null)+
+    line('Latency p50',c.lat_p50_ms!=null?fmtMs(c.lat_p50_ms):null)+line('Est. factor',r.factor&&r.factor!==1?'×'+r.factor:null)+
+    line('Last ok',r.last_ok?ago(r.last_ok):null)+line('Last fail',r.last_fail?ago(r.last_fail):null)+`</div>`+
+    (r.last_fail_why?`<div class="muted" style="font-size:.7rem;margin-top:.35rem">last failure: ${esc(r.last_fail_why)}</div>`:'');
+  pop.classList.remove('hide');
+  const b=btn.getBoundingClientRect(),pw=Math.min(300,innerWidth-16);
+  pop.style.width=pw+'px';
+  pop.style.left=Math.max(8,Math.min(innerWidth-pw-8,b.left))+'px';
+  const ph=pop.offsetHeight,below=b.bottom+6+ph<innerHeight;
+  pop.style.top=(below?b.bottom+6:Math.max(8,b.top-ph-6))+'px';
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('.bdg');if(b){e.stopPropagation();popover(b);return}
+  const mo=e.target.closest('.bmore');if(mo){const m=mo.dataset.m;MEXP.has(m)?MEXP.delete(m):MEXP.add(m);renderModels();return}
+  if(!e.target.closest('#bpop'))$('#bpop').classList.add('hide');
+});
+addEventListener('scroll',()=>$('#bpop').classList.add('hide'),{passive:true});
+
+/* ---------- nodes: every server connected to the fleet ---------- */
+let NODES=null;
+async function loadNodes(){
+  try{const r=await fetch('/gpu/nodes',{cache:'no-store'});if(!r.ok)throw 0;NODES=await r.json();renderNodes()}catch(e){}
+}
+function nodePill(n){
+  if(n.kind==='host'){const S=hostState(n);return `<span class="pill ${S.cls}">${S.txt}</span>`}
+  if(n.status==='pending')return '<span class="pill p-warn">PENDING</span>';
+  if(n.status==='revoked')return '<span class="pill p-bad">REVOKED</span>';
+  if(n.online===false)return '<span class="pill p-dim">OFFLINE</span>';
+  if(n.yielded||n.customer_active)return '<span class="pill p-warn">USER ACTIVE</span>';
+  if(n.online)return '<span class="pill p-ok">'+(n.kind==='site'?'ONLINE':'UP')+'</span>';
+  return '<span class="pill p-dim">UNKNOWN</span>';
+}
+function gpuCell(n){
+  if(n.kind==='host'){
+    const g=n.gpus||[];if(!g.length)return '<span class="muted">—</span>';
+    return g.map(x=>`<div style="white-space:nowrap">${esc(String(x.name||'GPU').replace(/^NVIDIA (GeForce )?/,''))} <span class="muted num">${(x.memory_used_mb/1024).toFixed(1)}/${(x.memory_total_mb/1024).toFixed(0)} GB</span></div>`).join('');
+  }
+  if(n.kind==='pc')return n.gpu||n.vram_gb?`<div style="white-space:nowrap">${esc(String(n.gpu||'GPU').replace(/^NVIDIA (GeForce )?/,''))}${n.vram_gb?` <span class="muted num">${n.vram_gb} GB</span>`:''}</div>`:'<span class="muted">—</span>';
+  const g=n.gpus||[];
+  return g.length?`<span class="num">${g.length}</span> <span class="muted">GPU(s) via tunnel</span>`:'<span class="muted">—</span>';
+}
+function modelsCell(n){
+  const L=n.kind==='host'?(n.loaded||[]):(n.models||[]);
+  const cnt=n.kind==='host'?n.models_count:L.length;
+  if(!L.length&&!cnt)return '<span class="muted">—</span>';
+  const head=L.slice(0,2).map(x=>`<span class="tag">${esc(x)}</span>`).join(' ');
+  return `${head}${L.length>2?` <span class="muted">+${L.length-2}</span>`:''}<span class="sub">${n.kind==='host'?`${L.length} resident · ${cnt||0} installed`:`${cnt} model(s)`}</span>`;
+}
+function activityCell(n){
+  const now=Date.now()/1000,out=[];
+  if(n.yielded||n.customer_active){
+    const u=n.yield_until&&n.yield_until>now?` · <span class="num" data-until="${n.yield_until}">${dur(n.yield_until-now)}</span>`:'';
+    out.push(`<span class="warn">⏸ ${esc(n.yield_reason||(n.customer_active?'Gizmo: customer logged in':'user active'))}</span>${u}`);
+  }
+  if(n.kind==='host'&&n.state==='down')out.push(`<span class="bad">circuit open${n.retry_in_s!=null?' · retry '+dur(n.retry_in_s):''}</span>`);
+  if(n.kind==='host'&&n.slots)out.push(`<span class="num">${n.inflight||0}/${n.slots}</span> <span class="muted">slots busy</span>`);
+  if(n.kind==='site'){
+    if(n.tunnel)out.push('<span class="pill nodot p-info">tunnel up</span>');
+    if(n.load)out.push(`<span class="muted">load</span> <span class="num">${(n.load[0]??0).toFixed(2)}</span>`);
+    if(n.uptime_s)out.push(`<span class="muted">up</span> ${dur(n.uptime_s)}`);
+    if(n.slots!=null)out.push(`<span class="num">${n.slots}</span> <span class="muted">PC slot(s)</span>`);
+  }
+  if(n.kind==='pc'){
+    if(n.user||n.gizmo_user)out.push(`<span class="muted">user</span> ${esc(n.user||n.gizmo_user)}`);
+    if(n.ollama_ok===false)out.push('<span class="bad">ollama down</span>');
+  }
+  return out.join('<br>')||'<span class="muted">idle</span>';
+}
+function nodeRow(n,indent){
+  const role=n.kind==='host'?n.role+(n.secondary?' · secondary':''):(n.kind==='site'?(n.role||'site-controller'):'pc');
+  const rcls=role.startsWith('hub')?'p-info':role.startsWith('push')?'p-vio':n.kind==='site'?'p-warn':'p-dim';
+  const seen=n.last_seen_s_ago!=null?dur(n.last_seen_s_ago)+' ago':(n.online?'now':'—');
+  return `<tr class="${n.kind==='site'?'nsite':''} ${indent?'npc':''}"><td class="n-name" style="white-space:nowrap">${indent?'<span class="muted" style="margin:0 .3rem 0 .4rem">└</span>':''}<b>${esc(n.name)}</b>${n.kind==='site'&&n.pcs?`<span class="sub">${n.pcs.length} PC(s)</span>`:''}</td>
+    <td class="n-site" style="white-space:nowrap">${esc(n.site||'home')}</td><td class="n-role"><span class="pill nodot ${rcls}">${esc(role)}</span></td><td class="n-st">${nodePill(n)}</td>
+    <td class="n-ver mono" style="font-size:.72rem">${esc(n.version||n.agent||'—')}</td><td class="n-gpu">${gpuCell(n)}</td><td class="n-mod">${modelsCell(n)}</td>
+    <td class="n-act" style="font-size:.76rem">${activityCell(n)}</td><td class="n-seen r num muted" style="white-space:nowrap">${seen}</td><td class="n-ip mono" style="font-size:.72rem">${esc(n.ip||'—')}</td></tr>`;
+}
+function renderNodes(){
+  const d=NODES;if(!d)return;
+  const site=$('#nsite').value,q=$('#nq').value.toLowerCase().trim();
+  const sel=$('#nsite'),cur=sel.value,opts=['home',...(d.sites||[]).map(s=>s.name)];
+  const oh='<option value="">All sites</option>'+opts.map(o=>`<option>${esc(o)}</option>`).join('');
+  if(sel._h!==oh){sel.innerHTML=oh;sel._h=oh;sel.value=cur}
+  const match=n=>!q||JSON.stringify([n.name,n.ip,n.gpu,n.gpus,n.models,n.loaded,n.version,n.role]).toLowerCase().includes(q);
+  const rows=[];
+  if(!site||site==='home'){
+    const hs=(d.home||[]).filter(match);
+    if(hs.length)rows.push(`<tr class="ngrp"><td colspan="10">Home · ${hs.length} GPU host(s)</td></tr>`,...hs.map(n=>nodeRow(n,false)));
+  }
+  (d.sites||[]).forEach(s=>{
+    if(site&&site!==s.name)return;
+    const pcs=(s.pcs||[]).filter(match);
+    if(!match(s)&&!pcs.length)return;
+    rows.push(`<tr class="ngrp"><td colspan="10">Site · ${esc(s.name)}</td></tr>`,nodeRow(s,false),...pcs.map(p=>nodeRow(p,true)));
+    if(!(s.pcs||[]).length)rows.push(`<tr><td colspan="10" class="empty" style="padding-left:1.6rem">No PCs reporting yet — they appear here once the site's tunnel sends per-PC state.</td></tr>`);
+  });
+  if(!(d.sites||[]).length&&(!site||site!=='home'))rows.push(`<tr class="ngrp"><td colspan="10">Sites</td></tr><tr><td colspan="10" class="empty">${d.hub_registry?'No site controllers registered yet.':'Fleet hub registry not mounted on this front (FLEET_ROLE is not hub).'}</td></tr>`);
+  setHTML($('#nt tbody'),rows.join('')||'<tr><td colspan="10" class="empty">No nodes match.</td></tr>');
+  const c=d.counts||{},sites=d.sites||[],pcs=sites.flatMap(s=>s.pcs||[]);
+  const yield_=(d.home||[]).filter(h=>h.yielded).length+pcs.filter(p=>p.yielded||p.customer_active).length;
+  setHTML($('#nkpis'),[
+    kpi('Nodes online',`${c.online??0}<small>/ ${(c.home||0)+(c.sites||0)+(c.pcs||0)}</small>`,'home hosts, site controllers and PCs'),
+    kpi('Home GPU hosts',`${(d.home||[]).filter(h=>h.online).length}<small>/ ${c.home||0}</small>`,(d.home||[]).map(h=>h.name).join(' · ')),
+    kpi('Sites',`${sites.filter(s=>s.online).length}<small>/ ${c.sites||0}</small>`,sites.map(s=>s.name+(s.tunnel?' (tunnel)':'')).join(' · ')||'none registered'),
+    kpi('PCs behind sites',`${pcs.filter(p=>p.online).length}<small>/ ${c.pcs||0}</small>`,`${yield_} user-active / yielded node(s)`,'',yield_?'warn':''),
+  ].join(''));
+  $('#nnote').textContent=`updated ${hhmm(d.ts)}`;
+}
+$('#nsite').onchange=renderNodes;$('#nq').oninput=renderNodes;
 document.querySelectorAll('#mt th.sortable').forEach(th=>th.onclick=()=>{const k=th.dataset.k;msort=msort.k===k?{k,asc:!msort.asc}:{k,asc:k==='model'};renderModels()});
 let CAT=null;
 async function loadCatalog(){
@@ -653,7 +834,7 @@ async function tick(){
     $('#live').className='live';
   }catch(e){$('#live').className='live err';$('#livetxt').textContent='offline — retrying'}
 }
-function schedule(){clearTimeout(timer);timer=setTimeout(async()=>{if(!document.hidden){await tick();if(tab==='overview'&&Math.random()<.34)loadMiniEvents();if(tab==='events')loadEvents()}schedule()},5000)}
+function schedule(){clearTimeout(timer);timer=setTimeout(async()=>{if(!document.hidden){await tick();if(tab==='overview'&&Math.random()<.34)loadMiniEvents();if(tab==='events')loadEvents();if(tab==='nodes')loadNodes()}schedule()},5000)}
 setInterval(()=>{ // 1 s: countdowns + freshness label, no network
   const now=Date.now()/1000;
   document.querySelectorAll('[data-until]').forEach(el=>{const u=+el.dataset.until;el.textContent=(el.dataset.prefix||'')+(u>now?dur(u-now):'now')});
@@ -663,21 +844,22 @@ setInterval(()=>{if(!document.hidden&&tab==='overview')loadHistory()},30000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();schedule()}});
 function show(t){
   tab=t;document.querySelectorAll('.tab').forEach(b=>b.classList.toggle('active',b.dataset.tab===t));
-  ['overview','models','events'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
+  ['overview','nodes','models','events'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
   if(t==='overview'&&OV){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);loadMiniEvents();Object.values(charts).forEach(c=>c.resize())}
-  if(t==='models')renderModels();
+  if(t==='models'){loadRouterStats().then(renderModels)}
+  if(t==='nodes')loadNodes();
   if(t==='events')loadEvents();
   history.replaceState(null,'','#'+t);
 }
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>show(b.dataset.tab));
 $('#toevents').onclick=e=>{e.preventDefault();show('events')};
-$('#msearch').oninput=renderModels;$('#mactive').onchange=renderModels;
+$('#msearch').oninput=renderModels;$('#msortsel').onchange=e=>{const k=e.target.value;msort={k,asc:k==='model'};renderModels()};$('#mactive').onchange=renderModels;
 $('#csearch').oninput=renderCatalog;$('#chost').onchange=renderCatalog;
 $('#catalog').addEventListener('toggle',e=>{if(e.target.open&&!CAT)loadCatalog()});
 $('#evhours').onchange=loadEvents;$('#evq').oninput=()=>{clearTimeout(evT);evT=setTimeout(loadEvents,300)};
 matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>{Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];if(OV){renderTraffic(OV);renderGpuChart()}});
 renderEvCats();
 (async()=>{await Promise.all([tick(),loadHistory()]);if(OV&&tab==='overview')renderHosts(OV);loadMiniEvents();schedule();
-  const h=location.hash.slice(1);if(['models','events'].includes(h))show(h)})();
+  const h=location.hash.slice(1);if(['nodes','models','events'].includes(h))show(h)})();
 </script>
 </body></html>"""

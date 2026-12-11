@@ -115,6 +115,93 @@ class AiServicesAndVms(unittest.TestCase):
         self.assertTrue(evaluate([other], {"vm_counts_as_user": True, "vm_allow": ["acasia-desktop"]}, False).in_use)
 
 
+class Watching(unittest.TestCase):
+    PRESENT = {"active": False, "idle_s": 1500.0, "present": True, "session": "7", "user": "bob", "source": "mutter"}
+
+    def test_idle_inhibit_audio_or_decode_with_a_present_session_is_user_activity(self):
+        v = evaluate([], {}, self.PRESENT, watch={"inhibitors": ["mutter: idle-inhibit"], "audio": []})
+        self.assertTrue(v.in_use); self.assertEqual(v.kind, "watching"); self.assertIn("idle inhibited", v.reason)
+        v = evaluate([], {}, self.PRESENT, watch={"inhibitors": [], "audio": ["Google Chrome|chrome"]})
+        self.assertTrue(v.in_use); self.assertIn("audio playing", v.reason)
+        v = evaluate([PG("chrome", 0, 5, 300, "C+G")], {}, self.PRESENT)  # no decode info -> nothing
+        self.assertFalse(v.in_use)
+        dec = Proc(9, "C+G", 5, 300, "chrome", "chrome", 1, 22.0, 0.0)
+        v = evaluate([dec], {}, self.PRESENT)
+        self.assertTrue(v.in_use); self.assertEqual(v.kind, "watching"); self.assertIn("GPU1", v.reason); self.assertEqual(set(v.gpus), {1})
+
+    def test_without_a_present_session_watching_signals_do_not_count(self):
+        gone = {"active": False, "idle_s": None, "present": False}
+        self.assertFalse(evaluate([], {}, gone, watch={"inhibitors": ["mutter: idle-inhibit"], "audio": ["x"]}).in_use)
+        self.assertFalse(evaluate([Proc(9, "C+G", 5, 300, "chrome", "chrome", 0, 22.0, 0.0)], {}, gone).in_use)
+
+    def test_input_session_still_wins_and_watch_can_be_disabled(self):
+        self.assertEqual(evaluate([], {}, {"active": True, "idle_s": 2.0, "present": True}, watch={"audio": ["x"]}).kind, "session")
+        self.assertFalse(evaluate([], {"watch_signals": False}, self.PRESENT, watch={"audio": ["x"]}).in_use)
+
+    def test_ai_decode_does_not_count(self):
+        # NVDEC use by an ignored (AI/fleet) process is not a person watching
+        dec = Proc(9, "C", 5, 300, "python3", "python3 /x/ComfyUI/main.py", 0, 30.0, 0.0)
+        self.assertFalse(evaluate([dec], {}, self.PRESENT).in_use)
+
+    def test_inhibitor_and_audio_parsing_and_ignore_lists(self):
+        real_g, real_run = u._gdbus, u.subprocess.run
+        calls = {"/org/gnome/SessionManager/Inhibitor1": ("'/usr/bin/claude-desktop'", "uint32 4", "'Electron'"),
+                 "/org/gnome/SessionManager/Inhibitor2": ("'mutter'", "uint32 8", "'idle-inhibit'"),
+                 "/org/gnome/SessionManager/Inhibitor3": ("'caffeine'", "uint32 8", "'keep awake'")}
+        def g(path, method, *a, timeout=4):
+            if method.endswith("GetInhibitors"):
+                return "([objectpath " + ", ".join(f"'{k}'" for k in calls) + "],)"
+            app, flags, why = calls[path]
+            return {"GetAppId": f"({app},)", "GetFlags": f"({flags},)", "GetReason": f"({why},)"}[method.rsplit(".", 1)[1]]
+        pa = """Sink Input #1
+	Corked: no
+	Mute: no
+	Properties:
+		application.name = "Google Chrome"
+		application.process.binary = "chrome"
+Sink Input #2
+	Corked: yes
+	Mute: no
+	Properties:
+		application.name = "mpv"
+Sink Input #3
+	Corked: no
+	Mute: no
+	Properties:
+		application.name = "hermes-speech"
+		application.process.binary = "python"
+Sink Input #4
+	Corked: no
+	Mute: yes
+	Properties:
+		application.name = "Firefox"
+"""
+        class R:
+            stdout = pa
+        u._gdbus = g
+        u.subprocess.run = lambda *a, **k: R()
+        try:
+            self.assertEqual([a for a, r in u.idle_inhibitors()], ["mutter", "caffeine"])   # flag 4 (sleep) excluded
+            w = u.watching_signals({})
+            self.assertEqual(w["inhibitors"], ["mutter: idle-inhibit"])                         # caffeine ignored
+            self.assertEqual(w["audio"], ["Google Chrome|chrome"])                              # corked, muted and hermes ignored
+        finally:
+            u._gdbus, u.subprocess.run = real_g, real_run
+
+
+class Cooldown(unittest.TestCase):
+    def test_minutes_and_inflight_abort_are_per_host_config(self):
+        t = [100.0]
+        st = YieldState({"minutes": 5, "inflight_abort_s": 5, "force_file": "/nonexistent/x"}, sampler=lambda: [],
+                        session_fn=lambda: {"active": True, "idle_s": 1.0}, now=lambda: t[0], cpu_fn=lambda: [])
+        st.tick(); t[0] += 11; self.assertEqual(st.tick(), "yield")
+        s = st.status()
+        self.assertEqual(s["inflight_abort_s"], 5); self.assertEqual(s["yield_started"], t[0])
+        self.assertAlmostEqual(s["yield_until"] - t[0], 300.0)
+        d = YieldState({}, sampler=lambda: [], session_fn=lambda: False, now=lambda: t[0], cpu_fn=lambda: [])
+        self.assertEqual(d.cfg["minutes"], 15); self.assertIsNone(d.cfg["inflight_abort_s"])  # defaults unchanged
+
+
 class Session(unittest.TestCase):
     """session_activity(): logind + Mutter idle time, mocked."""
     def _run(self, sessions, mutter):
