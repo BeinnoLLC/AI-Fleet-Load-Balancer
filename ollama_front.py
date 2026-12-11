@@ -447,6 +447,9 @@ def _build_app() -> FastAPI:
         killer = threading.Timer(hard, lambda: os._exit(0))
         killer.daemon = True
         killer.start()
+        yt = state.get("yield_task")
+        if yt is not None:
+            yt.cancel()  # the user-yield watcher must never delay shutdown
         if state.get("gpu"):
             await state["gpu"].stop()
         if state.get("health"):
