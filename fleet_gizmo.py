@@ -207,6 +207,10 @@ class Gizmo:
             raise GizmoError(f"schema {schema_name} not in the server's OpenAPI spec")
         vals = sc.get("enum") or []
         names = sc.get("x-enum-varnames") or sc.get("x-enumNames") or sc.get("x-enum-names") or []
+        if not vals:
+            # Gizmo v3 documents integer enums only in prose: "Values: 0 = Batch, 1 = VbScript, ..."
+            for num, nm in re.findall(r"(-?\d+)\s*=\s*([A-Za-z][\w ]*?)\s*(?:,|$)", sc.get("description") or ""):
+                vals.append(int(num)); names.append(nm.strip())
         if len(names) != len(vals):
             raise GizmoError(f"cannot map names for {schema_name}: {sc}")
         return dict(zip([str(n).lower() for n in names], vals))
@@ -227,7 +231,13 @@ class Gizmo:
 
     def ensure_enroll_task(self, script: str, enabled: bool = True) -> dict:
         t = self.find_task()
-        body = {"name": TASK_NAME, "type": self._pick("ScriptTypes", "powershell"), "script": script, "wait": False, "hide": True}
+        try:
+            stype = self._pick("ScriptTypes", "powershell")
+        except GizmoError:
+            # No PowerShell script type on this Gizmo (only Batch/VbScript/AutoIt/Registry): wrap it in a Batch line.
+            stype = self._pick("ScriptTypes", "batch")
+            script = ps_to_batch(script)
+        body = {"name": TASK_NAME, "type": stype, "script": script, "wait": False, "hide": True}
         if t:
             self.req("PUT", f"/api/v3/tasks/{t['id']}/script", body)
             tid = t["id"]
@@ -298,3 +308,12 @@ class Gizmo:
                 if any(w in text for w in words) and ("host" in text or "client" in text):
                     out.append({"method": method.upper(), "path": path, "operationId": op.get("operationId"), "summary": op.get("summary")})
         return out
+
+
+def ps_to_batch(ps: str) -> str:
+    """Run a PowerShell script from a Gizmo Batch task: base64 UTF-16LE via -EncodedCommand, so no quoting issues."""
+    import base64
+    body = "\n".join(l for l in ps.splitlines() if l.strip() and not l.lstrip().startswith("#"))
+    enc = base64.b64encode(body.encode("utf-16-le")).decode()
+    return ("@echo off\r\n"
+            "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -EncodedCommand " + enc + "\r\n")
