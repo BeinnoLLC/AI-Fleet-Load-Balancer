@@ -76,7 +76,7 @@ DEFAULTS = {
     "cpu_cores": 0.6,          # interactive apps burning >= this many cores (sum) = user signal
     "per_gpu_placement": False,  # True only if the backend can pin a request to one GPU
     "watch_signals": True,       # idle inhibitors / audio playing / NVDEC-NVENC, together with an unlocked active session
-    "inhibit_ignore": ["caffeine", "keep-awake", "keepawake", "hermes", "openjev", "fleet", "hex", "conduit", "claude"],
+    "inhibit_ignore": ["capturing", "screen", "caffeine", "keep-awake", "keepawake", "hermes", "openjev", "fleet", "hex", "conduit", "claude"],
     "audio_ignore": ["hermes", "conduit", "hex", "speech", "voice", "kokoro", "piper", "whisper", "ollama", "comfy", "openjev", "fleet"],
     "inflight_abort_s": None,    # None: in-flight requests finish. N: abort local in-flight requests N s after the host yields
     "vm_counts_as_user": False,  # user decision 2026-12-11: VM guests never count as user activity (set true to count them)
@@ -320,6 +320,30 @@ def audio_playing() -> list:
     return out
 
 
+def audio_peak(seconds: float = 0.6) -> int | None:
+    """Peak sample (0..32767) of what the running output sink is playing right now, or None if it cannot be measured.
+    A browser or desktop app keeps an un-corked playback stream open all day while silent; only sound counts.
+    The samples are measured and dropped, nothing is stored."""
+    import struct
+    env = _session_bus_env()
+    try:
+        sinks = subprocess.run(["pactl", "list", "short", "sinks"], capture_output=True, text=True, timeout=4, env=env).stdout
+        names = [ln.split("\t")[1] for ln in sinks.splitlines() if ln.split("\t")[-1:] == ["RUNNING"] and len(ln.split("\t")) > 1]
+        if not names:
+            return 0
+        peak = 0
+        for n in names[:2]:
+            r = subprocess.run(["timeout", str(seconds), "parec", "-d", n + ".monitor", "--raw", "--format=s16le",
+                                "--rate=8000", "--channels=1", "--latency-msec=100"],
+                               capture_output=True, timeout=seconds + 3, env=env)
+            d = r.stdout[: len(r.stdout) // 2 * 2]
+            if d:
+                peak = max(peak, max(abs(x) for x in struct.unpack("<%dh" % (len(d) // 2), d)))
+        return peak
+    except Exception:
+        return None
+
+
 def watching_signals(cfg: dict | None = None) -> dict:
     """Someone may be watching or listening without touching input. Returns {"inhibitors": [...], "audio": [...]}
     after removing our own / configured background apps. Only meaningful together with an unlocked active session."""
@@ -330,6 +354,10 @@ def watching_signals(cfg: dict | None = None) -> dict:
     ig_a = [x.lower() for x in c.get("audio_ignore") or []]
     inh = [f"{a or '?'}: {r}" for a, r in idle_inhibitors() if not any(i in (a + " " + r).lower() for i in ig_i)]
     aud = [n for n in audio_playing() if not any(i in n.lower() for i in ig_a)]
+    if aud:
+        pk = audio_peak()
+        if pk is None or pk < int(c.get("audio_min_peak", 150)):
+            aud = []   # open but silent stream (or unmeasurable): not listening
     return {"inhibitors": inh, "audio": aud}
 
 

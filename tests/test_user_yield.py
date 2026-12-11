@@ -185,13 +185,19 @@ Sink Input #4
             stdout = pa
         u._gdbus = g
         u.subprocess.run = lambda *a, **k: R()
+        real_peak = u.audio_peak
+        u.audio_peak = lambda *a, **k: 4000
         try:
             self.assertEqual([a for a, r in u.idle_inhibitors()], ["mutter", "caffeine"])   # flag 4 (sleep) excluded
             w = u.watching_signals({})
             self.assertEqual(w["inhibitors"], ["mutter: idle-inhibit"])                         # caffeine ignored
             self.assertEqual(w["audio"], ["Google Chrome|chrome"])                              # corked, muted and hermes ignored
+            u.audio_peak = lambda *a, **k: 0
+            self.assertEqual(u.watching_signals({})["audio"], [])                               # open but silent stream: not listening
+            u.audio_peak = lambda *a, **k: None
+            self.assertEqual(u.watching_signals({})["audio"], [])                               # unmeasurable: do not guess
         finally:
-            u._gdbus, u.subprocess.run = real_g, real_run
+            u._gdbus, u.subprocess.run, u.audio_peak = real_g, real_run, real_peak
 
 
 class Cooldown(unittest.TestCase):
