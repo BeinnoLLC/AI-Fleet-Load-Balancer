@@ -43,8 +43,9 @@ DEFAULT_IGNORE = (
     "kwin", "plasmashell", "sddm", "lightdm",
 )
 # cmdline fragments that mark non-human GPU work
-DEFAULT_IGNORE_CMD = ("comfyui", "hermes-speech", "hermes-voice", "voice-server", "ollama",
-                      "llama-server", "openjev", "fleet-agent")
+DEFAULT_IGNORE_CMD = ("comfyui", "hermes-speech", "hermes-voice", ".hermes-voice", "hermes_voice", "voice-server",
+                      "ollama", "llama-server", "openjev", "fleet-agent", "hex service",
+                      "/.hermes/", "hermes-agent", "hermes_cli", "hermes gateway")
 DEFAULT_DENY = ("steam", "steamwebhelper", "blender", "obs", "vlc", "mpv", "kdenlive",
                 "davinci", "resolve", "premiere", "handbrake", "godot", "unity", "unrealeditor",
                 "wine", "proton", "lutris", "retroarch", "minecraft", "java-game")
@@ -74,6 +75,8 @@ DEFAULTS = {
     "session_yield": True, "session_sustain_s": 10,
     "cpu_cores": 0.6,          # interactive apps burning >= this many cores (sum) = user signal
     "per_gpu_placement": False,  # True only if the backend can pin a request to one GPU
+    "vm_counts_as_user": True,   # a running qemu/libvirt guest (family desktop VM) is a person's desktop
+    "vm_allow": [],              # VM names (libvirt "guest=NAME") that never count as user activity
 }
 
 
@@ -108,7 +111,14 @@ class CpuSampler:
                 if pv and pv[0] == name:
                     cores = (ticks - pv[1]) / self.hz / dt
                     if cores > 0.02:
-                        out.append((name, cores))
+                        cmd = ""
+                        if cores > 0.1:
+                            try:
+                                with open(f"/proc/{d}/cmdline", "rb") as f:
+                                    cmd = f.read().replace(b"\0", b" ").decode("utf-8", "ignore")[:300]
+                            except OSError:
+                                pass
+                        out.append((name, cores, cmd))
         self.prev, self.t = cur, now
         return out
 
@@ -229,6 +239,12 @@ def win_idle_info(max_age: float = 20.0) -> dict | None:
         return None
 
 
+def _vm_name(cmd: str) -> str:
+    import re
+    m = re.search(r"-name\s+(?:guest=)?([^,\s]+)", cmd or "")
+    return m.group(1) if m else ""
+
+
 def _mutter_idle_s(uid: int | None = None) -> float | None:
     """Seconds since the last keyboard/mouse input according to GNOME Mutter (None if unavailable)."""
     uid = os.getuid() if uid is None else uid
@@ -310,6 +326,10 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         cmd = p.cmd.lower()
         if any(n.startswith(i) for i in ign) or any(f in cmd for f in ign_cmd):
             continue
+        if n.startswith("qemu-system") or n.startswith("qemu-kvm"):
+            vm = _vm_name(p.cmd)
+            if not c.get("vm_counts_as_user", True) or (vm and vm.lower() in {x.lower() for x in (c.get("vm_allow") or [])}):
+                continue  # configured: this VM is not a human at the desk
         user.append(p)
     sig: list = []
     gpus: dict = {}
@@ -342,8 +362,12 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         inter = {x.lower() for x in DEFAULT_INTERACTIVE} | {x.lower() for x in (c.get("interactive") or [])}
         cign = {x.lower() for x in DEFAULT_CPU_IGNORE} | {x.lower() for x in (c.get("ignore") or [])}
         tot, who = 0.0, {}
-        for name, cores in cpu_procs:
+        for item in cpu_procs:
+            name, cores = item[0], item[1]
+            cmdl = (item[2] if len(item) > 2 else "").lower()
             n = name.lower()
+            if cmdl and any(f in cmdl for f in ign_cmd):
+                continue  # python/node/etc. classified by command line: AI service, fleet, voice, ComfyUI ...
             if any(n.startswith(i) for i in cign) and not any(n.startswith(i) for i in inter):
                 continue
             if any(n.startswith(i) for i in inter):

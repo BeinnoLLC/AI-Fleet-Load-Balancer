@@ -88,6 +88,32 @@ class CpuAndPerGpu(unittest.TestCase):
         t[0] += 6; self.assertEqual(st.tick(), "resume"); self.assertFalse(st.yielded)
 
 
+class AiServicesAndVms(unittest.TestCase):
+    def test_our_ai_services_are_not_user_activity_by_cmdline(self):
+        procs = [PG("python", 0, 40, 6900, "C", "/home/x/.local/share/hermes-speech/venv/bin/python /home/x/.hermes-voice/hermes_voice.py"),
+                 PG("python3", 0, 70, 9000, "C", "/home/x/ComfyUI-Installs/ComfyUI/ComfyUI/.venv/bin/python3 main.py --listen 127.0.0.1"),
+                 PG("hex", 0, 0, 200, "C+G", "/home/x/.local/bin/hex service"),
+                 PG("python3", 1, 60, 3000, "C", "/home/x/.hermes/hermes-agent/venv/bin/python -m hermes_cli.main gateway")]
+        self.assertFalse(evaluate(procs, {}, False).in_use)
+
+    def test_python_classified_by_cmdline_not_name(self):
+        # an unknown python on the GPU with real use is a user signal; the same name running an AI service is not
+        self.assertTrue(evaluate([PG("python3", 0, 70, 3000, "C", "python3 /home/x/games/mygame.py")], {}, False).in_use)
+        self.assertFalse(evaluate([PG("python3", 0, 70, 3000, "C", "python3 /home/x/ComfyUI/main.py")], {}, False).in_use)
+
+    def test_ai_python_cpu_is_ignored_but_interactive_chrome_counts(self):
+        self.assertFalse(evaluate([], {}, False, cpu_procs=[("python3", 3.0, "python3 /home/x/.hermes/hermes-agent/run.py")]).in_use)
+        self.assertTrue(evaluate([], {}, False, cpu_procs=[("chrome", 1.2, "/opt/google/chrome/chrome")]).in_use)
+
+    def test_vm_counts_as_user_by_default_and_is_configurable(self):
+        qemu = PG("qemu-system-x86", 1, 100, 970, "G", "/usr/bin/qemu-system-x86_64 -name guest=acasia-desktop,debug-threads=on -S")
+        self.assertTrue(evaluate([qemu], {}, False).in_use)
+        self.assertFalse(evaluate([qemu], {"vm_counts_as_user": False}, False).in_use)
+        self.assertFalse(evaluate([qemu], {"vm_allow": ["acasia-desktop"]}, False).in_use)
+        other = PG("qemu-system-x86", 1, 100, 970, "G", "/usr/bin/qemu-system-x86_64 -name guest=kids-desktop")
+        self.assertTrue(evaluate([other], {"vm_allow": ["acasia-desktop"]}, False).in_use)
+
+
 class Session(unittest.TestCase):
     """session_activity(): logind + Mutter idle time, mocked."""
     def _run(self, sessions, mutter):
