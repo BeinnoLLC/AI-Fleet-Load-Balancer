@@ -224,9 +224,12 @@ class Gizmo:
         raise GizmoError(f"{schema}: none of {words} in {sorted(m)}")
 
     def find_task(self):
-        for t in _items(self.req("GET", "/api/v3/tasks")) or []:
-            if t.get("name") == TASK_NAME:
-                return t
+        # Gizmo v3 lists tasks as {"Type": n, "Model": {"Id":.., "Name":..}} (PascalCase); accept flat camelCase too.
+        for t in _items(self.req("GET", "/api/v3/tasks?Pagination.Limit=500")) or []:
+            m = t.get("Model") if isinstance(t.get("Model"), dict) else t
+            name = m.get("name", m.get("Name"))
+            if name == TASK_NAME:
+                return {"id": m.get("id", m.get("Id")), "name": name}
         return None
 
     def ensure_enroll_task(self, script: str, enabled: bool = True) -> dict:
@@ -244,7 +247,7 @@ class Gizmo:
         else:
             r = self.req("POST", "/api/v3/tasks/script", body)
             tid = (r.get("result") if isinstance(r.get("result"), dict) else r).get("id")
-        existing = [c for c in (_items(self.req("GET", "/api/v3/clienttasks")) or []) if c.get("taskId") == tid]
+        existing = [c for c in (_items(self.req("GET", "/api/v3/clienttasks?Pagination.Limit=500")) or []) if c.get("taskId") == tid]
         have = {c.get("activation"): c for c in existing}
         want = [("startup", self._pick("ClientTaskActivationType", "startup", "clientstart", "boot")),
                 ("login", self._pick("ClientTaskActivationType", "login", "logon"))]
@@ -262,7 +265,7 @@ class Gizmo:
         t = self.find_task()
         if not t:
             return False
-        for c in _items(self.req("GET", "/api/v3/clienttasks")) or []:
+        for c in _items(self.req("GET", "/api/v3/clienttasks?Pagination.Limit=500")) or []:
             if c.get("taskId") == t["id"]:
                 self.req("PUT", f"/api/v3/clienttasks/{c['id']}/{'enable' if enabled else 'disable'}")
         return True

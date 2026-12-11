@@ -225,14 +225,15 @@ class FakeGizmo(BaseHTTPRequestHandler):
         b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def _body(self): return json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
     def do_GET(self):
-        p = self.path
+        p = self.path.split("?", 1)[0]
         if p == "/openapi/v3.json":
-            return self._j({"components": {"schemas": {"ScriptTypes": {"enum": [0, 1, 2], "x-enum-varnames": ["Batch", "PowerShell", "VBScript"]},
-                            "ClientTaskActivationType": {"enum": [0, 1, 2, 3], "x-enum-varnames": ["None", "ClientStartup", "UserLogin", "UserLogout"]}}},
+            # like the real Gizmo v3: integer enums described only in prose, and no PowerShell script type
+            return self._j({"components": {"schemas": {"ScriptTypes": {"type": "integer", "description": "Values: 0 = Batch, 1 = VbScript, 2 = AutoItScript, 3 = RegistryScript"},
+                            "ClientTaskActivationType": {"type": "integer", "description": "Values: 1 = Startup, 2 = Shutdown, 4 = Login, 8 = Logout"}}},
                             "paths": {"/api/v3/hosts/{id}/lock/{value}": {"post": {"operationId": "LockHost", "summary": "Lock host"}},
                                       "/api/v3/hosts/{id}/execute": {"post": {"operationId": "ExecuteOnHost", "summary": "Run a command on the host"}}}})
         if p == "/openapi/v3.json" and False: return
-        if p == "/api/v3/tasks": return self._j({"result": {"data": self.tasks}})
+        if p == "/api/v3/tasks": return self._j({"result": {"data": [{"Type": 1, "Model": {"Id": t["id"], "Name": t.get("name"), "Type": t.get("type"), "Script": t.get("script")}} for t in self.tasks]}})
         if p == "/api/v3/clienttasks": return self._j({"result": self.ctasks})
         if p == "/api/v3/hosts": return self._j({"result": [{"id": 1, "name": "PC1", "ipAddress": "192.168.1.101"}, {"id": 2, "name": "PC2", "ipAddress": "192.168.1.102"}]})
         if p == "/api/v3/hosts/status": return self._j({"result": [{"hostId": 1, "number": 1, "name": "MEDIANET1", "isLocked": True, "isConnected": True, "isOutOfOrder": False, "isInMaintenance": False, "sessions": []}, {"hostId": 2, "number": 2, "name": "MEDIANET2", "isLocked": False, "isConnected": True, "isOutOfOrder": False, "isInMaintenance": False, "sessions": [{"userId": 5, "username": "bob", "state": 1}]}, {"hostId": 3, "number": 3, "name": "MEDIANET3", "isLocked": True, "isConnected": False, "isOutOfOrder": False, "isInMaintenance": False, "sessions": []}]})
@@ -266,8 +267,11 @@ class GizmoAndCreds(unittest.TestCase):
         r = g.ensure_enroll_task("script-v1")
         r2 = g.ensure_enroll_task("script-v2")                                  # update, no duplicates
         self.assertEqual((len(FakeGizmo.tasks), len(FakeGizmo.ctasks)), (1, 2))
-        self.assertEqual(FakeGizmo.tasks[0]["script"], "script-v2"); self.assertEqual(FakeGizmo.tasks[0]["type"], 1)
-        self.assertEqual(sorted(c["activation"] for c in FakeGizmo.ctasks), [1, 2])
+        # no PowerShell type on this Gizmo: Batch (0) wrapper that runs the script via -EncodedCommand
+        self.assertEqual(FakeGizmo.tasks[0]["type"], 0); self.assertTrue(FakeGizmo.tasks[0]["script"].startswith("@echo off"))
+        import base64; enc = FakeGizmo.tasks[0]["script"].split()[-1]
+        self.assertEqual(base64.b64decode(enc).decode("utf-16-le"), "script-v2")
+        self.assertEqual(sorted(c["activation"] for c in FakeGizmo.ctasks), [1, 4])       # Startup, Login
         self.assertTrue(all(c["isEnabled"] for c in FakeGizmo.ctasks))
         g.set_enabled(False)
         self.assertFalse(any(c["isEnabled"] for c in FakeGizmo.ctasks))
