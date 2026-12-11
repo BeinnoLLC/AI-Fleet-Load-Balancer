@@ -456,11 +456,28 @@ def _build_app() -> FastAPI:
 
             def _probe_targets():
                 out = []
-                for h in gpu.hosts.load():
+                hosts = gpu.hosts.load()
+                for h in hosts:
                     key = (h.get("url") or "").rstrip("/")
                     if key:
                         out.append((key, UPSTREAM if gpu._is_self(h) else key, h.get("name") or key))
+                _prune_removed_hosts(hosts, {k for k, _, _ in out})
                 return out
+
+            def _prune_removed_hosts(hosts, urls):
+                # Hosts dropped from fleet_hosts.json (e.g. vulcan split into vulcan-g0/g1) or a
+                # tunnel host whose site went away: forget their breaker entry and monitor state,
+                # otherwise they stay HALF-OPEN/offline forever and mark the fleet degraded.
+                # Runs with the probe loop (every FLEET_PROBE_INTERVAL_S), so a hot reload of the
+                # hosts file is picked up without a restart.
+                try:
+                    for stale in [u for u in list(health.hosts) if u not in urls]:
+                        health.hosts.pop(stale, None)
+                    names = {h.get("name") for h in hosts}
+                    for stale in [n for n in list(gpu.state) if n not in names]:
+                        gpu.state.pop(stale, None)
+                except Exception:
+                    pass
 
             await health.probe_once(state["client"], _probe_targets())
             health.start(state["client"], _probe_targets)
@@ -1247,6 +1264,7 @@ def _build_app() -> FastAPI:
                                                  if isinstance(m, dict) and m.get("name")}),
                           "max_model_gb": c.get("max_model_gb"),
                           "dynamic": bool(c.get("dynamic")), "tunnel": bool(c.get("tunnel")),
+                          "gpu_index": c.get("gpu_index"), "machine": c.get("machine"),
                           "queue": qby.get(u) or {"depth": 0, "by_priority": {}, "oldest_wait_s": 0.0},
                           "loaded": ps.get(u),
                           "perf": perf_summary(gpu.perf, u) if gpu else {}})

@@ -202,12 +202,23 @@ class DashboardData:
             m["n24"] += 1
             m["last_ts"] = max(m["last_ts"], t)
             m["hosts"][hn] = m["hosts"].get(hn, 0) + 1
-            cell = matrix.setdefault((k, hn), {"n": 0, "ok": 0, "n1h": 0, "ok1h": 0, "lat": []})
+            cell = matrix.setdefault((k, hn), {"n": 0, "ok": 0, "n1h": 0, "ok1h": 0, "n15": 0, "e15": 0,
+                                               "codes": {}, "last_ts": 0.0, "last_ok_ts": None,
+                                               "last_err_ts": None, "lat": []})
             cell["n"] += 1
             cell["ok"] += ok
+            cell["last_ts"] = max(cell["last_ts"], t)
+            if ok:
+                cell["last_ok_ts"] = max(cell["last_ok_ts"] or 0.0, t)
+            else:
+                cell["last_err_ts"] = max(cell["last_err_ts"] or 0.0, t)
+                cell["codes"][code] = cell["codes"].get(code, 0) + 1
             if t >= since60:
                 cell["n1h"] += 1
                 cell["ok1h"] += ok
+            if recent:
+                cell["n15"] += 1
+                cell["e15"] += err
             if ok and dur:
                 cell["lat"].append(dur)
             if err:
@@ -261,7 +272,8 @@ class DashboardData:
             matrix_rows.append({"model": mk, "host": hn, **cell,
                                 "success_pct": round(100.0 * cell["ok"] / cell["n"], 1) if cell["n"] else None,
                                 "success_pct_1h": round(100.0 * cell["ok1h"] / cell["n1h"], 1) if cell["n1h"] else None,
-                                "lat_p50_ms": _pct(lat, .5)})
+                                "rpm_15m": round(cell["n15"] / 15.0, 2),
+                                "lat_p50_ms": _pct(lat, .5), "lat_p95_ms": _pct(lat, .95)})
 
         host_rows = {}
         for hn, h in hosts.items():
@@ -428,7 +440,9 @@ def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
                "retry_in_s": h.get("retry_in_s"), "last_error": h.get("last_error"),
                "last_seen_s_ago": h.get("last_seen_s_ago"), "ip": host, "gpus": h.get("gpus") or [],
                "loaded": [m.get("name") for m in (h.get("loaded") or [])], "models_count": h.get("models_count"),
-               "inflight": h.get("inflight"), "slots": h.get("slots"), "version": None}
+               "inflight": h.get("inflight"), "slots": h.get("slots"), "version": None,
+               "url": h.get("url"), "machine": h.get("machine"), "gpu_index": h.get("gpu_index"),
+               "is_self": h.get("is_self"), "mode": h.get("mode")}
         if host.endswith(TUNNEL_SUFFIX):
             tunnel_rows[host[: -len(TUNNEL_SUFFIX)]] = row
         else:
