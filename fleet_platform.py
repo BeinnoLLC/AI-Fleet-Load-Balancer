@@ -117,3 +117,42 @@ def site_dropin_text(cfg: dict | None = None) -> str | None:
     if not d or not d.startswith("/") or any(c in d for c in " \t\n\"'"):
         return None
     return f"[Unit]\nRequiresMountsFor={d}\n\n[Service]\nReadWritePaths={d}\n"
+
+
+def sync_token_copies(cfg: dict | None = None) -> list:
+    """FLEET_API_TOKEN_READERS=user[,user2]: keep a 0400 copy of the local-API token, owned by each user, so a service
+    running as that user (the Swarm app) can read it without sudo. First user -> api.token.swarm, others -> api.token.swarm.<user>.
+    Runs as root (or for the caller's own uid). Returns the files written."""
+    import pwd
+    import re
+    cfg = cfg if cfg is not None else load_conf()
+    src = os.environ.get("FLEET_API_TOKEN_FILE") or os.path.join(os.path.dirname(CONF_FILE), "api.token")
+    users = [u for u in re.split(r"[,\s]+", cfg.get("FLEET_API_TOKEN_READERS", "")) if re.fullmatch(r"[a-z_][a-z0-9_.-]*", u)]
+    out = []
+    if IS_WIN or not users or not os.path.isfile(src):
+        return out
+    token = open(src).read()
+    for i, u in enumerate(users):
+        try:
+            pw = pwd.getpwnam(u)
+        except KeyError:
+            continue
+        if os.geteuid() != 0 and pw.pw_uid != os.geteuid():
+            continue
+        dst = os.path.join(os.path.dirname(src), "api.token.swarm" + ("" if i == 0 else "." + u))
+        try:
+            st = os.stat(dst)
+            if st.st_uid == pw.pw_uid and (st.st_mode & 0o777) == 0o400 and open(dst).read() == token:
+                out.append(dst)
+                continue
+        except OSError:
+            pass
+        tmp = f"{dst}.tmp.{os.getpid()}"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o400)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(token)
+        if os.geteuid() == 0:
+            os.chown(tmp, pw.pw_uid, pw.pw_gid)
+        os.replace(tmp, dst)
+        out.append(dst)
+    return out

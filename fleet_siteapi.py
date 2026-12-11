@@ -84,6 +84,10 @@ class Api:
                 os.chown(p, 0, grp.getgrnam("fleet").gr_gid); os.chmod(p, 0o640)
             except (KeyError, OSError, ImportError):
                 pass
+        try:
+            fp.sync_token_copies()
+        except Exception:
+            pass
         return open(p).read().strip()
 
     def gizmo(self):

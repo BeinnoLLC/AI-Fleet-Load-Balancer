@@ -330,6 +330,13 @@ class LocalApi(unittest.TestCase):
         finally:
             del os.environ["FLEET_CACHE_NO_MOUNT_CHECK"]
         self.assertIsNone(fp.site_dropin_text({})); self.assertIn("RequiresMountsFor=/mnt/ai-models", fp.site_dropin_text({"FLEET_CACHE_DIR": "/mnt/ai-models"}))
+        # token copy for a non-root reader (Swarm app): 0400, owned by that user, kept in sync, sudo-free
+        import pwd
+        me = pwd.getpwuid(os.getuid()).pw_name
+        out = fp.sync_token_copies({"FLEET_API_TOKEN_READERS": me + ",nosuchuser_xyz"})
+        self.assertEqual(out, [d + "/api.token.swarm"])
+        self.assertEqual(oct(os.stat(out[0]).st_mode & 0o777), "0o400"); self.assertEqual(open(out[0]).read().strip(), a.token)
+        self.assertEqual(fp.sync_token_copies({}), [])
         html = urllib.request.urlopen(urllib.request.Request(base + "/ui")).read().decode()
         self.assertIn(a.token, html)                                                      # same-origin page carries the token
         self.assertEqual(call("GET", "/v1/pcs", hdr={**H, "Host": "evil.example"})[0], 403)     # DNS-rebinding guard

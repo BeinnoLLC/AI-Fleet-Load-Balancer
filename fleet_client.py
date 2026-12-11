@@ -204,6 +204,7 @@ def heartbeat_loop(cfg: dict) -> None:
             try:
                 import fleet_update
                 fleet_update.ensure_site_unit()
+                fp.sync_token_copies(cfg)    # keeps /etc/openjev/api.token.swarm in step (conf line FLEET_API_TOKEN_READERS)
             except Exception as e:
                 log(f"self-heal: {e}")
         try:

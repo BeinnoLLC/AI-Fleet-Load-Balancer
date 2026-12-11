@@ -28,5 +28,9 @@ if changed:
         os.chmod(dst, 0o644)
     subprocess.run(["systemctl", "daemon-reload"], check=False)
 subprocess.run(["systemctl", "enable", "--now", "openjev-fleet-site.service"], check=False)
+try:
+    fp.sync_token_copies()
+except Exception:
+    pass
 if changed:
     subprocess.run(["systemctl", "restart", "openjev-fleet-site.service"], check=False)

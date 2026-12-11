@@ -28,7 +28,7 @@ CHANNELS = {
         "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_update.py", "fleetctl.py", "VERSION",
         "fleet_node.py", "fleet_site.py", "fleet_siteapi.py", "fleet_access.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
         "fleet_nodeagent.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
-        "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service",
+        "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service", "fleet-pkg/phase2/SWARM-TAB.md",
     ],
 }
 KEEP_RELEASES = 3

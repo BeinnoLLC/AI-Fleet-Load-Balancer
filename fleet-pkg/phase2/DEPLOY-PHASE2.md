@@ -69,3 +69,8 @@ Layout on the share: `ollama/{blobs,manifests}` (models) and `assets/` (python-e
 - Not mounted (the dir is not a mountpoint, e.g. an empty folder on the root fs): nothing is downloaded, every item shows "cache share not mounted", `/ui` shows a red banner.
 - NFS-safe: downloads go to `.part`, are fsynced, re-read and sha256-compared, then renamed; models are sha256-verified per blob before they become visible; no chown/chmod is used (works with all_squash 99:100); OSErrors (dropped mount) are retried 3x with backoff and then reported per item without stopping the service.
 - systemd: `postinstall.py` writes `/etc/systemd/system/openjev-fleet-site.service.d/cache.conf` (`RequiresMountsFor=` + `ReadWritePaths=`) only when FLEET_CACHE_DIR is set, and removes it when unset. The heartbeat self-heal (every 5 min) notices a conf change and re-runs postinstall (restarts the site service once).
+
+## Swarm Command Center tab
+The control UI now lives in the Swarm app as a "GPU Nodes" tab; the spec for the coding agent is `fleet-pkg/phase2/SWARM-TAB.md` (installed at `/opt/openjev-fleet/current/fleet-pkg/phase2/SWARM-TAB.md`). The Swarm server proxies `/api/gpu-nodes/*` to `127.0.0.1:8098/v1/*`.
+- Token without sudo: add `FLEET_API_TOKEN_READERS=hazem.hagrass` to `/etc/openjev/site.env`. The service (at start), `postinstall.py` and the heartbeat self-heal (every 5 min) then keep `/etc/openjev/api.token.swarm` (mode 0400, owned by that user) in step with the API token. Further users get `api.token.swarm.<user>`.
+- The LAN listener (`FLEET_API_BIND`, nodes.medianetcafe.com) is off unless `FLEET_API_BIND`, `FLEET_ACCESS_TEAM` and `FLEET_ACCESS_AUD` are all set; remove those lines once the tab is in use. The `/ui` page code stays.
