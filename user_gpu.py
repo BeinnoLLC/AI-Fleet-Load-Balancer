@@ -75,7 +75,7 @@ DEFAULTS = {
     "session_yield": True, "session_sustain_s": 10,
     "cpu_cores": 0.6,          # interactive apps burning >= this many cores (sum) = user signal
     "per_gpu_placement": False,  # True only if the backend can pin a request to one GPU
-    "vm_counts_as_user": True,   # a running qemu/libvirt guest (family desktop VM) is a person's desktop
+    "vm_counts_as_user": False,  # user decision 2026-12-11: VM guests never count as user activity (set true to count them)
     "vm_allow": [],              # VM names (libvirt "guest=NAME") that never count as user activity
 }
 
@@ -239,6 +239,9 @@ def win_idle_info(max_age: float = 20.0) -> dict | None:
         return None
 
 
+VM_PREFIXES = ("qemu", "kvm", "virt", "libvirt", "vboxheadless", "virtualbox", "vmware", "crosvm", "cloud-hypervisor")
+
+
 def _vm_name(cmd: str) -> str:
     import re
     m = re.search(r"-name\s+(?:guest=)?([^,\s]+)", cmd or "")
@@ -326,10 +329,10 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         cmd = p.cmd.lower()
         if any(n.startswith(i) for i in ign) or any(f in cmd for f in ign_cmd):
             continue
-        if n.startswith("qemu-system") or n.startswith("qemu-kvm"):
+        if n.startswith(VM_PREFIXES):
             vm = _vm_name(p.cmd)
-            if not c.get("vm_counts_as_user", True) or (vm and vm.lower() in {x.lower() for x in (c.get("vm_allow") or [])}):
-                continue  # configured: this VM is not a human at the desk
+            if not c.get("vm_counts_as_user", False) or (vm and vm.lower() in {x.lower() for x in (c.get("vm_allow") or [])}):
+                continue  # VM guests are not a human at the desk (default); set vm_counts_as_user to count them
         user.append(p)
     sig: list = []
     gpus: dict = {}

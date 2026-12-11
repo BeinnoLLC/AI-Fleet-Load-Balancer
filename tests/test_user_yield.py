@@ -105,13 +105,14 @@ class AiServicesAndVms(unittest.TestCase):
         self.assertFalse(evaluate([], {}, False, cpu_procs=[("python3", 3.0, "python3 /home/x/.hermes/hermes-agent/run.py")]).in_use)
         self.assertTrue(evaluate([], {}, False, cpu_procs=[("chrome", 1.2, "/opt/google/chrome/chrome")]).in_use)
 
-    def test_vm_counts_as_user_by_default_and_is_configurable(self):
+    def test_vms_never_count_by_default_but_can_be_switched_on(self):
         qemu = PG("qemu-system-x86", 1, 100, 970, "G", "/usr/bin/qemu-system-x86_64 -name guest=acasia-desktop,debug-threads=on -S")
-        self.assertTrue(evaluate([qemu], {}, False).in_use)
-        self.assertFalse(evaluate([qemu], {"vm_counts_as_user": False}, False).in_use)
-        self.assertFalse(evaluate([qemu], {"vm_allow": ["acasia-desktop"]}, False).in_use)
+        self.assertFalse(evaluate([qemu], {}, False).in_use)                       # 100% sm, still not a user
+        self.assertFalse(evaluate([PG("virt-viewer", 0, 60, 500, "G")], {}, False).in_use)
+        self.assertTrue(evaluate([qemu], {"vm_counts_as_user": True}, False).in_use)
+        self.assertFalse(evaluate([qemu], {"vm_counts_as_user": True, "vm_allow": ["acasia-desktop"]}, False).in_use)
         other = PG("qemu-system-x86", 1, 100, 970, "G", "/usr/bin/qemu-system-x86_64 -name guest=kids-desktop")
-        self.assertTrue(evaluate([other], {"vm_allow": ["acasia-desktop"]}, False).in_use)
+        self.assertTrue(evaluate([other], {"vm_counts_as_user": True, "vm_allow": ["acasia-desktop"]}, False).in_use)
 
 
 class Session(unittest.TestCase):
