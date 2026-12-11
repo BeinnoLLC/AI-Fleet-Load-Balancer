@@ -164,9 +164,9 @@ def test_breaker_soft_failures_then_backoff_and_probe_recovery(monkeypatch):
     fleet_lb._file_cache["ts"] = 0
     h = HealthRegistry()
     for _ in range(2):
-        h.record_failure("u", "x")
+        h.record_failure("u", "x", source="probe")
     assert h.routable("u")
-    h.record_failure("u", "x")
+    h.record_failure("u", "x", source="probe")
     assert not h.routable("u") and h.down_urls() == {"u"}
     time.sleep(0.06)
     assert h.routable("u") and h.get("u").state == "half_open"
@@ -226,3 +226,19 @@ def test_probe_marks_dead_host_down_and_reads_ps():
         assert h.get("http://ok").loaded == {"glm-4.7-flash:latest"}
         assert h.get("http://dead").state == "down"
     run(go())
+
+
+def test_probe_success_does_not_hide_request_failures(monkeypatch):
+    monkeypatch.setenv("FLEET_CB_OPEN_S", "0.05")
+    fleet_lb._file_cache["ts"] = 0
+    h = HealthRegistry()
+    for _ in range(2):
+        h.record_failure("u", "server disconnected")
+        h.record_success("u", source="probe")
+    h.record_failure("u", "server disconnected")
+    assert h.get("u").state == "down"
+    time.sleep(0.06)
+    h.record_success("u", source="probe")
+    assert h.get("u").state == "half_open"
+    h.record_success("u")
+    assert h.get("u").state == "up" and h.get("u").fails == 0

@@ -307,7 +307,8 @@ class HostHealth:
     url: str
     name: str = ""
     state: str = "up"           # up | down | half_open
-    fails: int = 0
+    fails: int = 0              # consecutive request failures
+    probe_fails: int = 0        # consecutive probe failures (counted separately: a host can answer /api/ps yet fail real work)
     open_for: float = 0.0
     opened_at: float = 0.0
     hard: bool = False          # opened by a request timeout: only a real request success closes it
@@ -372,14 +373,11 @@ class HealthRegistry:
         if source == "probe":
             h.probe_ok = True
             self._expire(h)
-            if not h.hard:
-                if h.state == "half_open":
-                    h.fails = 0
-                    self._set(h, "up", "probe ok after backoff")
-                elif h.state == "up":
-                    h.fails = 0
+            h.probe_fails = 0
+            if h.state == "half_open" and not h.hard and h.fails < int(setting("FLEET_CB_FAILURES")):
+                self._set(h, "up", "probe ok after backoff")
             return
-        h.fails, h.hard, h.open_for = 0, False, 0.0
+        h.fails, h.probe_fails, h.hard, h.open_for = 0, 0, False, 0.0
         self._set(h, "up", f"{source} ok")
 
     def record_failure(self, url: str, why: str, *, hard: bool = False, source: str = "request") -> None:
@@ -390,8 +388,12 @@ class HealthRegistry:
         self._expire(h)
         if h.state == "down":
             return
-        h.fails += 1
-        if hard or h.state == "half_open" or h.fails >= int(setting("FLEET_CB_FAILURES")):
+        if source == "probe":
+            h.probe_fails += 1
+        else:
+            h.fails += 1
+        limit = int(setting("FLEET_CB_FAILURES"))
+        if hard or h.state == "half_open" or h.fails >= limit or h.probe_fails >= limit:
             base = setting("FLEET_CB_OPEN_S")
             h.open_for = base if h.state == "up" else min(max(h.open_for, base) * 2, setting("FLEET_CB_MAX_OPEN_S"))
             h.opened_at = time.monotonic()
@@ -453,7 +455,7 @@ class HealthRegistry:
         now = time.monotonic()
         for u, h in sorted(self.hosts.items()):
             self._expire(h)
-            out.append({"name": h.name, "url": u, "state": h.state, "consecutive_failures": h.fails,
+            out.append({"name": h.name, "url": u, "state": h.state, "consecutive_failures": h.fails, "consecutive_probe_failures": h.probe_fails,
                         "retry_in_s": round(max(0.0, h.opened_at + h.open_for - now), 1) if h.state == "down" else None,
                         "opened_by_timeout": h.hard, "last_error": h.last_error,
                         "probe_ok": h.probe_ok, "probe_ms": h.probe_ms,

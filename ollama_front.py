@@ -440,6 +440,13 @@ def _build_app() -> FastAPI:
 
     @app.on_event("shutdown")
     async def _down():
+        # Executor threads (nvidia-smi, yield ticks) and stuck streams used to keep the
+        # process alive after SIGTERM until systemd's 90 s SIGKILL, with the port closed.
+        import threading
+        hard = float(os.environ.get("JEV_SHUTDOWN_HARD_S", "10"))
+        killer = threading.Timer(hard, lambda: os._exit(0))
+        killer.daemon = True
+        killer.start()
         if state.get("gpu"):
             await state["gpu"].stop()
         if state.get("health"):
@@ -1718,7 +1725,9 @@ def _build_app() -> FastAPI:
             tok = _EXCLUDE_URLS.set(frozenset(getattr(request.state, "tried", ())))
             try:
                 resp = await _proxy_once(request)
-            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
+                # RemoteProtocolError here comes from send(): the peer hung up before any
+                # response header, so nothing reached the client and a retry elsewhere is safe.
                 bad = getattr(request.state, "chosen_url", None)
                 if attempt == 0 and bad:
                     request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
@@ -2273,5 +2282,6 @@ if __name__ == "__main__":
         await asyncio.gather(*(i.serve() for i in insts))
 
     asyncio.run(_serve_all(servers))
+    os._exit(0)  # never wait on leftover executor or non-daemon threads after the servers stop
 
 # wedge restart marker 2026-12-07 (benign)
