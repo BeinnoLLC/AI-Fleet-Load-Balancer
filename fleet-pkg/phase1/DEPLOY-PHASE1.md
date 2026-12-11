@@ -27,14 +27,14 @@ Links go through Cloudflare only (no Tailscale, no VPN). Path: VM -> Cloudflare 
 The hub treats every request as proxied: X-Forwarded-For / CF-Connecting-IP are used for the audit log only. Join, heartbeat and release downloads work from any client IP. The admin API refuses any request that carries those headers, so it cannot be reached through the tunnel.
 
 ## 2. On the VM (Ubuntu desktop is fine)
-Paste ONE line (kept in a file on .11; it asks for the two Cloudflare values with hidden input, so nothing secret lands in shell history or in `ps`):
+Paste ONE line (works with sudo-rs, which ignores `sudo -E`; kept in a file on .11; it asks for the two Cloudflare values with hidden input, so nothing secret lands in shell history or in `ps`):
 ```
-read -rsp 'CF client id ' CF_ACCESS_CLIENT_ID; echo; read -rsp 'CF client secret ' CF_ACCESS_CLIENT_SECRET; echo; export CF_ACCESS_CLIENT_ID CF_ACCESS_CLIENT_SECRET; f=$(mktemp); printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' "$CF_ACCESS_CLIENT_ID" "$CF_ACCESS_CLIENT_SECRET" | curl -fsS -K - -o "$f" https://fleet.beinno.com/fleet/bootstrap/install && sudo -E sh "$f"; rm -f "$f"
+read -rsp 'CF client id ' i; echo; read -rsp 'CF client secret ' s; echo; e=$(mktemp); f=$(mktemp); printf 'CF_ACCESS_CLIENT_ID=%s\nCF_ACCESS_CLIENT_SECRET=%s\n' "$i" "$s" > "$e"; printf 'header = "CF-Access-Client-Id: %s"\nheader = "CF-Access-Client-Secret: %s"\n' "$i" "$s" | curl -fsS -K - -o "$f" https://fleet.beinno.com/fleet/bootstrap/install && sudo env CF_ENV_FILE="$e" sh "$f"; rm -f "$e" "$f"; unset i s
 ```
 It downloads the installer script, which downloads the package and your public SSH key from the hub, and runs `install.sh`. That asks for the join token (hidden), shows the hub key fingerprint to confirm, then does:
 create user `fleet` (password locked, in `systemd-journal`); add the main key to its `authorized_keys` as `restrict,pty` (optionally `--ssh-from <cidr>`); install under `/opt/openjev-fleet`; install the sudoers drop-in; write `/etc/openjev/site.env` (mode 600: hub, join token until first join, pinned key, the Cloudflare token); start the heartbeat service and update timer.
 
-Manual alternative: unzip the package, `sudo -E ./install.sh --main-key ./main-key.pub` (`--hub` defaults to https://fleet.beinno.com; `--dry-run` previews; the Cloudflare values come from the environment or hidden prompts).
+Manual alternative: unzip the package, `sudo env CF_ENV_FILE=<file> ./install.sh --main-key ./main-key.pub` (`--hub` defaults to https://fleet.beinno.com; `--dry-run` previews; the Cloudflare values come from the environment or hidden prompts).
 Then on .11: `fleetctl hub nodes` (shows `pending`) and `fleetctl hub approve <name>` (skip with `--auto-approve` on the token).
 Verify: `fleetctl status` on the VM; `curl` of `/fleet/sites` through the edge (with the CF headers) shows `online: true`.
 

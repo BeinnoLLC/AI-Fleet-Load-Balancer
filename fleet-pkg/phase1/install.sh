@@ -50,6 +50,9 @@ case "$KEYLINE" in *PRIVATE*) die "that is a private key - pass the .pub file";;
 KEYBLOB="$(echo "$KEYLINE" | awk '{print $2}')"
 
 # ---- Cloudflare Access service token (hidden input or env; never echoed, never in argv) ----
+if [ -z "${CF_ACCESS_CLIENT_ID:-}" ] && [ -n "${CF_ENV_FILE:-}" ] && [ -r "$CF_ENV_FILE" ]; then
+  while IFS='=' read -r k v; do case "$k" in CF_ACCESS_CLIENT_ID|CF_ACCESS_CLIENT_SECRET) export "$k=$v";; esac; done < "$CF_ENV_FILE"
+fi
 CFID="${CF_ACCESS_CLIENT_ID:-}"; CFSEC="${CF_ACCESS_CLIENT_SECRET:-}"
 if [ -z "$CFID" ] && [ "$DRY" != 1 ] && [[ "$HUB" == https://* ]]; then
   read -r -s -p "Cloudflare Access client id (input hidden, empty = none): " CFID < /dev/tty; echo

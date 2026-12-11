@@ -317,11 +317,14 @@ def admin_network_ok(client_host: str, headers) -> bool:
 
 BOOTSTRAP_SH = r"""#!/bin/sh
 # OpenJev site controller bootstrap. Needs CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET in the environment
-# (run through sudo -E). Downloads the package from the hub, unpacks it, runs install.sh.
+# (or CF_ENV_FILE=<0600 file with both lines); run via `sudo env ... sh` - sudo-rs ignores -E. Downloads the package from the hub, unpacks it, runs install.sh.
 set -eu
 HUB="${FLEET_HUB_URL:-__HUB__}"
+if [ -z "${CF_ACCESS_CLIENT_ID:-}" ] && [ -n "${CF_ENV_FILE:-}" ] && [ -r "$CF_ENV_FILE" ]; then  # secrets arrive via a 0600 file, never argv
+  while IFS='=' read -r k v; do case "$k" in CF_ACCESS_CLIENT_ID|CF_ACCESS_CLIENT_SECRET) export "$k=$v";; esac; done < "$CF_ENV_FILE"
+fi
 [ -n "${CF_ACCESS_CLIENT_ID:-}" ] && [ -n "${CF_ACCESS_CLIENT_SECRET:-}" ] || { echo "CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET not set" >&2; exit 1; }
-[ "$(id -u)" = 0 ] || { echo "run as root: sudo -E sh $0" >&2; exit 1; }
+[ "$(id -u)" = 0 ] || { echo "run as root: sudo env CF_ENV_FILE=<file> sh $0" >&2; exit 1; }
 D="$(mktemp -d)"; trap 'rm -rf "$D"' EXIT
 get() { printf 'header = "CF-Access-Client-Id: %s"
 header = "CF-Access-Client-Secret: %s"
@@ -339,7 +342,7 @@ def enabled() -> bool:
     return os.environ.get("FLEET_ROLE", "").lower() in ("hub", "site-hub")
 
 
-def mount(app, static_names_fn=lambda: ()):
+def mount(app, static_names_fn=lambda: (), state=None):
     """Register /fleet/* routes on the FastAPI app (call BEFORE the catch-all proxy route)."""
     from fastapi import Request
     from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -443,7 +446,8 @@ def mount(app, static_names_fn=lambda: ()):
     async def f_boot_install(req: Request):
         pub = os.environ.get("FLEET_PUBLIC_URL", "").rstrip("/")
         if not pub:
-            proto = req.headers.get("x-forwarded-proto", req.url.scheme)
+            via_cf = "https" in req.headers.get("cf-visitor", "") or bool(req.headers.get("cf-connecting-ip"))
+            proto = "https" if (via_cf or req.headers.get("x-forwarded-proto") == "https") else req.headers.get("x-forwarded-proto", req.url.scheme)
             pub = f"{proto}://{req.headers.get('x-forwarded-host') or req.headers.get('host', '')}"
         return PlainTextResponse(BOOTSTRAP_SH.replace("__HUB__", pub))
 
@@ -468,4 +472,6 @@ def mount(app, static_names_fn=lambda: ()):
             return err("bad args", 400)
         return {"ok": True, "result": res}
 
+    import fleet_tunnel
+    fleet_tunnel.mount_tunnel(app, fst, state)
     return fst

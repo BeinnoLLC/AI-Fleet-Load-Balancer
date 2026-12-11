@@ -2405,7 +2405,7 @@ def _build_app() -> FastAPI:
     try:
         import fleet_node
         if fleet_node.enabled():
-            fleet_node.mount(app, lambda: [h.get("name") for h in (state["gpu"].hosts.load() if state.get("gpu") else [])])
+            fleet_node.mount(app, lambda: [h.get("name") for h in (state["gpu"].hosts.load() if state.get("gpu") else [])], state)
     except Exception as e:  # never let the optional control channel stop the front
         print(f"fleet_node: control channel NOT mounted: {e}", flush=True)
 
