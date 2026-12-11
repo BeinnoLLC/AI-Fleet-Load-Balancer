@@ -268,6 +268,7 @@ class FleetMonitor:
         self.perf: dict[str, dict] = {}  # url -> {"tok_s": deque[(ts, v)], "fb_ms": deque[(ts, v)]}
         self.model_sizes: dict[str, float] = {}  # model name -> size GB (from /api/tags pushes)
         self.PERF_WINDOW = float(os.environ.get("FLEET_PERF_WINDOW_S", "3600"))
+        self.model_factor = None  # set by the front: (model, url) -> time-estimate multiplier >= 1 (model_stats)
         self._client = None
         self._task: Optional[asyncio.Task] = None
         self._local_ips = _local_ips()
@@ -865,6 +866,13 @@ class FleetMonitor:
         if est_best <= self.QUICK_WINDOW_S:
             tol = max(tol, self.QUICK_WINDOW_S / max(est_best, 0.1))
         eligible = [h for h in candidates if parts[h["url"]][0] <= est_best * tol]
+        if model and self.model_factor is not None:
+            # per-(model, host) success history: a host that keeps failing this model looks slower
+            for _u, (_e, _g) in list(parts.items()):
+                try:
+                    parts[_u] = (_e * float(self.model_factor(model, _u)), _g)
+                except Exception:
+                    pass
 
         def util_of(h: dict) -> float:
             return max((g.get("utilization_pct", g.get("util", 0)) or 0)

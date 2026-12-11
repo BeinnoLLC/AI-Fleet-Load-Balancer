@@ -400,6 +400,30 @@ def _build_app() -> FastAPI:
     state: dict = {"model_affinity": {}}
     from event_log import EventLog
     events = EventLog()
+    # per (model, host) success rate / TTFT / tok-s (model_stats.py); fed by the events the front logs,
+    # rebuilt from the events DB at start so scores survive restarts
+    import model_stats as _ms
+
+    def _canon_url(u):
+        u = (u or "").rstrip("/")
+        if u in ("", "local", UPSTREAM):
+            g = state.get("gpu")
+            me = next((h["url"] for h in (g.snapshot() if g else []) if h.get("is_self")), None)
+            return (me or UPSTREAM).rstrip("/")
+        return u
+
+    mstats = _ms.ModelStats(canon_url=_canon_url)
+    _orig_log = events.log
+
+    def _log_and_track(kind, **fields):
+        _orig_log(kind, **fields)
+        try:
+            mstats.observe_event(kind, fields)
+        except Exception:
+            pass
+    events.log = _log_and_track
+    state["mstats"] = mstats
+    state["caps"] = _ms.CapabilityCache()
 
     @app.on_event("startup")
     async def _up():
@@ -421,6 +445,12 @@ def _build_app() -> FastAPI:
             queue = fleet_lb.AdmissionQueue(gpu.inflight_counts, lambda u: _target_cap(gpu, u),
                                             gpu.begin_request, gpu.end_request)
             gpu.health = health
+            gpu.model_factor = mstats.factor
+            try:
+                _n = mstats.load_from_db(events.db_path)
+                events.log("health", chosen_upstream="model_stats", why=f"model stats rebuilt from {_n} logged requests")
+            except Exception:
+                pass
             gpu.on_release = queue.dispatch
             state["health"], state["queue"] = health, queue
 
@@ -580,6 +610,11 @@ def _build_app() -> FastAPI:
         health = state.get("health")
         if health is not None:
             excl |= health.down_urls()
+        # demote hosts that keep failing THIS model (one recovery probe per interval); yielded and
+        # circuit-open hosts stay excluded regardless, this only ever removes more hosts
+        _viable = [h["url"].rstrip("/") for h in snap_for_model
+                   if h.get("online") and not h.get("yielded") and h["url"].rstrip("/") not in excl]
+        excl |= mstats.excluded_for(model, _viable)
         if warm_url and warm_url.rstrip("/") in excl:
             warm_url = None
         loaded_url = None if warm_url else _loaded_pick(model, snap, excl)
@@ -974,6 +1009,23 @@ def _build_app() -> FastAPI:
     async def fleet_metrics():
         return await fleet_status()
 
+    @app.get("/gpu/stats/models")
+    async def gpu_stats_models(model: str = "", host: str = ""):
+        """Per model x host routing stats: time-decayed success rate (2 h half-life, 24 h window), counts,
+        demotion state and next recovery probe, TTFT / tok-s medians. Read-only, in-memory (rebuilt from
+        the events DB at start)."""
+        g = state.get("gpu")
+        _snap = g.snapshot() if g else []
+        _names = {h["url"].rstrip("/"): h["name"] for h in _snap if h.get("url")}
+        _me = next((h["name"] for h in _snap if h.get("is_self")), "local")
+        out = mstats.snapshot(lambda u: _names.get((u or "").rstrip("/"), _me if u in ("", "local", UPSTREAM) else u))
+        if model:
+            mk = _ms._model_key(model)
+            out["pairs"] = [r for r in out["pairs"] if r["model"] == mk]
+        if host:
+            out["pairs"] = [r for r in out["pairs"] if host in (r["host"], r["url"])]
+        return out
+
     @app.get("/gpu/status")
     async def gpu_status():
         """Raw local GPU snapshot — what a peer front polls to route traffic here."""
@@ -1227,8 +1279,36 @@ def _build_app() -> FastAPI:
         reply = None
         err = None
         status = None
+        # capability first (cached per model): embedding models go to /api/embed, template-less /
+        # completion-only models skip /api/chat. A "does not support" 400 is a capability mismatch,
+        # never a host failure (and /gpu/test events are not counted in model_stats at all).
+        caps = state["caps"].get(model)
+        if caps is None:
+            try:
+                _sr = await state["client"].post(base + "/api/show", json={"model": model}, timeout=15)
+                if _sr.status_code < 400:
+                    caps = _ms.kind_from_show(_sr.json())
+                    state["caps"].put(model, caps)
+            except Exception:
+                caps = None
+        if caps and caps.get("embedding"):
+            try:
+                r = await state["client"].post(base + "/api/embed", json={"model": model, "input": "hello fleet"})
+                vec = ((r.json().get("embeddings") or [[]])[0]) if r.status_code < 400 else []
+                dur = round((time.monotonic() - t0) * 1000, 1)
+                events.log("test", path="/gpu/test", model=model, chosen_upstream=host, status=r.status_code,
+                           prompt="(embedding)", reply=f"vector length {len(vec)}", duration_ms=dur)
+                return JSONResponse({"ok": bool(vec), "host": host, "model": model, "kind": "embedding",
+                                     "reply": f"embedding vector length {len(vec)}", "latency_ms": dur,
+                                     "capabilities": caps.get("capabilities")})
+            except Exception as exc:
+                return JSONResponse({"ok": False, "host": host, "model": model, "kind": "embedding",
+                                     "error": f"{type(exc).__name__}: {exc}"})
+        skip_chat = bool(caps) and not caps.get("chat") and not caps.get("vision")
         # 1) /api/chat
         try:
+            if skip_chat:
+                raise RuntimeError("completion-only model: skipping /api/chat")
             r = await state["client"].post(base + "/api/chat", json={
                 "model": model, "stream": False,
                 "messages": [{"role": "user", "content": prompt}],
@@ -1244,6 +1324,8 @@ def _build_app() -> FastAPI:
                 err = r.text[:300]
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
+        if skip_chat:
+            err = None
         # 2) /api/generate fallback
         if reply is None:
             try:
@@ -2068,6 +2150,9 @@ def _build_app() -> FastAPI:
                                     tok_s = None
                             if first_ms is not None or tok_s is not None:
                                 gpu.record_req(queue_target, first_ms=first_ms, tok_s=tok_s)
+                                mstats.note_perf(model, target, first_ms, tok_s)
+                                events.log("model_perf", model=model, chosen_upstream=_canon_url(target),
+                                           why=json.dumps({"ttft_ms": first_ms, "tok_s": tok_s}))
                         keep_alive = (with_suppress or {}).get("keep_alive") if isinstance(with_suppress, dict) else None
                         if completed and 200 <= status < 300 and keep_alive not in (0, "0", "0s"):
                             _remember_model(state["model_affinity"], model, queue_target, time.monotonic())
