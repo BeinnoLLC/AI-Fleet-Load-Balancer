@@ -1497,6 +1497,23 @@ def _build_app() -> FastAPI:
         _kv_cache[(target, model)] = (now, stats)
         return stats
 
+    def _local_hard_big(model: str) -> bool:
+        """True when this host's config says max_model_hard and the model's weights exceed its max_model_gb."""
+        try:
+            g = state.get("gpu")
+            cfg = _host_cfg_for(UPSTREAM) or {}
+            cap = float(cfg.get("max_model_gb") or 0)
+            if not g or not cap or not cfg.get("max_model_hard"):
+                return False
+            key = fleet_lb.model_key(model)
+            for k in (model, f"{model}:latest", key, re.sub(r"-ctx\d+k$", "", key or "")):
+                sz = g.model_sizes.get(k) if k else None
+                if sz:
+                    return float(sz) > cap
+        except Exception:
+            pass
+        return False
+
     def _host_cfg_for(target: str) -> dict:
         gpu = state.get("gpu")
         if gpu is None:
@@ -1933,6 +1950,15 @@ def _build_app() -> FastAPI:
                 target = UPSTREAM
             else:
                 target = _pick_upstream(model, expect_tokens=expect) if model else _pick_upstream()
+                if target == UPSTREAM and model and _local_hard_big(model):
+                    # The local GPU (fleet_hosts.json "max_model_gb" + "max_model_hard") cannot hold this model and
+                    # nobody else can take it right now (yielded / busy / failing): shed with Retry-After rather than
+                    # loading it here and spilling to CPU. Callers fail over to their next provider or retry.
+                    events.log("routing", chosen_upstream="shed", model=model,
+                               why="model too big for this GPU (max_model_hard) and no other host can serve it now; Retry-After 30s")
+                    return JSONResponse({"error": "no host can serve this model right now (the local GPU is too small for it, "
+                                                  "other hosts busy or reserved); retry shortly"},
+                                        status_code=503, headers={"Retry-After": "30", "X-Fleet-Busy": "big-model"})
             # Only this host can pin a requested window (peer stores may be read-only), so a /v1
             # request asking for num_ctx stays local unless the GPU is leased for a render.
             # A peer FRONT (:11434) pins num_ctx itself (same code), so only raw-Ollama
