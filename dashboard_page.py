@@ -190,6 +190,64 @@ header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(12px)
 .evscroll{position:relative;flex:1;min-height:300px}
 .evscroll>.tbl-wrap{position:absolute;inset:0;overflow:auto;margin:0}
 @media (max-width:640px){.gpanels{grid-template-columns:1fr}.gpanels>.gp{grid-column:auto!important}.evscroll{min-height:0;height:340px;flex:none}}
+/* ---------- list views ---------- */
+.seg{display:inline-flex;gap:2px;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:2px;margin-left:.6rem;text-transform:none;letter-spacing:0}
+.seg button{appearance:none;border:0;background:none;color:var(--mut);font:600 .72rem/1 inherit;padding:.35rem .6rem;border-radius:7px;cursor:pointer}
+.seg button.on{background:var(--card2);color:var(--fg);box-shadow:inset 0 0 0 1px var(--line2)}
+.gbottom.single{grid-template-columns:1fr}
+.gbottom.single .evscroll{min-height:0;height:360px;flex:none}
+#hlistwrap .fv{margin-bottom:.6rem}
+table.lt td{white-space:nowrap;vertical-align:middle}
+table.lt td,table.lt th{padding-left:.4rem;padding-right:.4rem}
+table.lt tr.wrow td{height:54px;padding-top:.3rem;padding-bottom:.3rem}
+table.lt .sub{display:block;font-size:.66rem;color:var(--mut);font-weight:500;line-height:1.3}
+table.lt td small{color:var(--mut);font-size:.68rem}
+.ell{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.wcell{display:flex;align-items:center;gap:.5rem;min-width:0}
+.c-name .ell b{font-weight:700}
+.lt .c-name{max-width:240px}
+.lt .c-st{width:1%}.lt .c-st .sub{max-width:210px;margin-top:.2rem}
+.rsn{color:var(--fg2)}.cd{color:var(--amber);font-weight:600}
+.ib{display:grid;grid-template-columns:minmax(60px,1fr) auto;align-items:center;gap:.5rem;min-width:160px}
+.ib .bar{height:7px}
+.ib .num{font-weight:650;font-size:.78rem}
+.lt svg.spark{display:block;width:90px;height:24px}
+.lt .c-usp svg.spark{width:70px}
+.lt .c-mod{max-width:220px}.lt .c-mod .ell{max-width:220px}
+.lt .c-act{max-width:200px}.lt .c-act .ell{max-width:200px}
+.lt .c-gpu .ell{max-width:140px}.lt .c-addr .ell{max-width:130px;font-size:.72rem;color:var(--mut)}
+.lt tr.ws-offline td{opacity:.6}
+.lt tr.ws-user td:first-child{box-shadow:inset 3px 0 0 var(--amber)}
+.lt tr.ws-circuit td:first-child{box-shadow:inset 3px 0 0 var(--red)}
+.lt tr.ws-busy td:first-child{box-shadow:inset 3px 0 0 var(--blue)}
+#nt tr.srow td{white-space:normal;background:var(--card2);padding:.45rem .55rem;border-bottom:1px solid var(--line2)}
+.sgrp{display:flex;align-items:center;gap:.55rem;flex-wrap:wrap;min-height:30px}
+.sgrp .sn{font-size:.95rem}
+.sgrp .sl{font-size:.64rem;font-weight:700;color:var(--purple);text-transform:uppercase;letter-spacing:.07em}
+.sgrp .smeta{font-size:.7rem}
+.sgrp .cnt{margin-left:auto;font-size:.7rem;color:var(--mut)}
+.caret{appearance:none;border:1px solid var(--line);background:var(--card);color:var(--fg2);width:24px;height:24px;border-radius:7px;cursor:pointer;font-size:.7rem;line-height:1;padding:0}
+.ico.sm{width:22px;height:22px;font-size:.7rem;border-radius:7px}
+#nt td.ind{padding-left:2.2rem}
+@media (max-width:760px){
+  table.lt thead{display:none}
+  table.lt,table.lt tbody{display:block;width:100%}
+  table.lt tr.wrow{display:grid;grid-template-columns:minmax(0,1fr) auto;grid-template-areas:"name st" "vram util";gap:.2rem .6rem;padding:.5rem .4rem;border-bottom:1px solid var(--line);min-height:64px}
+  table.lt tr.wrow td{display:block;height:auto;padding:0;border:0;min-width:0;max-width:none}
+  table.lt td.hide-sm,table.lt .c-mod,table.lt .c-act,table.lt .c-seen{display:none!important}
+  table.lt .c-name{grid-area:name}table.lt .c-st{grid-area:st;text-align:right;width:auto}
+  table.lt .c-st .sub{display:none}
+  table.lt .c-vram{grid-area:vram}table.lt .c-util{grid-area:util;text-align:right}
+  table.lt .ml{display:inline;color:var(--mut);font-size:.68rem}
+  .ib{min-width:0}
+  #nt td.ind{padding-left:.9rem}
+  #nt tr.wrow{margin-left:.5rem;border-left:2px solid var(--line2)}
+  #nt tr.srow{display:block}#nt tr.srow td{display:block}
+  .sgrp .smeta,.sgrp .sl{display:none}
+  .sgrp .cnt{margin-left:0;width:100%}
+  table.lt tr.wrow td.empty{grid-column:1/-1}
+  table.lt tbody tr:hover td{background:none}
+}
 /* ---------- tables ---------- */
 .tbl-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;margin:0 -.3rem}
 table{width:100%;border-collapse:separate;border-spacing:0;font-size:.8rem}
@@ -327,7 +385,12 @@ details.cat[open] summary::before{content:"▾ "}
 <section id="tab-overview">
   <div class="kpis" id="kpis"></div>
 
-  <div class="section-title">Hosts <span class="r muted" id="hostsnote"></span></div>
+  <div class="section-title">Workers <span class="r muted" id="hostsnote"></span><span class="seg" data-view="overview"><button data-v="list">List</button><button data-v="cards">Cards</button></span></div>
+  <div class="card" id="hlistwrap"><div id="fleetvram2" class="fv"></div>
+    <div class="tbl-wrap"><table id="ht" class="lt"><thead><tr>
+      <th>Worker</th><th>State</th><th>VRAM</th><th class="hide-sm">VRAM · 10 m</th><th class="r">Util</th><th class="hide-sm">Util · 10 m</th>
+      <th class="r hide-sm">Temp</th><th class="r hide-sm">Slots</th><th class="r hide-sm">TTFT p50</th><th>Loaded models</th><th class="r hide-sm">15 m req</th>
+    </tr></thead><tbody></tbody></table></div></div>
   <div class="hosts" id="hosts"></div>
 
   <div class="section-title">Traffic</div>
@@ -339,8 +402,8 @@ details.cat[open] summary::before{content:"▾ "}
       <div style="margin-top:.8rem" class="chart sm"><canvas id="c-minute"></canvas></div>
     </div>
   </div>
-  <div class="g2 gbottom" style="margin-top:.9rem">
-    <div class="card"><h2>GPU workers · last 10 min <span class="r muted">VRAM used vs total · util line below</span></h2>
+  <div class="g2 gbottom" id="gbottom" style="margin-top:.9rem">
+    <div class="card" id="gpucard"><h2>GPU workers · last 10 min <span class="r muted">VRAM used vs total · util line below</span></h2>
       <div id="fleetvram" class="fv"></div>
       <div id="gpanels" class="gpanels"></div></div>
     <div class="card evcard"><h2>Recent ops events <span class="r"><a href="#" id="toevents" class="muted" style="text-decoration:none">all →</a></span></h2>
@@ -356,7 +419,13 @@ details.cat[open] summary::before{content:"▾ "}
     <select class="in" id="nstate"><option value="">All states</option><option value="available">Available</option><option value="busy">In use</option><option value="user">User active</option><option value="circuit">Circuit open</option><option value="offline">Offline</option><option value="pending">Pending</option></select>
     <input class="in" id="nq" placeholder="Search name, IP, GPU, model…" style="flex:1;max-width:320px">
     <span class="muted" style="font-size:.74rem" id="nnote"></span>
+    <span class="seg" data-view="nodes" style="margin-left:auto"><button data-v="list">List</button><button data-v="cards">Cards</button></span>
   </div>
+  <div class="card" id="ntwrap"><div class="tbl-wrap"><table id="nt" class="lt"><thead><tr>
+    <th class="sortable" data-k="name">Name</th><th class="sortable" data-k="state">Status</th><th class="hide-sm">GPU</th>
+    <th class="sortable" data-k="vram">VRAM</th><th class="sortable r" data-k="util">Util</th><th class="sortable hide-sm" data-k="models">Models</th>
+    <th>Activity</th><th class="sortable r" data-k="seen">Last seen</th><th class="hide-sm">Address</th>
+  </tr></thead><tbody></tbody></table></div></div>
   <div class="servers" id="servers"></div>
 </section>
 
@@ -640,8 +709,9 @@ function hostCard(h,hs,srv){
   </div>`;
 }
 function renderHosts(d){
+  if(VIEW.overview==='list'){renderHostList();const lr0=d.stats&&d.stats.last_route;setHTML($('#hostsnote'),lr0?`last routed: ${esc(lr0.model||'')} → ${esc(lr0.host)} · ${AGO(lr0.ts)}`:'');return}
   const hs=(d.stats&&d.stats.hosts)||{};
-  const hosts=(d.hosts||[]).slice().sort((a,b)=>(b.is_self-a.is_self)||String(a.name).localeCompare(b.name));
+  const hosts=(d.hosts||[]).slice().sort((a,b)=>(!!b.is_self-!!a.is_self)||(isTunnel(a)-isTunnel(b))||String(a.name).localeCompare(b.name));
   const srv={};groupServers(d.hosts||[]).forEach(s=>s.hosts.forEach(h=>srv[h.name]=s.name));
   setHTML($('#hosts'),hosts.map(h=>hostCard(h,hs[h.name],srv[h.name])).join(''));
   const lr=d.stats&&d.stats.last_route;
@@ -697,7 +767,7 @@ const WCOL={};  // worker key -> colour, assigned once so it stays the same acro
 function wColor(k){if(!WCOL[k]){const p=PAL();WCOL[k]=p[Object.keys(WCOL).length%p.length]}return WCOL[k]}
 function gpuPanels(){
   const out=[];
-  (OV&&OV.hosts||[]).slice().sort((a,b)=>(b.is_self-a.is_self)||String(a.name).localeCompare(b.name)).forEach(h=>{
+  (OV&&OV.hosts||[]).slice().sort((a,b)=>(!!b.is_self-!!a.is_self)||(isTunnel(a)-isTunnel(b))||String(a.name).localeCompare(b.name)).forEach(h=>{
     const gs=workerGpus(h);
     if(!gs.length&&!isTunnel(h))out.push({key:h.name+'·none',h,g:null});
     gs.forEach(g=>out.push({key:`${h.name}·GPU${g.index}`,h,g}));
@@ -706,14 +776,18 @@ function gpuPanels(){
   return out;
 }
 const WIN=600e3;
+function fleetVramHTML(ps){
+  let used=0,tot=0;ps.forEach(p=>{if(p.g){used+=p.g.memory_used_mb/1024;tot+=p.g.memory_total_mb/1024}});
+  return `<div class="fvh"><span class="k">Fleet VRAM</span><span class="num"><b>${used.toFixed(1)}</b> / ${tot.toFixed(0)} GB · ${tot?Math.round(100*used/tot):0}%</span></div>
+    <div class="fvbar">${ps.filter(p=>p.g).map(p=>`<i data-k="${esc(p.key)}" title="${esc(p.h.name)} GPU${p.g.index}: ${(p.g.memory_used_mb/1024).toFixed(1)} / ${(p.g.memory_total_mb/1024).toFixed(0)} GB" style="width:${tot?(100*p.g.memory_used_mb/1024/tot).toFixed(2):0}%;background:${WCOL[p.key]}"></i>`).join('')}</div>
+    <div class="fvleg">${ps.filter(p=>p.g).map(p=>`<span data-k="${esc(p.key)}"><i style="background:${WCOL[p.key]}"></i>${esc(p.h.name)} <b class="num">${(p.g.memory_used_mb/1024).toFixed(1)}</b>/${(p.g.memory_total_mb/1024).toFixed(0)}</span>`).join('')}</div>`;
+}
 function renderGpuPanels(){
   if(!OV)return;
   const ps=gpuPanels(),srv={};groupServers(OV.hosts||[]).forEach(s=>s.hosts.forEach(h=>srv[h.name]=s.name));
   // fleet VRAM: one stacked bar, a segment per worker in its colour
-  let used=0,tot=0;ps.forEach(p=>{if(p.g){used+=p.g.memory_used_mb/1024;tot+=p.g.memory_total_mb/1024}});
-  setHTML($('#fleetvram'),`<div class="fvh"><span class="k">Fleet VRAM</span><span class="num"><b>${used.toFixed(1)}</b> / ${tot.toFixed(0)} GB · ${tot?Math.round(100*used/tot):0}%</span></div>
-    <div class="fvbar">${ps.filter(p=>p.g).map(p=>`<i data-k="${esc(p.key)}" title="${esc(p.h.name)} GPU${p.g.index}: ${(p.g.memory_used_mb/1024).toFixed(1)} / ${(p.g.memory_total_mb/1024).toFixed(0)} GB" style="width:${tot?(100*p.g.memory_used_mb/1024/tot).toFixed(2):0}%;background:${WCOL[p.key]}"></i>`).join('')}</div>
-    <div class="fvleg">${ps.filter(p=>p.g).map(p=>`<span data-k="${esc(p.key)}"><i style="background:${WCOL[p.key]}"></i>${esc(p.h.name)} <b class="num">${(p.g.memory_used_mb/1024).toFixed(1)}</b>/${(p.g.memory_total_mb/1024).toFixed(0)}</span>`).join('')}</div>`);
+  if(VIEW.overview==='list'){renderHostList();return}
+  setHTML($('#fleetvram'),fleetVramHTML(ps));
   const n=ps.length,cols=n<=1?1:(n%3===0?3:2);
   const grid=$('#gpanels');if(grid.style.getPropertyValue('--cols')!==String(cols))grid.style.setProperty('--cols',cols);
   setHTML(grid,ps.map(p=>{
@@ -932,7 +1006,9 @@ function renderNodes(){
   fillSelect($('#nsite'),[...new Set(servers.map(s=>s.site))],'All sites');
   const site=$('#nsite').value,stf=$('#nstate').value,q=$('#nq').value.toLowerCase().trim();
   const wmatch=w=>(!stf||workerState(w).key===stf)&&(!q||JSON.stringify([w.name,w.ip,w.url,w.gpu,w.gpus&&w.gpus.map(g=>g.name),w.models,w.loaded]).toLowerCase().includes(q));
-  const cards=servers.filter(s=>!site||s.site===site).map(s=>{
+  const smatchF=s=>!q||(s.name+' '+s.ip).toLowerCase().includes(q);
+  if(VIEW.nodes==='list')renderNodeList(servers.filter(s=>!site||s.site===site),wmatch,smatchF,stf);
+  const cards=VIEW.nodes==='list'?'':servers.filter(s=>!site||s.site===site).map(s=>{
     const smatch=!q||(s.name+' '+s.ip).toLowerCase().includes(q);
     const ws=s.workers.filter(w=>wmatch(w)||(smatch&&!stf));
     if(!ws.length&&!(smatch&&!stf))return '';
@@ -943,7 +1019,7 @@ function renderNodes(){
       <div class="workers">${ws.map(w=>workerCard(w,s.name)).join('')||`<div class="empty">${s.empty||'No workers match.'}</div>`}</div>
       <div class="sfoot"><span><b class="num">${s.workers.length}</b> worker(s)</span><span><b class="num good">${avail}</b> available</span><span><b class="num info">${busy}</b> in use</span><span class="muted">${esc(s.site)}</span></div></div>`;
   }).join('');
-  setHTML($('#servers'),cards||'<div class="empty">No servers match.</div>');
+  if(VIEW.nodes!=='list')setHTML($('#servers'),cards||'<div class="empty">No servers match.</div>');
   const all=servers.flatMap(s=>s.workers),st=all.map(workerState);
   const n=k=>st.filter(x=>x.key===k).length;
   setHTML($('#nkpis'),[
@@ -955,6 +1031,115 @@ function renderNodes(){
   setText($('#nnote'),`${servers.length} server(s) · ${all.length} worker(s)`);
 }
 $('#nsite').onchange=renderNodes;$('#nstate').onchange=renderNodes;$('#nq').oninput=renderNodes;
+
+/* ---------- List / Cards view toggle (remembered per view, default List) ---------- */
+const VIEW={overview:'list',nodes:'list'};
+try{for(const k in VIEW){const v=localStorage.getItem('fleet.view.'+k);if(v==='cards'||v==='list')VIEW[k]=v}}catch(e){}
+function applyView(){
+  document.querySelectorAll('.seg[data-view]').forEach(sg=>sg.querySelectorAll('button').forEach(b=>{const on=b.dataset.v===VIEW[sg.dataset.view];if(b.classList.contains('on')!==on)b.classList.toggle('on',on)}));
+  const ol=VIEW.overview==='list';
+  $('#hlistwrap').classList.toggle('hide',!ol);$('#hosts').classList.toggle('hide',ol);
+  $('#gpucard').classList.toggle('hide',ol);$('#gbottom').classList.toggle('single',ol);
+  const nl=VIEW.nodes==='list';
+  $('#ntwrap').classList.toggle('hide',!nl);$('#servers').classList.toggle('hide',nl);
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('.seg[data-view] button');if(!b)return;
+  const v=b.closest('.seg').dataset.view;VIEW[v]=b.dataset.v;try{localStorage.setItem('fleet.view.'+v,VIEW[v])}catch(_){}
+  applyView();
+  if(v==='overview'&&OV){renderHosts(OV);renderGpuPanels();Object.values(charts).forEach(c=>c.resize())}
+  if(v==='nodes')renderNodes();
+});
+
+/* ---------- Overview list: one row per worker GPU ---------- */
+function reasonOf(h,now){
+  if(h.yielded||h.customer_active)return {txt:h.yield_reason||(h.customer_active?'Gizmo: customer logged in':'user active'),until:h.yield_until&&h.yield_until>now?h.yield_until:null};
+  if(h.state==='down')return {txt:'circuit open'+(h.last_error?' · '+h.last_error:''),until:h.retry_in_s!=null?now+h.retry_in_s:null,pre:'trial in '};
+  if(h.state==='half_open')return {txt:'half-open: next request is a trial',until:null};
+  if(h.online===false&&h.kind!=='pc')return {txt:'not reporting',until:null};
+  return null;
+}
+function reasonHTML(r){return r?`<span class="rsn" title="${esc(r.txt)}">${esc(r.txt)}</span>${r.until?` <span class="cd">${UNTIL(r.until,r.pre||'back in ')}</span>`:''}`:''}
+function vbar(used,tot){const p=tot&&used!=null?Math.min(100,100*used/tot):0;
+  return `<div class="ib"><div class="bar"><i class="${p>95?'f-hot':'f-mem'}" style="width:${p.toFixed(1)}%"></i></div><span class="num">${used!=null?used.toFixed(1):'—'}<small> / ${tot!=null?tot.toFixed(0):'—'} GB</small></span></div>`}
+function renderHostList(){
+  if(!OV)return;
+  const ps=gpuPanels(),hs=(OV.stats&&OV.stats.hosts)||{},now=OV.ts||Date.now()/1000;
+  const srv={};groupServers(OV.hosts||[]).forEach(s=>s.hosts.forEach(h=>srv[h.name]=s.name));
+  setHTML($('#fleetvram2'),fleetVramHTML(ps));
+  setHTML($('#ht tbody'),ps.map(p=>{
+    const {h,g}=p,S=workerState(h),c=WCOL[p.key],s=HIST[p.key],pf=h.perf||{},q=h.queue||{},st=hs[h.name]||{};
+    const used=g?g.memory_used_mb/1024:null,tot=g?g.memory_total_mb/1024:null,u=g?Math.round(g.utilization_pct||0):null;
+    const vs=s&&s.v&&s.v.length>2?spark(bin(s.v,40),c,{w:110,h:24,max:tot||undefined}):'';
+    const us=s&&s.u&&s.u.length>2?spark(bin(s.u,40),css('--cyan'),{w:80,h:24,max:100}):'';
+    const models=(h.loaded||[]).map(m=>m.name+((m.gpu_pct!=null&&m.gpu_pct<99.5)?' (CPU '+Math.round(100-m.gpu_pct)+'%)':''));
+    const r=reasonOf(h,now);
+    return `<tr class="wrow ws-${S.key}" data-k="${esc(p.key)}">
+      <td class="c-name"><div class="wcell"><i class="wdot" style="background:${c}"></i><div class="ell"><b>${esc(h.name)}</b><span class="sub">${g?`GPU${g.index} ${esc(gpuName(g.name))}`:'no GPU sample'}${srv[h.name]&&srv[h.name]!==h.name?' · '+esc(srv[h.name]):''}</span></div></div></td>
+      <td class="c-st"><span class="pill ${S.cls}">${S.txt}</span><span class="sub ell">${reasonHTML(r)||'&nbsp;'}</span></td>
+      <td class="c-vram">${vbar(used,tot)}</td>
+      <td class="c-vsp hide-sm">${vs}</td>
+      <td class="c-util r num"><span class="ml">util </span><b>${u!=null?u+'%':'—'}</b></td>
+      <td class="c-usp hide-sm">${us}</td>
+      <td class="c-temp r num hide-sm">${g&&g.temperature_c!=null?Math.round(g.temperature_c)+'°C':'—'}<span class="sub">${g&&g.power_w!=null?Math.round(g.power_w)+' W':''}</span></td>
+      <td class="c-slots r num hide-sm">${h.inflight||0}<small> / ${h.slots||0}</small><span class="sub">${q.depth?q.depth+' queued':'&nbsp;'}</span></td>
+      <td class="c-perf r num hide-sm">${fmtMs(pf.ttft_p50_ms)}<span class="sub">${pf.tok_s_p50!=null?Math.round(pf.tok_s_p50)+' tok/s':'&nbsp;'}</span></td>
+      <td class="c-mod"><div class="ell">${models.length?models.map(m=>`<span class="tag">${esc(m)}</span>`).join(' '):'<span class="muted">none loaded</span>'}</div></td>
+      <td class="c-req r num hide-sm">${st.n15||0}<span class="sub ${errCls(st.err_pct_15m)}">${fmtPct(st.err_pct_15m)} err</span></td></tr>`;
+  }).join('')||'<tr><td colspan="11" class="empty">No workers.</td></tr>');
+}
+
+/* ---------- Nodes list: server group rows with worker rows ---------- */
+let NSORT={k:'',asc:true};
+const COLL=new Set((()=>{try{return JSON.parse(localStorage.getItem('fleet.collapsed')||'[]')}catch(e){return []}})());
+const SRANK={circuit:0,offline:1,pending:2,user:3,busy:4,available:5};
+function wInfo(w){
+  if(w.kind==='pc')return {gpu:w.gpu?gpuName(w.gpu):'—',used:null,tot:w.vram_gb??null,util:null,models:w.models||[]};
+  const gs=workerGpus(w);
+  return {gpu:gs.length?gs.map(g=>`GPU${g.index} ${gpuName(g.name)}`).join(', '):'no GPU sample',
+    used:gs.length?gs.reduce((a,g)=>a+g.memory_used_mb/1024,0):null,tot:gs.length?gs.reduce((a,g)=>a+g.memory_total_mb/1024,0):null,
+    util:gs.length?Math.max(...gs.map(g=>g.utilization_pct||0)):null,models:w.loaded||[]};
+}
+function renderNodeList(servers,wmatch,smatchF,stf){
+  const now=NODES.ts,k=NSORT.k;
+  const val=(w)=>{const i=wInfo(w);return k==='name'?w.name:k==='state'?SRANK[workerState(w).key]:k==='vram'?(i.used??i.tot??-1):k==='util'?(i.util??-1):k==='models'?i.models.length:k==='seen'?-(w.last_seen_s_ago??1e9):0};
+  const rows=[];
+  servers.forEach(s=>{
+    const smatch=smatchF(s),ws=s.workers.filter(w=>wmatch(w)||(smatch&&!stf));
+    if(!ws.length&&!(smatch&&!stf))return;
+    if(k)ws.sort((a,b)=>{const x=val(a),y=val(b);return (typeof x==='string'?x.localeCompare(y):x-y)*(NSORT.asc?1:-1)});
+    const avail=s.workers.filter(w=>workerState(w).key==='available').length,busy=s.workers.filter(w=>workerState(w).key==='busy').length;
+    const col=COLL.has(s.key);
+    rows.push(`<tr class="srow" data-k="${esc(s.key)}"><td colspan="9"><div class="sgrp">
+      <button class="caret" data-s="${esc(s.key)}" aria-expanded="${!col}">${col?'▸':'▾'}</button><span class="ico">${s.icon}</span>
+      <b class="sn">${esc(s.name)}</b><span class="sl">${s.label}</span><span class="pill ${s.status.cls}">${s.status.txt}</span>
+      <span class="smeta">${s.meta.join('<span class="dot">·</span>')}</span>
+      <span class="cnt num">${s.workers.length} worker(s) · <b class="good">${avail}</b> available · <b class="info">${busy}</b> in use</span></div></td></tr>`);
+    if(col)return;
+    if(!ws.length)rows.push(`<tr class="wrow" data-k="e:${esc(s.key)}"><td colspan="9" class="empty ind">${s.empty||'No workers match.'}</td></tr>`);
+    ws.forEach(w=>{
+      const S=workerState(w),i=wInfo(w),r=reasonOf(w,now);
+      const label=w.kind==='pc'?'Worker · PC':(workerGpus(w).length===1?`Worker · GPU${workerGpus(w)[0].index}`:'Worker · GPU');
+      const act=r?reasonHTML(r):(w.kind==='pc'?'<span class="muted">idle</span>':`<span class="num">${w.inflight||0}/${w.slots||0}</span> slots busy`);
+      const port=(String(w.url||'').match(/:(\d+)$/)||[])[1];
+      const addr=[w.ip,w.kind!=='pc'&&port?':'+port:'',w.agent||w.version||''].filter(Boolean).join(' · ');
+      rows.push(`<tr class="wrow ws-${S.key}" data-k="w:${esc(s.key)}:${esc(w.name)}">
+        <td class="c-name ind"><div class="wcell"><span class="ico sm">${w.kind==='pc'?ICON.pc:ICON.gpu}</span><div class="ell"><b>${esc(w.name)}</b><span class="sub">${label}</span></div></div></td>
+        <td class="c-st"><span class="pill ${S.cls}">${S.txt}</span></td>
+        <td class="c-gpu hide-sm"><div class="ell" title="${esc(i.gpu)}">${esc(i.gpu)}</div></td>
+        <td class="c-vram">${i.used!=null?vbar(i.used,i.tot):`<div class="ib"><span class="num">${i.tot!=null?i.tot+' GB':'—'}</span></div>`}</td>
+        <td class="c-util r num"><span class="ml">util </span>${i.util!=null?Math.round(i.util)+'%':'—'}</td>
+        <td class="c-mod hide-sm"><div class="ell">${i.models.length?i.models.slice(0,3).map(m=>`<span class="tag">${esc(m)}</span>`).join(' ')+(i.models.length>3?` <span class="muted">+${i.models.length-3}</span>`:''):'<span class="muted">none loaded</span>'}</div></td>
+        <td class="c-act"><div class="ell">${act}</div></td>
+        <td class="c-seen r num">${w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>'}</td>
+        <td class="c-addr hide-sm mono"><div class="ell">${esc(addr)||'—'}</div></td></tr>`);
+    });
+  });
+  setHTML($('#nt tbody'),rows.join('')||'<tr data-k="none"><td colspan="9" class="empty">No servers match.</td></tr>');
+  document.querySelectorAll('#nt th.sortable').forEach(th=>{th.classList.toggle('sorted',th.dataset.k===NSORT.k);th.classList.toggle('asc',th.dataset.k===NSORT.k&&NSORT.asc)});
+}
+$('#nt tbody').addEventListener('click',e=>{const b=e.target.closest('button.caret');if(!b)return;const k=b.dataset.s;COLL.has(k)?COLL.delete(k):COLL.add(k);try{localStorage.setItem('fleet.collapsed',JSON.stringify([...COLL]))}catch(_){}renderNodes()});
+document.querySelectorAll('#nt th.sortable').forEach(th=>th.onclick=()=>{const k=th.dataset.k;NSORT=NSORT.k===k?{k,asc:!NSORT.asc}:{k,asc:k==='name'||k==='state'};renderNodes()});
 
 /* ---------- catalog & smoke test (renders only on user action) ---------- */
 let CAT=null;
@@ -1029,7 +1214,7 @@ $('#csearch').oninput=renderCatalog;$('#chost').onchange=renderCatalog;
 $('#catalog').addEventListener('toggle',e=>{if(e.target.open&&!CAT)loadCatalog()});
 $('#evhours').onchange=loadEvents;$('#evq').oninput=()=>{clearTimeout(evT);evT=setTimeout(loadEvents,300)};
 matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>{Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];for(const k in WCOL)delete WCOL[k];if(OV){renderTraffic(OV);renderGpuPanels()}});
-renderEvCats();
+renderEvCats();applyView();
 (async()=>{await Promise.all([tick(),loadHistory()]);if(OV&&tab==='overview')renderHosts(OV);loadMiniEvents();schedule();
   const h=location.hash.slice(1);if(['nodes','models','events'].includes(h))show(h)})();
 </script>
