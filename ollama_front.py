@@ -267,6 +267,18 @@ def _proxy_queue_wait(request: Request | None = None) -> float:
                 return min(max(0.0, client_val), server_max)
             except ValueError:
                 pass
+        # OpenAI-compatible /v1 callers (Hermes) have their own fallback chains: shed
+        # them fast so they fail over instead of sitting in our queue (2026-12-11).
+        try:
+            path = request.url.path
+        except Exception:
+            path = ""
+        if path.startswith("/v1/"):
+            try:
+                v1_wait = max(0.0, float(os.environ.get("JEV_V1_MAX_WAIT", "20")))
+            except ValueError:
+                v1_wait = 20.0
+            return min(v1_wait, server_max)
     return server_max
 
 
