@@ -1,0 +1,382 @@
+"""Read-only data for the fleet dashboard (/gpu, /gpu/overview, /gpu/feed).
+
+Everything here is observational: it reads the events SQLite log through its
+own read-only connection, the in-memory monitor/health/queue state the front
+already keeps, and each host's /api/ps. Nothing feeds back into routing.
+
+Cost control: the events DB holds hundreds of thousands of rows, so every query
+is bounded by a time window on the ts index (``+kind`` keeps SQLite from
+choosing the much less selective kind index), heavy aggregates are cached for
+STATS_TTL seconds, and callers run them in a worker thread so the event loop
+that proxies inference never waits on the dashboard.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sqlite3
+import subprocess
+import threading
+import time
+from datetime import datetime
+from typing import Callable, Optional
+
+STATS_TTL = 15.0      # s — model/fleet aggregates over 24 h
+FEED_TTL = 4.0        # s — filtered events list
+PS_TTL = 8.0          # s — per-host /api/ps detail
+WATCHDOG_TTL = 120.0  # s — journalctl count
+WATCHDOG_TAG = "ollama-front-watchdog"
+
+_CTX_SUFFIX = re.compile(r"-ctx\d+k$")
+
+# Feed categories -> SQL predicate (always combined with a ts lower bound).
+FEED_CATS = {
+    "yield": "(+kind='routing' AND chosen_upstream='yield')",
+    "failover": "(+kind='routing' AND chosen_upstream='failover')",
+    "circuit": "(+kind='health')",
+    "shed": "(+kind='routing' AND chosen_upstream IN ('shed','refused'))",
+    "error": "(+kind='error')",
+    "lease": "(+kind='gpu_lease')",
+    "request": "(+kind='request')",
+}
+DEFAULT_FEED = ("yield", "failover", "circuit", "shed", "error", "lease")
+
+
+def model_key(name: Optional[str]) -> Optional[str]:
+    """Same normalisation as fleet_lb.model_key: ctx variants fold into one row."""
+    if not name:
+        return None
+    n = _CTX_SUFFIX.sub("", str(name).strip())
+    return n if ":" in n else f"{n}:latest"
+
+
+def _pct(sorted_vals: list, p: float):
+    if not sorted_vals:
+        return None
+    return sorted_vals[min(len(sorted_vals) - 1, int(p * len(sorted_vals)))]
+
+
+def _midnight_ts(now: float) -> float:
+    d = datetime.fromtimestamp(now)
+    return d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+def _feed_category(kind: str, up: Optional[str], why: str) -> str:
+    if kind == "health" and up == "model_stats":
+        return "stats"
+    if kind == "health":
+        if "-> down" in why:
+            return "circuit_open"
+        if "-> up" in why:
+            return "circuit_close"
+        return "circuit"
+    if kind == "routing":
+        if up == "yield":
+            return "resume" if why.startswith("resume") else ("unload" if why.startswith("unloaded") else "yield")
+        if up in ("shed", "refused"):
+            return up
+        return up or "routing"
+    if kind == "gpu_lease":
+        return "lease"
+    return kind
+
+
+class DashboardData:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._stats: tuple[float, dict] = (0.0, {})
+        self._feed: dict = {}
+        self._watchdog: tuple[float, Optional[int]] = (0.0, None)
+        self._ps: dict[str, tuple[float, list]] = {}
+        self._ps_lock = asyncio.Lock()
+
+    # ------------------------------------------------------------ sqlite
+    def _conn(self) -> sqlite3.Connection:
+        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
+        c.execute("PRAGMA query_only=1")
+        return c
+
+    # ------------------------------------------------------------ stats
+    def stats(self, name_of: Callable[[Optional[str]], str]) -> dict:
+        """Fleet + per-model + per-host aggregates over 24 h. Cached STATS_TTL s; blocking (run in a thread)."""
+        now = time.time()
+        ts, cached = self._stats
+        if cached and now - ts < STATS_TTL:
+            return cached
+        with self._lock:  # one computation at a time; late callers reuse it
+            ts, cached = self._stats
+            if cached and time.time() - ts < STATS_TTL:
+                return cached
+            try:
+                out = self._compute_stats(name_of)
+            except Exception as exc:  # a locked/missing DB must not break the page
+                out = {"error": f"{type(exc).__name__}: {exc}", "fleet": {}, "models": [], "hosts": {}}
+            out["watchdog_restarts_today"] = self._watchdog_restarts()
+            self._stats = (time.time(), out)
+            return out
+
+    def _compute_stats(self, name_of) -> dict:
+        t0 = time.monotonic()
+        now = time.time()
+        since24, since15, since60 = now - 86400, now - 900, now - 3600
+        midnight = _midnight_ts(now)
+        c = self._conn()
+        try:
+            reqs = c.execute(
+                "SELECT ts, kind, model, chosen_upstream, status, duration_ms FROM events "
+                "WHERE ts>=? AND +kind IN ('request','error')", (since24,)).fetchall()
+            special = c.execute(
+                "SELECT ts, kind, chosen_upstream, why, model FROM events WHERE ts>=? AND "
+                "(+kind IN ('health','gpu_lease') OR (+kind='routing' AND chosen_upstream IN "
+                "('yield','failover','shed','refused')))", (since24,)).fetchall()
+            last_route = c.execute(
+                "SELECT ts, chosen_upstream, model, why FROM events WHERE ts>=? AND +kind='routing' "
+                "AND chosen_upstream NOT IN ('yield','failover','shed','refused') "
+                "ORDER BY id DESC LIMIT 1", (since60,)).fetchone()
+        finally:
+            c.close()
+
+        nb = 48  # 30-min buckets over 24 h
+        trend = {"requests": [0] * nb, "errors": [0] * nb, "sheds": [0] * nb}
+        minute = {"requests": [0] * 60, "errors": [0] * 60}
+
+        def bucket(t):
+            return min(nb - 1, max(0, int((t - since24) // 1800)))
+
+        def is_ok(kind, status):
+            return kind == "request" and status is not None and 200 <= status < 300
+
+        models: dict[str, dict] = {}
+        matrix: dict[tuple, dict] = {}  # (model_key, host name) -> success counts over 24 h
+        hosts: dict[str, dict] = {}
+        fleet = {"requests_today": 0, "errors_today": 0, "requests_24h": 0, "errors_24h": 0,
+                 "requests_15m": 0, "errors_15m": 0, "requests_60m": 0}
+
+        def mrow(k):
+            return models.setdefault(k, {"model": k, "n15": 0, "e15": 0, "n24": 0, "e24": 0,
+                                         "codes15": {}, "codes24": {}, "lat15": [], "lat24": [],
+                                         "hosts": {}, "last_ts": 0.0, "shed15": 0, "shed24": 0})
+
+        for t, kind, model, up, status, dur in reqs:
+            ok = is_ok(kind, status)
+            err = not ok
+            b = bucket(t)
+            trend["requests"][b] += 1
+            fleet["requests_24h"] += 1
+            if err:
+                trend["errors"][b] += 1
+                fleet["errors_24h"] += 1
+            if t >= midnight:
+                fleet["requests_today"] += 1
+                fleet["errors_today"] += err
+            recent = t >= since15
+            if recent:
+                fleet["requests_15m"] += 1
+                fleet["errors_15m"] += err
+            if t >= since60:
+                fleet["requests_60m"] += 1
+                mi = min(59, max(0, int((t - since60) // 60)))
+                minute["requests"][mi] += 1
+                minute["errors"][mi] += err
+            if status is None:
+                code = "proxy"          # proxy failure before any status
+            elif kind == "error" and 200 <= status < 300:
+                code = "cut"            # headers were 200 but the stream never completed
+            else:
+                code = str(status)
+            hn = name_of(up)
+            h = hosts.setdefault(hn, {"n15": 0, "e15": 0, "n24": 0, "e24": 0, "lat15": []})
+            h["n24"] += 1
+            h["e24"] += err
+            if recent:
+                h["n15"] += 1
+                h["e15"] += err
+                if ok and dur:
+                    h["lat15"].append(dur)
+            k = model_key(model)
+            if not k:
+                continue
+            m = mrow(k)
+            m["n24"] += 1
+            m["last_ts"] = max(m["last_ts"], t)
+            m["hosts"][hn] = m["hosts"].get(hn, 0) + 1
+            cell = matrix.setdefault((k, hn), {"n": 0, "ok": 0, "n1h": 0, "ok1h": 0, "lat": []})
+            cell["n"] += 1
+            cell["ok"] += ok
+            if t >= since60:
+                cell["n1h"] += 1
+                cell["ok1h"] += ok
+            if ok and dur:
+                cell["lat"].append(dur)
+            if err:
+                m["e24"] += 1
+                m["codes24"][code] = m["codes24"].get(code, 0) + 1
+            elif dur:
+                m["lat24"].append(dur)
+            if recent:
+                m["n15"] += 1
+                if err:
+                    m["e15"] += 1
+                    m["codes15"][code] = m["codes15"].get(code, 0) + 1
+                elif dur:
+                    m["lat15"].append(dur)
+
+        counts_today = {"failovers": 0, "yields": 0, "resumes": 0, "sheds": 0, "refused": 0,
+                        "circuit_opens": 0, "leases": 0}
+        counts_24h = dict(counts_today)
+        for t, kind, up, why, model in special:
+            cat = _feed_category(kind, up, why or "")
+            key = {"failover": "failovers", "yield": "yields", "resume": "resumes", "shed": "sheds",
+                   "refused": "refused", "circuit_open": "circuit_opens", "lease": "leases"}.get(cat)
+            if cat in ("shed", "refused"):
+                trend["sheds"][bucket(t)] += 1
+                k = model_key(model)
+                if k:
+                    m = mrow(k)
+                    m["shed24"] += 1
+                    if t >= since15:
+                        m["shed15"] += 1
+            if key:
+                counts_24h[key] += 1
+                if t >= midnight:
+                    counts_today[key] += 1
+
+        model_rows = []
+        for m in models.values():
+            l15, l24 = sorted(m.pop("lat15")), sorted(m.pop("lat24"))
+            m["rpm_15m"] = round(m["n15"] / 15.0, 2)
+            m["err_pct_15m"] = round(100.0 * m["e15"] / m["n15"], 1) if m["n15"] else None
+            m["err_pct_24h"] = round(100.0 * m["e24"] / m["n24"], 1) if m["n24"] else None
+            m["lat_p50_ms_15m"], m["lat_p95_ms_15m"] = _pct(l15, .5), _pct(l15, .95)
+            m["lat_p50_ms_24h"], m["lat_p95_ms_24h"] = _pct(l24, .5), _pct(l24, .95)
+            m["hosts"] = dict(sorted(m["hosts"].items(), key=lambda kv: -kv[1]))
+            model_rows.append(m)
+        model_rows.sort(key=lambda m: (-m["n15"], -m["n24"], m["model"]))
+
+        matrix_rows = []
+        for (mk, hn), cell in matrix.items():
+            lat = sorted(cell.pop("lat"))
+            matrix_rows.append({"model": mk, "host": hn, **cell,
+                                "success_pct": round(100.0 * cell["ok"] / cell["n"], 1) if cell["n"] else None,
+                                "success_pct_1h": round(100.0 * cell["ok1h"] / cell["n1h"], 1) if cell["n1h"] else None,
+                                "lat_p50_ms": _pct(lat, .5)})
+
+        host_rows = {}
+        for hn, h in hosts.items():
+            lat = sorted(h.pop("lat15"))
+            h["err_pct_15m"] = round(100.0 * h["e15"] / h["n15"], 1) if h["n15"] else None
+            h["err_pct_24h"] = round(100.0 * h["e24"] / h["n24"], 1) if h["n24"] else None
+            h["lat_p50_ms_15m"] = _pct(lat, .5)
+            host_rows[hn] = h
+
+        f = fleet
+        f["err_pct_24h"] = round(100.0 * f["errors_24h"] / f["requests_24h"], 1) if f["requests_24h"] else None
+        f["err_pct_15m"] = round(100.0 * f["errors_15m"] / f["requests_15m"], 1) if f["requests_15m"] else None
+        f["rpm_15m"] = round(f["requests_15m"] / 15.0, 2)
+        lr = None
+        if last_route:
+            lr = {"ts": last_route[0], "host": name_of(last_route[1]), "model": last_route[2],
+                  "why": (last_route[3] or "")[:240]}
+        return {"generated_at": now, "compute_ms": round((time.monotonic() - t0) * 1000, 1),
+                "fleet": f, "today": counts_today, "last_24h": counts_24h,
+                "trend_30m_24h": trend, "per_minute_60m": minute, "last_route": lr,
+                "models": model_rows, "hosts": host_rows, "matrix_24h": matrix_rows}
+
+    # ------------------------------------------------------------ feed
+    def feed(self, cats: list[str], hours: float, limit: int, q: str,
+             name_of: Callable[[Optional[str]], str]) -> dict:
+        cats = [c for c in cats if c in FEED_CATS] or list(DEFAULT_FEED)
+        hours = max(0.1, min(float(hours), 168.0))
+        limit = max(1, min(int(limit), 500))
+        q = (q or "").strip()[:80]
+        key = (tuple(sorted(cats)), hours, limit, q)
+        now = time.time()
+        hit = self._feed.get(key)
+        if hit and now - hit[0] < FEED_TTL:
+            return hit[1]
+        sql = ("SELECT id, ts, kind, model, chosen_upstream, why, status, duration_ms, client, path "
+               "FROM events WHERE ts>=? AND (" + " OR ".join(FEED_CATS[c] for c in cats) + ")")
+        args: list = [now - hours * 3600]
+        if q:
+            sql += " AND (IFNULL(model,'') LIKE ? OR IFNULL(why,'') LIKE ? OR IFNULL(chosen_upstream,'') LIKE ?)"
+            like = f"%{q}%"
+            args += [like, like, like]
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        try:
+            c = self._conn()
+            try:
+                rows = c.execute(sql, args).fetchall()
+            finally:
+                c.close()
+        except Exception as exc:
+            return {"events": [], "error": f"{type(exc).__name__}: {exc}"}
+        evs = []
+        for (eid, ts, kind, model, up, why, status, dur, client, path) in rows:
+            evs.append({"id": eid, "ts": ts, "kind": kind, "cat": _feed_category(kind, up, why or ""),
+                        "model": model, "host": name_of(up) if up and "://" in up else None,
+                        "upstream": up, "why": why, "status": status, "duration_ms": dur,
+                        "client": client, "path": path})
+        out = {"events": evs, "cats": cats, "hours": hours}
+        if len(self._feed) > 64:
+            self._feed.clear()
+        self._feed[key] = (now, out)
+        return out
+
+    # ------------------------------------------------------------ watchdog
+    def _watchdog_restarts(self) -> Optional[int]:
+        now = time.time()
+        ts, val = self._watchdog
+        if now - ts < WATCHDOG_TTL:
+            return val
+        val = None
+        try:
+            p = subprocess.run(["journalctl", "-t", WATCHDOG_TAG, "--since", "today", "-o", "cat",
+                                "--no-pager", "-q"], capture_output=True, text=True, timeout=3)
+            if p.returncode == 0:
+                val = sum(1 for ln in p.stdout.splitlines() if "restarting" in ln)
+        except Exception:
+            val = None
+        self._watchdog = (now, val)
+        return val
+
+    # ------------------------------------------------------------ /api/ps
+    async def loaded_models(self, client, targets: list) -> dict:
+        """targets: [(key_url, base_url)] -> {key_url: [model dicts] | None}. Cached PS_TTL s, 2 s timeout each."""
+        now = time.time()
+        stale = [(k, b) for k, b in targets if now - self._ps.get(k, (0.0, None))[0] >= PS_TTL]
+        if stale:
+            async with self._ps_lock:
+                stale = [(k, b) for k, b in stale if time.time() - self._ps.get(k, (0.0, None))[0] >= PS_TTL]
+
+                async def one(k, b):
+                    try:
+                        r = await asyncio.wait_for(client.get(f"{b.rstrip('/')}/api/ps"), timeout=2.0)
+                        r.raise_for_status()
+                        rows = []
+                        for m in (r.json() or {}).get("models") or []:
+                            size = float(m.get("size") or 0)
+                            vram = float(m.get("size_vram") or 0)
+                            rows.append({"name": m.get("name") or m.get("model"),
+                                         "size_gb": round(size / 1e9, 2), "vram_gb": round(vram / 1e9, 2),
+                                         "gpu_pct": round(100.0 * vram / size, 1) if size else None,
+                                         "expires_at": m.get("expires_at"),
+                                         "context_length": m.get("context_length"),
+                                         "params": (m.get("details") or {}).get("parameter_size"),
+                                         "quant": (m.get("details") or {}).get("quantization_level")})
+                        self._ps[k] = (time.time(), rows)
+                    except Exception:
+                        self._ps[k] = (time.time(), None)
+                await asyncio.gather(*(one(k, b) for k, b in stale), return_exceptions=True)
+        return {k: self._ps.get(k, (0.0, None))[1] for k, _ in targets}
+
+
+def perf_summary(perf: dict, url: str) -> dict:
+    """p50/p95 of first-byte latency and tok/s from FleetMonitor.perf (1 h window, per host)."""
+    p = perf.get(url) or {}
+    fb = sorted(v for _, v in list(p.get("fb_ms") or []))
+    tk = sorted(v for _, v in list(p.get("tok_s") or []))
+    return {"ttft_p50_ms": _pct(fb, .5), "ttft_p95_ms": _pct(fb, .95), "ttft_n": len(fb),
+            "tok_s_p50": _pct(tk, .5), "tok_s_p95": _pct(tk, .95), "tok_s_n": len(tk)}

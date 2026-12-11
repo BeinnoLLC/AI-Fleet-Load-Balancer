@@ -1191,6 +1191,73 @@ def _build_app() -> FastAPI:
         """Live HTML page: every fleet host, online/offline, GPUs, utilization."""
         return HTMLResponse(DASHBOARD_HTML)
 
+    # ------------------------------------------------------------ dashboard data (read-only)
+    from dashboard_api import DashboardData, perf_summary
+    dash = DashboardData(events.db_path)
+
+    @app.get("/gpu", include_in_schema=False)
+    async def gpu_page():
+        return HTMLResponse(DASHBOARD_HTML)
+
+    def _dash_name_of():
+        gpu = state.get("gpu")
+        snap = gpu.snapshot() if gpu else []
+        names = {(h.get("url") or "").rstrip("/"): h.get("name") for h in (gpu.hosts.load() if gpu else [])
+                 if h.get("url") and h.get("name")}
+        names.update({h["url"]: h["name"] for h in snap if h.get("url")})
+        self_name = next((h["name"] for h in snap if h.get("is_self")), "local")
+
+        def name_of(u):
+            u = (u or "").rstrip("/")
+            if not u or u == "local" or u == UPSTREAM:
+                return self_name
+            return names.get(u, u)
+        return name_of
+
+    @app.get("/gpu/overview")
+    async def gpu_overview():
+        """One read-only payload for the dashboard: hosts (state, GPUs, loaded models, slots,
+        queue by priority, TTFT/tok-s), fleet queue counters and cached 15 min / 24 h stats.
+        Never calls pick_host() (that would move routing stickiness)."""
+        gpu = state.get("gpu")
+        view = _fleet_view()
+        name_of = _dash_name_of()
+        stats_task = asyncio.ensure_future(asyncio.to_thread(dash.stats, name_of))
+        snap = {h["url"]: h for h in (gpu.snapshot() if gpu else [])}
+        cfg = {(h.get("url") or "").rstrip("/"): h for h in (gpu.hosts.load() if gpu else [])}
+        targets = [(u, UPSTREAM if (snap.get(u) or {}).get("is_self") else u) for u in cfg if u]
+        ps = await dash.loaded_models(state["client"], targets) if targets else {}
+        qby = ((view.get("queue") or {}).get("by_host") or {})
+        hosts = []
+        for row in view.get("hosts") or []:
+            u = row["url"]
+            s = snap.get(u, {})
+            c = cfg.get(u, {})
+            hosts.append({**row, **{k: s.get(k) for k in ("mode", "is_self", "online", "last_seen_s_ago",
+                                                          "gpus", "score", "leased", "yielded",
+                                                          "yield_until", "yield_reason")},
+                          "models_count": len(s.get("models") or []),
+                          "max_model_gb": c.get("max_model_gb"),
+                          "queue": qby.get(u) or {"depth": 0, "by_priority": {}, "oldest_wait_s": 0.0},
+                          "loaded": ps.get(u),
+                          "perf": perf_summary(gpu.perf, u) if gpu else {}})
+        try:
+            stats = await asyncio.wait_for(stats_task, timeout=8)
+        except Exception as exc:
+            stats = {"error": type(exc).__name__}
+        q = view.get("queue") or {}
+        queue = {k: q.get(k) for k in ("depth", "counters", "wait_s_last_500", "limits")}
+        queue["clients_waiting"] = len(q.get("clients_waiting") or [])
+        return {"ts": time.time(), "status": view.get("status"), "hosts_up": view.get("hosts_up"),
+                "hosts_total": view.get("hosts_total"), "routing_policy": view.get("routing_policy"),
+                "hosts": hosts, "queue": queue, "stats": stats}
+
+    @app.get("/gpu/feed")
+    async def gpu_feed(cats: str = "", hours: float = 24, limit: int = 150, q: str = ""):
+        """Filtered operational events (yield/resume, failover, circuit, shed, error, lease[, request])."""
+        cl = [c.strip() for c in cats.split(",") if c.strip()]
+        return await asyncio.to_thread(dash.feed, cl, hours, limit, q, _dash_name_of())
+
     @app.get("/gpu/events")
     async def gpu_events(limit: int = 50, kind: str = "", exclude: str = "gpu_ingest"):
         """Recent request/routing events from the SQLite log.
