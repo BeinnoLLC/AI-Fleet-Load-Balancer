@@ -383,13 +383,68 @@ def _session_text(sa) -> str:
     return f"input {when}, session {sa.get('session')} ({sa.get('user')}, via {sa.get('source')})"
 
 
-def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str = "", cpu_procs=None, watch=None) -> Verdict:
+def _idx_set(v):
+    if v is None or v == "":
+        return None
+    if isinstance(v, (list, tuple, set)):
+        return {int(x) for x in v}
+    return {int(v)}
+
+
+_DISPLAY_CACHE: dict = {"t": 0.0, "v": set()}
+
+
+def display_gpu_indexes(max_age: float = 60.0) -> set:
+    """NVIDIA GPU indexes that drive a connected monitor: DRM connector status -> card PCI address ->
+    nvidia-smi bus id. (gnome-shell shows up on every GPU on multi-GPU hosts, so it cannot tell.)"""
+    now = time.time()
+    if now - _DISPLAY_CACHE["t"] < max_age:
+        return set(_DISPLAY_CACHE["v"])
+    out: set = set()
+    try:
+        bus = {}
+        for line in _run(["nvidia-smi", "--query-gpu=index,pci.bus_id", "--format=csv,noheader"]).splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) == 2:
+                bus[parts[1].lower().split(":", 1)[1] if parts[1].count(":") == 2 else parts[1].lower()] = int(parts[0])
+        import glob
+        for st in glob.glob("/sys/class/drm/card*-*/status"):
+            try:
+                if open(st).read().strip() != "connected":
+                    continue
+            except OSError:
+                continue
+            card = os.path.basename(os.path.dirname(st)).split("-", 1)[0]
+            pci = os.path.basename(os.path.realpath(f"/sys/class/drm/{card}/device")).lower()
+            short = pci.split(":", 1)[1] if pci.count(":") == 2 else pci
+            if short in bus:
+                out.add(bus[short])
+    except Exception:
+        out = set()
+    _DISPLAY_CACHE.update(t=now, v=set(out))
+    return out
+
+
+def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str = "", cpu_procs=None, watch=None,
+             display=None) -> Verdict:
+    """Is a person using this host (or, with cfg["gpu_index"], these GPUs)?
+
+    Decides on REAL presence only: recent input, or watching media (audio playing together with an idle
+    inhibitor or video decode), or a deny-listed foreground app (game, editor) using the GPU.
+    These never decide alone: an unlocked session, the display GPU merely in use by the compositor, interactive
+    CPU (browser automation, agents), an idle inhibitor (keep-awake tools hold them all day), audio by itself.
+    They are listed as supporting evidence in the reason when presence is established.
+    """
     c = {**DEFAULTS, **(cfg or {})}
     present = bool(session_active)
     if isinstance(session_active, dict):
         session_detail = session_detail or _session_text(session_active)
         present = bool(session_active.get("present", session_active.get("active")))
         session_active = bool(session_active.get("active"))
+    scope = _idx_set(c.get("gpu_index"))
+    ins = (lambda g: True) if scope is None else (lambda g: g in scope)
+    disp = set(display) if display is not None else (display_gpu_indexes() if scope is not None else set())
+    disp_in = disp if scope is None else (disp & scope)
     ign = {x.lower() for x in DEFAULT_IGNORE} | {x.lower() for x in (c.get("ignore") or [])}
     ign_cmd = [x.lower() for x in DEFAULT_IGNORE_CMD] + [x.lower() for x in (c.get("ignore_cmd") or [])]
     deny = {x.lower() for x in DEFAULT_DENY} | {x.lower() for x in (c.get("deny") or [])}
@@ -402,39 +457,27 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         if n.startswith(VM_PREFIXES):
             vm = _vm_name(p.cmd)
             if not c.get("vm_counts_as_user", False) or (vm and vm.lower() in {x.lower() for x in (c.get("vm_allow") or [])}):
-                continue  # VM guests are not a human at the desk (default); set vm_counts_as_user to count them
+                continue  # VM guests are not a human at the desk (default)
         user.append(p)
+    mine = [p for p in user if ins(p.gpu)]
     sig: list = []
-    gpus: dict = {}
-    # --- per-GPU signals (non-AI processes, incl. graphics apps) ---
+    # ---- supporting evidence (never decisive alone) ----
+    soft: dict = {}       # gpu -> reason: non-AI GPU use
+    dec_hits = [(p.gpu, p) for p in mine if p.dec > 0 or p.enc > 0]
     by_gpu: dict = {}
-    for p in user:
+    for p in mine:
         by_gpu.setdefault(p.gpu, []).append(p)
-    dec_hits: list = []
     for gi, ps in sorted(by_gpu.items()):
-        for p in ps:
-            if p.dec > 0 or p.enc > 0:
-                dec_hits.append((gi, p))
-        for p in ps:
-            if (p.name.lower() in deny or any(p.name.lower().startswith(d) for d in deny)) and (p.fb_mb >= 150 or p.sm >= 2):
-                gpus[gi] = f"deny-listed {p.name} (pid {p.pid}, {p.fb_mb:.0f} MB, sm {p.sm:.0f}%)"
-                break
-        else:
-            gsm, gfb = sum(p.sm for p in ps), sum(p.fb_mb for p in ps)
-            top = max(ps, key=lambda p: (p.sm, p.fb_mb))
-            if gsm >= c["strong_util_pct"]:
-                gpus[gi] = f"non-AI GPU util {gsm:.0f}% (top {top.name})"
-            elif session_active and (gsm >= c["util_pct"] or gfb >= c["vram_mb"]):
-                gpus[gi] = f"session + non-AI GPU util {gsm:.0f}% / {gfb:.0f} MB (top {top.name})"
-    # the GPU driving the display, while a person is at the desk, is the user's GPU
-    if session_active and c.get("session_yield", True):
-        disp = [p for p in procs if p.type_is_graphics() and p.name.lower() in ("gnome-shell", "xorg", "xwayland", "kwin_wayland", "kwin_x11", "plasmashell")]
-        for p in disp:
-            gpus.setdefault(p.gpu, f"display GPU in use by the active session ({p.name})")
-    for gi, why in gpus.items():
+        gsm, gfb = sum(p.sm for p in ps), sum(p.fb_mb for p in ps)
+        top = max(ps, key=lambda p: (p.sm, p.fb_mb))
+        if gsm >= c["strong_util_pct"]:
+            soft[gi] = f"non-AI GPU util {gsm:.0f}% (top {top.name})"
+        elif gsm >= c["util_pct"] or gfb >= c["vram_mb"]:
+            soft[gi] = f"non-AI GPU util {gsm:.0f}% / {gfb:.0f} MB (top {top.name})"
+    for gi, why in soft.items():
         sig.append(f"GPU{gi}: {why}")
-    # --- interactive CPU ---
-    cpu_hit = ""
+    for gi in sorted(disp_in):
+        sig.append(f"GPU{gi}: display GPU")
     if cpu_procs:
         inter = {x.lower() for x in DEFAULT_INTERACTIVE} | {x.lower() for x in (c.get("interactive") or [])}
         cign = {x.lower() for x in DEFAULT_CPU_IGNORE} | {x.lower() for x in (c.get("ignore") or [])}
@@ -444,38 +487,48 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
             cmdl = (item[2] if len(item) > 2 else "").lower()
             n = name.lower()
             if cmdl and any(f in cmdl for f in ign_cmd):
-                continue  # python/node/etc. classified by command line: AI service, fleet, voice, ComfyUI ...
+                continue
             if any(n.startswith(i) for i in cign) and not any(n.startswith(i) for i in inter):
                 continue
             if any(n.startswith(i) for i in inter):
                 tot += cores
                 who[name] = who.get(name, 0.0) + cores
         if tot >= c["cpu_cores"]:
-            top = max(who, key=who.get)
-            cpu_hit = f"interactive CPU {tot:.1f} cores (top {top})"
-            sig.append(cpu_hit)
-    # --- human at the desk (strongest) ---
+            sig.append(f"interactive CPU {tot:.1f} cores (top {max(who, key=who.get)})")
+    w = watch or {}
+    # ---- 1. recent input: the user is here, on the display GPU or on a GPU where they run apps ----
     if session_active and c.get("session_yield", True):
-        extra = "; " + "; ".join(sig) if sig else ""
-        return Verdict(True, f"USER ACTIVE: {session_detail or 'desktop session in use'}{extra}", user, "session", gpus, sig)
-    # --- watching / listening without input: idle inhibitor, audio, video decode, with an unlocked active session ---
+        on_my_gpus = scope is None or bool(disp_in) or bool(soft)
+        if on_my_gpus:
+            gpus = {g: "display GPU, user at the keyboard" for g in disp_in}
+            gpus.update({g: f"user at the keyboard + {why}" for g, why in soft.items()})
+            if scope is None and not gpus:
+                gpus = {}
+            extra = "; " + "; ".join(sig) if sig else ""
+            return Verdict(True, f"USER ACTIVE: {session_detail or 'input recently'}{extra}", user, "session", gpus, sig)
+    # ---- 2. watching / listening: audio playing together with an idle inhibitor or video decode ----
     if present and c.get("watch_signals", True):
-        parts = []
-        w = watch or {}
-        if w.get("inhibitors"):
-            parts.append("idle inhibited by " + ", ".join(w["inhibitors"][:3]))
-        if w.get("audio"):
-            parts.append("audio playing: " + ", ".join(w["audio"][:3]))
-        for gi, p in dec_hits:
-            parts.append(f"video decode/encode on GPU{gi} ({p.name}, dec {p.dec:.0f}% enc {p.enc:.0f}%)")
-            gpus.setdefault(gi, f"video decode/encode by {p.name}")
-        if parts:
-            return Verdict(True, "USER ACTIVE: watching/listening - " + "; ".join(parts), user, "watching", gpus, sig + parts)
-    if gpus:
-        return Verdict(True, "USER ACTIVE: " + "; ".join(f"GPU{g}: {w}" for g, w in gpus.items()), user, "gpu", gpus, sig)
-    if cpu_hit:
-        return Verdict(True, "USER ACTIVE: " + cpu_hit, user, "cpu", gpus, sig)
-    return Verdict(False, "", user)
+        aud, inh = w.get("audio"), w.get("inhibitors")
+        decode_here = bool(dec_hits)
+        screen_here = scope is None or bool(disp_in)
+        if (aud and (inh and screen_here or decode_here)) or (decode_here and inh and screen_here):
+            parts = []
+            if aud:
+                parts.append("audio playing: " + ", ".join(aud[:3]))
+            if inh:
+                parts.append("idle inhibited by " + ", ".join(inh[:3]))
+            for gi, p in dec_hits:
+                parts.append(f"video decode/encode on GPU{gi} ({p.name}, dec {p.dec:.0f}% enc {p.enc:.0f}%)")
+            gpus = {gi: f"video decode/encode by {p.name}" for gi, p in dec_hits}
+            gpus.update({g: "display GPU, media playing" for g in disp_in})
+            return Verdict(True, "USER ACTIVE: watching - " + "; ".join(parts), user, "watching", gpus, sig + parts)
+    # ---- 3. foreground apps that are only ever a person (games, editors) with a real GPU footprint ----
+    for gi, ps in sorted(by_gpu.items()):
+        for p in ps:
+            if (p.name.lower() in deny or any(p.name.lower().startswith(d) for d in deny)) and (p.fb_mb >= 150 or p.sm >= 2):
+                why = f"deny-listed {p.name} (pid {p.pid}, {p.fb_mb:.0f} MB, sm {p.sm:.0f}%)"
+                return Verdict(True, f"USER ACTIVE: GPU{gi}: {why}", user, "gpu", {gi: why}, sig + [why])
+    return Verdict(False, "", user, "", {}, sig)
 
 
 class YieldState:
@@ -527,6 +580,9 @@ class YieldState:
         ff = self.cfg.get("force_file") or os.path.expanduser("~/.cache/openjev/force-yield")
         if os.path.exists(ff):
             return Verdict(True, f"forced by {ff}", kind="forced")
+        if self.cfg.get("forced_only"):   # Gizmo-managed PCs: the Gizmo lock/session state decides; only the manual switch applies here
+            self.gpus = {}
+            return Verdict(False)
         sa = self.session_fn()
         v = evaluate(self.sampler(), self.cfg, sa, cpu_procs=self._cpu(),
                      watch=self._watch() if (isinstance(sa, dict) and sa.get("present", sa.get("active"))) or sa is True else {})

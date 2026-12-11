@@ -133,14 +133,18 @@ def cmd_site(a) -> int:
         import ssl
         fleet_tunnel.TunnelClient(url, {"Authorization": f"Bearer {node['token']}", **fc.cf_headers(cfg)}, site.handle, site.state_frame).start()
     def loop():
+        tick = 0
         while True:
             try:
-                api.pcs()   # refreshes Gizmo customer-activity flags
+                tick += 1
+                if tick % 5 == 1:
+                    api.pcs()   # reachability probe (power / needs_rerun) for the panel and the hub dashboard
+                api.refresh_gizmo()   # Gizmo lock/session state: the eligibility signal (fail closed when unreadable)
                 with open(os.path.join(fp.DATA_DIR, "site-status.json"), "w") as fh:
                     json.dump(site.state_frame()["nodes"], fh)
             except Exception as e:
                 logging.warning("status loop: %s", e)
-            time.sleep(5)
+            time.sleep(2)
     threading.Thread(target=loop, daemon=True).start()
     while True:
         try:

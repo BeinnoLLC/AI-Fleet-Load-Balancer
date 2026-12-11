@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import time
 import os
 import subprocess
 import urllib.error
@@ -67,6 +68,34 @@ def _items(x):
                 if r is not None:
                     return r
     return None
+
+
+def parse_status(s: dict) -> dict:
+    """Map a Gizmo host-status object to what eligibility needs: locked, session (+ user), off, out of order.
+    The field names are matched by meaning (lock / user / session / inuse), so a rename in the server is logged
+    (`fields`) rather than silently mis-read. `known` is False when lock or session cannot be determined: callers
+    must then treat the PC as NOT eligible (fail closed)."""
+    locked, locked_key, sess_keys, who, session = None, None, [], None, False
+    for k, v in (s or {}).items():
+        kl = k.lower()
+        if "lock" in kl:
+            if locked is None and isinstance(v, (bool, int)):
+                locked, locked_key = bool(v), k
+            elif locked is None and isinstance(v, str) and v.lower() in ("locked", "unlocked", "true", "false"):
+                locked, locked_key = v.lower() in ("locked", "true"), k
+        elif any(w in kl for w in ("user", "session", "inuse", "busy")):
+            sess_keys.append(k)
+            if isinstance(v, (int, str, bool)) and v not in (0, "", "0", False):
+                session = True
+                if isinstance(v, str) and "name" in kl:
+                    who = v
+    state = str((s or {}).get("state", "")).lower()
+    if state in ("inuse", "busy", "occupied", "active"):
+        session = True
+    off = (s or {}).get("isOnline") is False or state in ("off", "offline", "closed", "shutdown")
+    return {"locked": locked, "session": session, "session_user": who, "known": locked is not None and bool(sess_keys or state),
+            "off": off, "out_of_order": bool((s or {}).get("isOutOfOrder")), "customer_active": session, "state": (s or {}).get("state"),
+            "fields": {"locked": locked_key, "session": sorted(set(sess_keys))}}
 
 
 class Gizmo:
@@ -148,22 +177,34 @@ class Gizmo:
                 self.req("PUT", f"/api/v3/clienttasks/{c['id']}/{'enable' if enabled else 'disable'}")
         return True
 
+    def status_fields(self) -> list:
+        """Property names of the server's own host-status schema (for the log / panel; never assumed)."""
+        for name, sc in (self.spec().get("components", {}).get("schemas", {}) or {}).items():
+            if "host" in name.lower() and "status" in name.lower() and isinstance(sc, dict) and sc.get("properties"):
+                return sorted(sc["properties"])
+        return []
+
     def hosts(self) -> list:
-        hs = _items(self.req("GET", "/api/v3/hosts")) or []
+        now = time.time()
+        if not getattr(self, "_hosts_at", 0) or now - self._hosts_at > 60:
+            self._hosts, self._hosts_at = _items(self.req("GET", "/api/v3/hosts")) or [], now
+        hs = self._hosts
         try:
             st = {s.get("hostId", s.get("id")): s for s in (_items(self.req("GET", "/api/v3/hosts/status")) or [])}
         except GizmoError:
             st = {}
         out = []
         for h in hs:
-            s = st.get(h.get("id"), {})
-            # activity = any session/user/in-use style field set (field names are read from the live data, not assumed)
-            user = any(v for k, v in s.items() if any(w in k.lower() for w in ("user", "session", "inuse", "busy")) and isinstance(v, (int, str, bool)) and v not in (0, "", "0", False))
-            if str(s.get("state", "")).lower() in ("inuse", "busy", "occupied", "active"):
-                user = True
-            off = s.get("isOnline") is False or str(s.get("state", "")).lower() in ("off", "offline", "closed", "shutdown")
-            out.append({"id": h.get("id"), "name": h.get("name") or h.get("hostName"), "ip": h.get("ipAddress") or h.get("ip"), "customer_active": user,
-                        "off": off, "out_of_order": bool(s.get("isOutOfOrder")), "locked": s.get("isLocked"), "state": s.get("state"), "raw_status": s})
+            s = st.get(h.get("id"))
+            if s is None:   # not in the list view: ask the single-host endpoint
+                try:
+                    r = self.req("GET", f"/api/v3/hosts/{h.get('id')}/status")
+                    s = (r.get("result") if isinstance(r, dict) and isinstance(r.get("result"), dict) else r) or {}
+                except GizmoError:
+                    s = {}
+            e = parse_status(s)
+            e.update(id=h.get("id"), name=h.get("name") or h.get("hostName"), ip=h.get("ipAddress") or h.get("ip"), raw_status=s)
+            out.append(e)
         return out
 
     def exec_candidates(self) -> list:

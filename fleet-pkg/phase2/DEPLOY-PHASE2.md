@@ -45,3 +45,10 @@ Cloudflare: hostname `nodes.medianetcafe.com` -> `http://192.168.1.211:8098`, be
 
 ## Not tested against the real thing
 PowerShell scripts (no pwsh here, only brace balance checked), the Gizmo connector against the real server (tested against a fake that follows the spec facts we have: bodies, enums via x-enum-varnames), the Windows GPU counters/idle helper, and real LAN timings. Simulated boot-to-first-model with a 0.2 MB fake model: 0.02 s; the real figure is dominated by Ollama zip (~2 GB) + qwen2.5:3b (~2 GB) over the LAN: expect ~30 s on gigabit, ~3-4 min on 100 Mbps, once per boot.
+
+
+## Eligibility (Gizmo lock rule, replaces the local activity signals for the cafe PCs)
+A PC takes AI work only when Gizmo reports it **locked** and with **no session**, and that has held for `settle_s` (default 60 s). Session, unlocked, off, out of order, status fields not found, Gizmo not configured or unreachable (no answer for `gizmo_stale_s`, default 15 s) all mean NOT eligible (fail closed). There is no 15-minute cooldown: the lock state is the signal. Gizmo is polled every 2 s; when a PC stops being eligible the VM cuts its in-flight connections at once and the PC unloads its models and aborts running requests on its next sync (3 s). The panel shows the Gizmo state (locked/unlocked, session user or none) as the reason. The Gizmo field names are matched by meaning (lock, user/session/inuse) and logged on the first live response; per-host `/api/v3/hosts/{id}/status` is used for hosts missing from the list. The old local signals (input idle, fullscreen, audio) only exist as the optional non-AI GPU check (`gpu_check`, off by default).
+
+`GET/PUT /v1/settings`: `require_gizmo` (true), `settle_s` (60), `gizmo_stale_s` (15), `gpu_check` (false), `minutes` (15, only for gpu_check), `ctx`.
+The site's tunnel state frames carry per PC: ip, gpu, vram_gb, models, yielded/yield_reason/yield_until, locked, session_user, customer_active, agent version, last enroll/seen, uptime, power, needs_rerun (no tokens).

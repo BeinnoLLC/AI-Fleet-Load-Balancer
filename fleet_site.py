@@ -50,7 +50,15 @@ class Site:
         self.pcs: dict[str, dict] = {}       # name -> live info (ip, last sync, models, gpus, yielded, inflight, fails)
         self.meta_path = os.path.join(self.dir, "site.json")
         self.meta = self._load_meta()
-        self.gizmo_users: dict[str, bool] = {}   # host name -> customer logged in (from Gizmo)
+        # Gizmo is THE activity signal for the cafe PCs: eligible only when Gizmo says locked AND no session (fail closed)
+        self.gizmo: dict[str, dict] = {}         # slug(host name) -> parsed status (fleet_gizmo.parse_status)
+        self.gizmo_by_ip: dict[str, dict] = {}
+        self.gizmo_configured = False
+        self.gizmo_ok_ts = 0.0
+        self.gizmo_err = "no status received yet"
+        self.elig_since: dict[str, float] = {}
+        self.row_extra: dict[str, dict] = {}     # name -> {power, needs_rerun} from the panel's reachability probe
+        self.conns: dict[str, set] = {}          # in-flight upstream connections per PC (cut when the PC stops being eligible)
         self.prov_status: dict = {}
         self.jobs: dict[str, dict] = {}
 
@@ -59,14 +67,98 @@ class Site:
         try:
             return json.load(open(self.meta_path))
         except (OSError, ValueError):
-            return {"install": {}, "install_all": False, "settings": {"yield_on_gizmo_user": True, "ctx": None}}
+            return {"install": {}, "install_all": False, "settings": {}}
 
     def save_meta(self):
         with self.lock:
             fp.write_private(self.meta_path, json.dumps(self.meta, indent=1))
 
+    SETTING_DEFAULTS = {"require_gizmo": True, "settle_s": 60, "gpu_check": False, "minutes": 15, "ctx": None, "gizmo_stale_s": 15}
+
     def setting(self, k, d=None):
-        return self.meta.get("settings", {}).get(k, d)
+        v = self.meta.get("settings", {}).get(k)
+        return v if v is not None else self.SETTING_DEFAULTS.get(k, d)
+
+    # ---- Gizmo eligibility: locked + no session, settled; unknown/unreachable = NOT eligible ----
+    def update_gizmo(self, hosts: list, configured=True):
+        with self.lock:
+            first = not self.gizmo
+            self.gizmo = {slug(h.get("name") or ""): h for h in hosts}
+            self.gizmo_by_ip = {h["ip"]: h for h in hosts if h.get("ip")}
+            self.gizmo_configured, self.gizmo_ok_ts, self.gizmo_err = configured, time.time(), None
+            if first and hosts:
+                h = hosts[0]
+                log.info("gizmo status fields in use: %s (state=%r, raw keys %s)", h.get("fields"), h.get("state"), sorted((h.get("raw_status") or {}).keys()))
+            if any(not h.get("known") for h in hosts):
+                log.warning("gizmo status could not be read for: %s", [h.get("name") for h in hosts if not h.get("known")])
+        self.reconcile()
+
+    def gizmo_failed(self, err: str, configured=True):
+        with self.lock:
+            self.gizmo_configured, self.gizmo_err = configured, err
+        self.reconcile()
+
+    def _gz(self, name):
+        p = self.pcs.get(name) or {}
+        return self.gizmo.get(name) or self.gizmo_by_ip.get(p.get("ip"))
+
+    def _raw_eligible(self, name):
+        """(ok, reason) before the settle delay."""
+        if not self.setting("require_gizmo", True):
+            return True, ""
+        if not self.gizmo_configured:
+            return False, "Gizmo not configured (PCs stay off: fail closed)"
+        if time.time() - self.gizmo_ok_ts > float(self.setting("gizmo_stale_s", 15)):
+            return False, f"Gizmo unreachable ({self.gizmo_err or 'stale'}): fail closed"
+        g = self._gz(name)
+        if not g:
+            return False, "not known to Gizmo"
+        if g.get("off"):
+            return False, "PC off in Gizmo"
+        if g.get("out_of_order"):
+            return False, "PC out of order in Gizmo"
+        if not g.get("known"):
+            return False, f"Gizmo status unknown (lock/session fields not found: {g.get('fields')})"
+        if g.get("session"):
+            return False, f"Gizmo session: {g.get('session_user') or 'customer logged in'}"
+        if not g.get("locked"):
+            return False, "Gizmo: PC not locked"
+        return True, ""
+
+    def eligibility(self, name):
+        """-> (eligible, reason, until). Eligible only after the lock state held for settle_s."""
+        ok, why = self._raw_eligible(name)
+        if not ok:
+            return False, why, None
+        if not self.setting("require_gizmo", True):
+            return True, "", None
+        since = self.elig_since.get(name) or time.time()
+        left = float(self.setting("settle_s", 60)) - (time.time() - since)
+        if left > 0:
+            return False, f"Gizmo locked, no session: settling ({left:.0f}s left)", since + float(self.setting("settle_s", 60))
+        return True, "", None
+
+    def reconcile(self):
+        """Track when each PC became raw-eligible; cut in-flight work the moment one stops being eligible."""
+        with self.lock:
+            for n in list(self.pcs):
+                ok, _ = self._raw_eligible(n)
+                if ok and n not in self.elig_since:
+                    self.elig_since[n] = time.time()
+                elif not ok and n in self.elig_since:
+                    del self.elig_since[n]
+                    self.abort_inflight(n)
+                elif not ok:
+                    self.abort_inflight(n)
+
+    def abort_inflight(self, name):
+        for c in list(self.conns.get(name, ())):
+            try:
+                if c.sock:
+                    c.sock.shutdown(2)
+                c.close()
+            except OSError:
+                pass
 
     # ---- config for nodes (profiles come from the hub config, editable there) ----
     def profiles(self):
@@ -139,7 +231,9 @@ class Site:
             j["status"] = "sent"
         return {"ok": True, "approved": v["status"] == "approved", "install": bool(self.meta["install"].get(name) or self.meta.get("install_all")),
                 "config": self.config_for(vram), "jobs": [{k: j[k] for k in ("id", "type", "args")} for j in jobs],
-                "gizmo_user_yield": bool(self.setting("yield_on_gizmo_user", True)), "customer_active": bool(self.gizmo_users.get(name))}
+                "eligible": self.eligibility(name)[0], "customer_active": not self.eligibility(name)[0],
+                "settings": {"gpu_check": bool(self.setting("gpu_check", False)),
+                             "minutes": float(self.setting("minutes", 15))}}
 
     def add_job(self, node: str, typ: str, args=None, by="api") -> dict:
         if typ not in ("restart_services", "collect_logs", "diagnostic", "sync_models", "update_agent", "remove"):
@@ -160,7 +254,14 @@ class Site:
         return time.time() - p.get("ts", 0) < ONLINE_S
 
     def effective_yield(self, name, p) -> bool:
-        return bool(p.get("yielded")) or (bool(self.setting("yield_on_gizmo_user", True)) and bool(self.gizmo_users.get(name)))
+        return bool(p.get("yielded")) or not self.eligibility(name)[0]
+
+    def _gizmo_view(self, n):
+        g = self._gz(n)
+        if not g:
+            return None
+        return {"locked": g.get("locked"), "session": g.get("session"), "user": g.get("session_user"), "known": g.get("known"), "state": g.get("state"),
+                "off": g.get("off"), "fields": g.get("fields")}
 
     def pc_list(self) -> list:
         nodes = self.fst._read().get("nodes", {})
@@ -171,18 +272,30 @@ class Site:
             p = self.pcs.get(n, {})
             out.append({"name": n, "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
                         "installed": bool(self.meta["install"].get(n) or self.meta.get("install_all")), "yielded": self.effective_yield(n, p) if p else None,
-                        "yield_reason": p.get("yield_reason"), "yield_until": p.get("yield_until"), "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
+                        "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
+                        "gizmo": self._gizmo_view(n), "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
                         "boot_id": int((p.get("ts", 0) - (p.get("uptime_s") or 0)) // 30) if p.get("uptime_s") else None,
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
+    NODE_FIELDS = ("ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
+
+    def _node_extra(self, n) -> dict:
+        """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
+        row = next((r for r in self.pc_list() if r["name"] == n), {})
+        out = {k: row.get(k) for k in self.NODE_FIELDS}
+        g = row.get("gizmo") or {}
+        out.update(locked=g.get("locked"), session_user=g.get("user"), customer_active=bool(g.get("session")))
+        out.update(self.row_extra.get(n, {}))
+        return out
+
     def state_frame(self) -> dict:
         gp, models, slots, nodes, ygl = [], {}, 0, [], 0
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
-            nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")})
+            nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")} | self._node_extra(n))
             if not (on and p.get("ollama_ok", True)):
                 continue
             if y:
@@ -193,7 +306,7 @@ class Site:
                 gp.append({**g, "name": f"{n}: {g.get('name')}", "index": len(gp)})
             for m in p.get("models", []):
                 models[m["name"]] = m
-        return {"gpus": gp, "models": list(models.values()), "slots": max(slots, 0), "yielded": slots == 0, "yield_reason": "no PC without user activity" if slots == 0 else None,
+        return {"gpus": gp, "models": list(models.values()), "slots": max(slots, 0), "yielded": slots == 0, "yield_reason": "no PC is locked and free in Gizmo" if slots == 0 else None,
                 "nodes": nodes, "version": fc.current_release().get("version")}
 
     # ---- router ----
@@ -246,6 +359,7 @@ class Site:
                 p["inflight"] += 1
             try:
                 conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=300)
+                self.conns.setdefault(n, set()).add(conn)
                 hdr = {k: v for k, v in headers.items() if k.lower() in ("content-type", "accept")}
                 hdr["X-Fleet-Token"] = tok
                 conn.request(method, path, body=body or None, headers=hdr)
@@ -254,6 +368,7 @@ class Site:
                     raise ConnectionError(f"PC answered {r.status}")
             except Exception as e:
                 with self.lock:
+                    self.conns.get(n, set()).discard(conn)
                     p["inflight"] -= 1
                     p["fails"] = p.get("fails", 0) + 1
                     if p["fails"] >= 3:
@@ -261,7 +376,7 @@ class Site:
                 log.warning("route %s via %s failed: %s", path, n, e)
                 continue
 
-            def gen(r=r, conn=conn, p=p):
+            def gen(r=r, conn=conn, p=p, n=n):
                 try:
                     while True:
                         c = r.read(4096)
@@ -272,6 +387,7 @@ class Site:
                 finally:
                     with self.lock:
                         p["inflight"] -= 1
+                        self.conns.get(n, set()).discard(conn)
                     conn.close()
             return r.status, {k: v for k, v in r.getheaders() if k.lower() in ("content-type",)}, gen()
         retry = "3" if model and any(self.online(p) for p in self.pcs.values()) else "10"

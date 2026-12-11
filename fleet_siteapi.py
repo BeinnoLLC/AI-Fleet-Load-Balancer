@@ -34,6 +34,22 @@ def _tcp(ip, port, t=0.6):
         return False
 
 
+SETTING_KEYS = {"require_gizmo": bool, "settle_s": (0, 3600), "gpu_check": bool, "minutes": (1, 240), "ctx": (512, 131072), "gizmo_stale_s": (5, 600)}
+
+
+def _check_settings(body: dict):
+    for k, v in body.items():
+        rule = SETTING_KEYS.get(k)
+        if rule is None:
+            continue
+        if rule is bool:
+            if not isinstance(v, bool):
+                return f"{k} must be true/false"
+        elif isinstance(v, bool) or not isinstance(v, (int, float)) or not rule[0] <= v <= rule[1]:
+            return f"{k} must be a number between {rule[0]} and {rule[1]}"
+    return None
+
+
 class Api:
     def __init__(self, site: fs_.Site, creds: fg.Creds, pc_range=("192.168.1.101", "192.168.1.111")):
         self.site, self.creds, self.pc_range = site, creds, pc_range
@@ -75,18 +91,21 @@ class Api:
             out.append({"ip": ip, "name": known.get(ip) or nm, "up": any(ports.values()), "ports": {PORTS[p]: v for p, v in ports.items()}, "enrolled": ip in known})
         return out
 
+    def refresh_gizmo(self):
+        """One poll of Gizmo host status (runs every 2 s from the service loop). Unreachable/unset => PCs not eligible."""
+        if not self.creds.get():
+            return self.site.gizmo_failed("credentials not set", configured=False)
+        try:
+            self.site.update_gizmo(self.gizmo().hosts())
+        except fg.GizmoError as e:
+            self.site.gizmo_failed(str(e)[:200])
+
     def pcs(self):
         rows = {p["name"]: p for p in self.site.pc_list()}
-        gz = []
-        try:
-            gz = self.gizmo().hosts()
-        except fg.GizmoError:
-            pass
-        for h in gz:
-            n = fs_.slug(h.get("name") or "")
-            self.site.gizmo_users[n] = bool(h.get("customer_active"))
+        for n, h in list(self.site.gizmo.items()):
             r = rows.setdefault(n, {"name": n, "ip": h.get("ip"), "status": "not-enrolled", "online": False, "installed": False})
-            r["gizmo"] = {"customer_active": h.get("customer_active"), "locked": h.get("locked")}
+            r["gizmo"] = {"locked": h.get("locked"), "session": h.get("session"), "user": h.get("session_user"), "known": h.get("known"),
+                          "state": h.get("state"), "off": h.get("off"), "fields": h.get("fields")}
         for r in rows.values():
             gzh = r.get("gizmo") or {}
             if r.get("installed") and not r.get("online") and r.get("ip"):
@@ -97,6 +116,8 @@ class Api:
             else:
                 r["power"] = "on" if r.get("online") else r.get("power")
                 r["needs_rerun"] = False
+        for r in rows.values():
+            self.site.row_extra[r["name"]] = {"power": r.get("power"), "needs_rerun": r.get("needs_rerun")}
         return sorted(rows.values(), key=lambda r: r.get("ip") or "")
 
     def rerun(self, name=None, all_=False):
@@ -193,8 +214,8 @@ const TOKEN="__TOKEN__";const H={'X-Fleet-Api':TOKEN,'Content-Type':'application
 async function api(m,p,b){const r=await fetch(p,{method:m,headers:H,body:b?JSON.stringify(b):undefined});return r.json()}
 async function act(p){const j=await api('POST',p,{});out.textContent=JSON.stringify(j,null,1);poll(j);load()}
 async function poll(j){const ids=(j.jobs||[]).concat(j.job?[j.job]:[]);for(const id of ids){for(let i=0;i<60;i++){const r=await api('GET','/v1/jobs/'+id);out.textContent=JSON.stringify(r,null,1);if(r.status=='done'||r.status=='failed')break;await new Promise(x=>setTimeout(x,2000))}}}
-async function load(){const r=await api('GET','/v1/pcs');t.innerHTML='<tr><th>PC<th>IP<th>State<th>GPU<th>Models<th>User<th>Last enroll / uptime<th>Actions</tr>'+r.pcs.map(p=>{const s=p.yielded?`<span class=warn>yielded</span> ${p.yield_reason||''}`:(p.online?'<span class=ok>online</span>':`<span class=bad>${p.status}</span>`);
-return `<tr><td>${p.name}<td>${p.ip||''}<td>${s}<td>${p.gpu||''} ${p.vram_gb||''}<td>${(p.models||[]).join(', ')}<td>${p.user||''}<td>${p.needs_rerun?'<b class=bad>needs re-run</b> ':''}${p.last_enroll_s_ago==null?'-':Math.round(p.last_enroll_s_ago/60)+' min ago'} / ${p.uptime_s==null?'-':Math.round(p.uptime_s/60)+' min'}<td>
+async function load(){const r=await api('GET','/v1/pcs');t.innerHTML='<tr><th>PC<th>IP<th>State / reason<th>Gizmo<th>GPU<th>Models<th>User<th>Last enroll / uptime<th>Actions</tr>'+r.pcs.map(p=>{const s=p.yielded?`<span class=warn>not eligible</span> ${p.yield_reason||''}`:(p.online?'<span class=ok>online</span>':`<span class=bad>${p.status}</span>`);
+return `<tr><td>${p.name}<td>${p.ip||''}<td>${s}<td>${p.gizmo?(p.gizmo.known?((p.gizmo.locked?'locked':'<b>unlocked</b>')+', '+(p.gizmo.session?('session '+(p.gizmo.user||'')):'no session')):'<span class=bad>unknown</span>'):'-'}<td>${p.gpu||''} ${p.vram_gb||''}<td>${(p.models||[]).join(', ')}<td>${p.user||''}<td>${p.needs_rerun?'<b class=bad>needs re-run</b> ':''}${p.last_enroll_s_ago==null?'-':Math.round(p.last_enroll_s_ago/60)+' min ago'} / ${p.uptime_s==null?'-':Math.round(p.uptime_s/60)+' min'}<td>
 <button onclick="act('/v1/pcs/${p.name}/preflight')">Preflight</button><button onclick="act('/v1/pcs/${p.name}/install')">Install</button><button onclick="act('/v1/pcs/${p.name}/update')">Update</button><button onclick="act('/v1/pcs/${p.name}/rerun')">Re-run now</button><button onclick="act('/v1/pcs/${p.name}/remove')">Remove</button><button onclick="act('/v1/pcs/${p.name}/logs')">Logs</button></tr>`}).join('')}
 load();setInterval(load,10000)</script>"""
 
@@ -298,8 +319,11 @@ def make_handler(api: Api, edge: Edge | None = None, lan=False):
                     return self._send(200, {"configured": bool(c), "url": (c or {}).get("url"), "hosts": len(hs or [])})
                 if p == ["v1", "settings"]:
                     if method == "PUT":
-                        s.meta["settings"].update({k: body[k] for k in ("yield_on_gizmo_user", "ctx") if k in body}); s.save_meta()
-                    return self._send(200, s.meta["settings"])
+                        bad = _check_settings(body)
+                        if bad:
+                            return self._send(400, {"error": bad})
+                        s.meta.setdefault("settings", {}).update({k: body[k] for k in SETTING_KEYS if k in body}); s.save_meta()
+                    return self._send(200, {k: s.setting(k) for k in SETTING_KEYS} | {"gizmo": {"configured": s.gizmo_configured, "error": s.gizmo_err, "age_s": round(time.time() - s.gizmo_ok_ts) if s.gizmo_ok_ts else None}})
             except fn.FleetError as e:
                 return self._send(e.code, {"error": str(e)})
             except fg.GizmoError as e:

@@ -83,7 +83,9 @@ class Agent:
         self.yielded = False
         self.yield_reason = None
         self.approved = False
-        self.gizmo_yield = False
+        self.gizmo_yield = False            # site says: not eligible (Gizmo session / unlocked / unknown / settling)
+        self.inflight: set = set()
+        self.inflight_lock = threading.Lock()
         self.stop = threading.Event()
         self.kbps = int(cfg.get("FLEET_COPY_KBPS", "0") or 0)    # 0 = unlimited; set on the VM via config for slow LANs
         self.booted = time.time()
@@ -93,7 +95,7 @@ class Agent:
         self.ystate = None
         try:
             import user_gpu
-            self.ystate = user_gpu.YieldState({"force_file": os.path.join(self.work, "force-yield"), "strict_session": True, "idle_s": int(cfg.get("FLEET_IDLE_S", "180")), **({"minutes": float(cfg["YIELD_MINUTES"])} if "YIELD_MINUTES" in cfg else {})})
+            self.ystate = user_gpu.YieldState({"force_file": os.path.join(self.work, "force-yield"), "forced_only": True, **({"minutes": float(cfg["YIELD_MINUTES"])} if "YIELD_MINUTES" in cfg else {})})
         except Exception as e:
             log(f"yield disabled: {e}")
 
@@ -129,7 +131,26 @@ class Agent:
         self.yielded, self.yield_reason, self.yield_until = bool(st["yielded"]), st.get("yield_reason"), st.get("yield_until")
         if ev in ("yield", "extend"):
             log(f"yield: {self.yield_reason}")
-            self.unload_all()
+            self.stop_work(self.yield_reason)
+
+    def abort_inflight(self):
+        """Cut every running proxied request now (the upstream socket closes, Ollama cancels the generation)."""
+        with self.inflight_lock:
+            conns = list(self.inflight)
+        for c in conns:
+            try:
+                if c.sock:
+                    c.sock.shutdown(2)
+                c.close()
+            except OSError:
+                pass
+        return len(conns)
+
+    def stop_work(self, why):
+        """Customer activity: abort in-flight AI work and unload the models right away."""
+        n = self.abort_inflight()
+        self.unload_all()
+        log(f"stopped for customer ({why}); aborted {n} request(s), models unloaded")
 
     def unload_all(self):
         try:
@@ -201,7 +222,7 @@ class Agent:
 
     # ---- loops ----
     def sync_loop(self):
-        interval = float(self.cfg.get("FLEET_SYNC_S", "10"))
+        interval = float(self.cfg.get("FLEET_SYNC_S", "3"))
         while not self.stop.is_set():
             try:
                 self.tick_yield()
@@ -210,9 +231,14 @@ class Agent:
                 if r.get("config"):
                     self.config = r["config"]
                 was = self.gizmo_yield
-                self.gizmo_yield = bool(r.get("customer_active")) and bool(r.get("gizmo_user_yield", True))
+                st = r.get("settings") or {}
+                if self.ystate:
+                    self.ystate.cfg["forced_only"] = not st.get("gpu_check", False)
+                    if "minutes" in st:
+                        self.ystate.cfg["minutes"] = float(st["minutes"])
+                self.gizmo_yield = (not r["eligible"]) if "eligible" in r else bool(r.get("customer_active"))
                 if self.gizmo_yield and not was:
-                    self.unload_all()
+                    self.stop_work("Gizmo: not eligible")
                 if r.get("install") is False and getattr(self, "was_installed", False):
                     self.removed = True
                     self.stop.set()
@@ -265,21 +291,31 @@ class Agent:
                 u = urllib.parse.urlparse(agent.ollama)
                 conn = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
                 try:
+                    with agent.inflight_lock:
+                        agent.inflight.add(conn)
                     conn.request(self.command, self.path, body=body or None, headers={"Content-Type": self.headers.get("Content-Type", "application/json")})
                     r = conn.getresponse()
                 except Exception:
+                    with agent.inflight_lock:
+                        agent.inflight.discard(conn)
                     self.send_response(502); self.send_header("Content-Length", "0"); self.end_headers(); return
                 self.send_response(r.status)
                 self.send_header("Content-Type", r.getheader("Content-Type", "application/json"))
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
-                while True:
-                    c = r.read(4096)
-                    if not c:
-                        break
-                    self.wfile.write(b"%x\r\n%s\r\n" % (len(c), c))
-                self.wfile.write(b"0\r\n\r\n")
-                conn.close()
+                try:
+                    while True:
+                        c = r.read(4096)
+                        if not c:
+                            break
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(c), c))
+                    self.wfile.write(b"0\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    with agent.inflight_lock:
+                        agent.inflight.discard(conn)
+                    conn.close()
 
             do_GET = do_POST = handle_any
 

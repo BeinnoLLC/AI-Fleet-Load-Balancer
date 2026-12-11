@@ -133,6 +133,15 @@ class SiteSim(unittest.TestCase):
         self.assertEqual(site.config_for(8)["models"], ["qwen2.5:3b", "qwen2.5:7b"])        # smallest first
         self.assertEqual(site.config_for(6)["models"], ["qwen2.5:3b"])                         # 6 GB card: 3B only
         self.assertFalse(any(fsite.FORBIDDEN.match(m) for m in site.needed_models()))
+        # eligibility = Gizmo says locked AND no session (settled); nothing else is consulted
+        site.meta["settings"]["settle_s"] = 0
+        def gz(locked=True, session=False, known=True, user=None):
+            site.update_gizmo([{"name": "pc-test", "ip": "127.0.0.1", "locked": locked, "session": session, "session_user": user, "known": known, "off": False,
+                                "out_of_order": False, "state": None, "fields": {}, "raw_status": {}}])
+        self.assertIsNone(site.pick("qwen2.5:3b"))                                           # no Gizmo data yet: fail closed
+        site.gizmo_failed("credentials not set", configured=False)
+        self.assertIn("fail closed", site.eligibility("pc-test")[1])
+        gz()
         # routed inference through router -> agent proxy -> fake ollama (token enforced, ctx clamped)
         self.wait(lambda: site.pick("qwen2.5:3b"))
         st, hdrs, it = site.handle("POST", "/api/chat", {"content-type": "application/json"}, json.dumps({"model": "qwen2.5:3b", "options": {"num_ctx": 131072}}).encode())
@@ -165,11 +174,31 @@ class SiteSim(unittest.TestCase):
         os.remove(os.path.join(a.work, "force-yield"))
         a.ystate.until = 0  # fast-forward the 15 min window
         self.wait(lambda: not a.yielded)
-        # Gizmo customer session = not eligible either
-        self.wait(lambda: site.pick("qwen2.5:3b"))
-        site.gizmo_users["pc-test"] = True
-        self.assertIsNone(site.pick("qwen2.5:3b"))
-        site.gizmo_users["pc-test"] = False
+        # Gizmo rules: session, unlocked, unknown, unreachable -> not eligible; settle delay after becoming eligible
+        gz(); self.wait(lambda: site.pick("qwen2.5:3b"))
+        gz(locked=False, session=False); self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("not locked", site.eligibility("pc-test")[1])
+        gz(locked=True, session=True, user="bob"); self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("bob", site.eligibility("pc-test")[1])
+        pc = [p for p in site.pc_list() if p["name"] == "pc-test"][0]
+        self.assertTrue(pc["yielded"]); self.assertIn("Gizmo session", pc["yield_reason"]); self.assertEqual(pc["gizmo"]["user"], "bob")
+        self.wait(lambda: a.gizmo_yield)                                                      # the PC itself stops too (unload + abort)
+        gz(known=False); self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("unknown", site.eligibility("pc-test")[1])
+        site.meta["settings"]["settle_s"] = 1
+        gz(); self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("settling", site.eligibility("pc-test")[1])
+        time.sleep(1.2); self.assertEqual(site.pick("qwen2.5:3b"), "pc-test")
+        site.gizmo_ok_ts -= 60                                                                # Gizmo went silent
+        self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("unreachable", site.eligibility("pc-test")[1])
+        site.meta["settings"]["settle_s"] = 0; gz(); self.wait(lambda: not a.gizmo_yield)
+        nd = [x for x in site.state_frame()["nodes"] if x["name"] == "pc-test"][0]
+        for k in ("ip", "gpu", "models", "yielded", "yield_reason", "locked", "session_user", "customer_active", "agent", "last_enroll_s_ago"):
+            self.assertIn(k, nd)
+        self.assertNotIn("token", json.dumps(nd).lower())
+        # an in-flight request is cut the moment the PC stops being eligible
+        import http.client as hc
+        c = hc.HTTPConnection("127.0.0.1", 1); site.conns.setdefault("pc-test", set()).add(c)
+        closed = []
+        c.close = lambda: closed.append(1)
+        gz(locked=True, session=True); self.assertTrue(closed)
+        gz()
         # jobs: diagnostic, logs, remove
         j = site.add_job("pc-test", "diagnostic")
         self.wait(lambda: site.jobs[j["id"]]["status"] == "done")
@@ -200,7 +229,7 @@ class FakeGizmo(BaseHTTPRequestHandler):
         if p == "/api/v3/tasks": return self._j({"result": {"data": self.tasks}})
         if p == "/api/v3/clienttasks": return self._j({"result": self.ctasks})
         if p == "/api/v3/hosts": return self._j({"result": [{"id": 1, "name": "PC1", "ipAddress": "192.168.1.101"}, {"id": 2, "name": "PC2", "ipAddress": "192.168.1.102"}]})
-        if p == "/api/v3/hosts/status": return self._j({"result": [{"hostId": 1, "currentUserId": 0}, {"hostId": 2, "currentUserId": 77}]})
+        if p == "/api/v3/hosts/status": return self._j({"result": [{"hostId": 1, "isLocked": True, "currentUserId": 0}, {"hostId": 2, "isLocked": False, "currentUserId": 77}]})
         self._j({}, 404)
     def do_POST(self):
         b = self._body()
@@ -237,7 +266,7 @@ class GizmoAndCreds(unittest.TestCase):
         cands = g.exec_candidates()
         self.assertEqual([c["path"] for c in cands], ["/api/v3/hosts/{id}/execute"])
         hs = g.hosts()
-        self.assertEqual([(h["name"], h["customer_active"]) for h in hs], [("PC1", False), ("PC2", True)])
+        self.assertEqual([(h["name"], h["locked"], h["session"], h["known"]) for h in hs], [("PC1", True, False, True), ("PC2", False, True, True)])
         srv.shutdown()
 
     def test_creds_encrypted_at_rest(self):
