@@ -259,6 +259,16 @@ class E2E(unittest.TestCase):
         code, hb = fc.heartbeat_once(cfg, node)
         self.assertEqual(code, 200)
         self.assertEqual(hb["latest"]["version"], m1["version"])
+        q = self.st.queue_command("site-vm", "diagnostics")                      # signed remote command rides the heartbeat reply
+        hb2 = fc.heartbeat_once(cfg, node)[1]
+        self.assertEqual([c["id"] for c in hb2["commands"]], [q["id"]])
+        import fleet_remote as fr
+        self.assertTrue(fr.verify_command(hb2["commands"][0], pub, "site-vm")[0])
+        self.assertEqual(fc.http_json("POST", self.url + "/fleet/command_result", {"id": q["id"], "ok": True, "result": {"x": 1}}, token=node["token"], cfg=cfg)[0], 200)
+        self.assertEqual(fc.http_json("POST", self.url + "/fleet/command_result", {"id": "f" * 24, "ok": True}, token=node["token"], cfg=cfg)[0], 404)
+        self.assertEqual(fc.http_json("POST", self.url + "/fleet/command_result", {"id": q["id"]}, token="fnt-bad", cfg=cfg)[0], 401)
+        self.assertEqual(self.st.commands(cid=q["id"])[0]["status"], "done")
+        self.assertEqual(fc.heartbeat_once(cfg, node)[1]["commands"], [])
         sites = fc.http_json("GET", self.url + "/fleet/sites", cfg=cfg)[1]["sites"]
         self.assertTrue(sites[0]["online"])
         self.assertNotIn("token", json.dumps(sites))

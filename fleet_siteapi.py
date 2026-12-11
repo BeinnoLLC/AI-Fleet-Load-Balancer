@@ -7,6 +7,7 @@ Host (FLEET_API_HOSTS); mutating calls also need the X-Fleet-Api token, which on
 """
 from __future__ import annotations
 
+import hmac
 import ipaddress
 import json
 import os
@@ -78,7 +79,7 @@ class Api:
     def _token(self):
         p = os.environ.get("FLEET_API_TOKEN_FILE") or os.path.join(os.path.dirname(fp.CONF_FILE), "api.token")
         if not os.path.exists(p):
-            fp.write_private(p, fn.secrets.token_urlsafe(24))
+            fp.write_private(p, fn.secrets.token_urlsafe(32))
             try:
                 import grp
                 os.chown(p, 0, grp.getgrnam("fleet").gr_gid); os.chmod(p, 0o640)
@@ -360,7 +361,7 @@ def make_handler(api: Api, edge: Edge | None = None, lan=False):
             u = urllib.parse.urlparse(self.path)
             if method == "GET" and u.path in ("/ui", "/"):
                 return self._send(200, UI.replace("__TOKEN__", api.token), "text/html; charset=utf-8")
-            if self.headers.get("X-Fleet-Api") != api.token:
+            if not hmac.compare_digest((self.headers.get("X-Fleet-Api") or "").encode(), api.token.encode()):
                 return self._send(401, {"error": "bad or missing X-Fleet-Api token"})
             body = {}
             if method in ("POST", "PUT"):

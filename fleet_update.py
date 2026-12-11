@@ -26,7 +26,7 @@ import fleet_sign as fs
 CHANNELS = {
     "site-controller": [
         "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_update.py", "fleetctl.py", "VERSION",
-        "fleet_node.py", "fleet_site.py", "fleet_siteapi.py", "fleet_access.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
+        "fleet_node.py", "fleet_remote.py", "fleet_site.py", "fleet_siteapi.py", "fleet_access.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
         "fleet_nodeagent.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
         "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service", "fleet-pkg/phase2/SWARM-TAB.md",
     ],
@@ -149,7 +149,7 @@ def run_postinstall() -> None:
             fc.log(f"postinstall failed: {e}")
 
 
-def ensure_site_unit() -> bool:
+def ensure_site_unit(sandboxed: bool = False) -> bool:
     """Self-heal: the first update that ships postinstall.py is swapped in by the OLD updater, which never runs it.
     Root only. Runs postinstall when the site unit is missing or differs from the one in the current release."""
     try:
@@ -165,7 +165,12 @@ def ensure_site_unit() -> bool:
         stale = not os.path.exists(dst) or open(dst).read() != open(src).read() or want != have
         if stale:
             fc.log("site unit missing or stale: running postinstall")
-            run_postinstall()
+            if sandboxed:   # the heartbeat unit cannot write /etc/systemd: run it as a transient root unit
+                import subprocess
+                subprocess.run(["systemd-run", "--collect", "--no-block", "--quiet", f"--unit=openjev-postinstall-{int(time.time())}", sys.executable, os.path.join(cur, "postinstall.py")],
+                               capture_output=True, timeout=20)
+            else:
+                run_postinstall()
         return stale
     except Exception as e:
         fc.log(f"ensure_site_unit failed: {e}")

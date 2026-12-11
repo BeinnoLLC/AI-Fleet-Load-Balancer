@@ -197,14 +197,16 @@ def heartbeat_loop(cfg: dict) -> None:
     interval = max(10.0, float(cfg.get("FLEET_HEARTBEAT_S", "45")))
     hb_file = os.path.join(fp.DATA_DIR, "heartbeat.json")
     last_heal = 0.0
+    fast, fast_until = False, 0.0
     while True:
         ok, err = False, ""
+        fast = False
         if cfg.get("FLEET_ROLE", "site-controller") == "site-controller" and time.time() - last_heal > 300 and not os.environ.get("FLEET_NO_POSTINSTALL"):   # runs as root: make sure the site unit exists
             last_heal = time.time()
             try:
                 import fleet_update
-                fleet_update.ensure_site_unit()
-                fp.sync_token_copies(cfg)    # keeps /etc/openjev/api.token.swarm in step (conf line FLEET_API_TOKEN_READERS)
+                fleet_update.ensure_site_unit(sandboxed=True)
+                fp.sync_token_copies()    # keeps /etc/openjev/api.token.swarm in step (conf line FLEET_API_TOKEN_READERS)
             except Exception as e:
                 log(f"self-heal: {e}")
         try:
@@ -212,6 +214,15 @@ def heartbeat_loop(cfg: dict) -> None:
             code, resp = heartbeat_once(cfg, node)
             ok = code == 200
             err = "" if ok else f"hub {code} {resp.get('error', '')}"
+            if ok and cfg.get("FLEET_ROLE", "site-controller") == "site-controller":
+                try:   # signed remote commands from the hub (fleet_remote.py); results go back on their own endpoint
+                    import fleet_remote
+                    if resp.get("commands") and fleet_remote.dispatch(cfg, node, resp["commands"]):
+                        fast_until = time.time() + 120
+                    left = fleet_remote.report_results(cfg, node, lambda path, body: http_json("POST", hub_url(cfg, node) + path, body, token=node["token"], cfg=cfg)[0])
+                    fast = left > 0 and time.time() < fast_until   # poll quickly only right after a command arrived
+                except Exception as e:
+                    log(f"remote commands: {e}")
             if ok and resp.get("config") is not None:   # hub-managed settings (model profiles ...) for the site service
                 st = load_state()
                 if st.get("upstream_config") != resp["config"]:
@@ -229,4 +240,4 @@ def heartbeat_loop(cfg: dict) -> None:
             pass
         if not ok:
             log(f"heartbeat failed: {err}")
-        time.sleep(interval)
+        time.sleep(3 if fast else interval)

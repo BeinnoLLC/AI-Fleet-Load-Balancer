@@ -223,6 +223,10 @@ def cmd_hub(a) -> int:
             sys.exit("--main-key must be a PUBLIC ssh key file")
         fp.write_private(os.path.join(d, "main-key.pub"), key + "\n")
         out({"staged": d})
+    elif act == "site-cmd":
+        return _site_cmd(st, a)
+    elif act == "site-cmds":
+        out(st.commands(a.node, a.id, a.n))
     elif act == "config":
         if a.kv:
             vals = {}
@@ -233,6 +237,64 @@ def cmd_hub(a) -> int:
         else:
             out(st.config())
     return 0
+
+
+def _parse_scalar(v: str):
+    if v.lower() in ("true", "false"):
+        return v.lower() == "true"
+    try:
+        return int(v)
+    except ValueError:
+        try:
+            return float(v)
+        except ValueError:
+            return v
+
+
+def _site_cmd(st, a) -> int:
+    """fleetctl hub site-cmd NODE OP [ARGS...]: queue a signed command and (by default) wait for the result."""
+    op = a.op.replace("-", "_")
+    toks = list(a.args)
+    args: dict = {}
+    if op == "set_env":
+        args = {"set": {}, "unset": []}
+        for t in toks:
+            if "=" not in t:
+                raise SystemExit("set-env takes KEY=VALUE (set) and unset=KEY1,KEY2 (remove)")
+            k, v = t.split("=", 1)
+            if k == "unset":
+                args["unset"] += [x for x in v.split(",") if x]
+            else:
+                args["set"][k] = v
+    elif op == "site_settings":
+        args = {"values": {k: _parse_scalar(v) for k, v in (t.split("=", 1) for t in toks)}}
+    elif op == "restart":
+        args = {"service": toks[0] if toks else ""}
+    elif op == "nfs_mount":
+        args = dict(t.split("=", 1) for t in toks)
+    elif toks:
+        raise SystemExit(f"{op} takes no arguments")
+    try:
+        q = st.queue_command(a.node, op, args, _ttl(a.ttl), by="fleetctl")
+    except Exception as e:
+        sys.exit(f"refused: {e}")
+    out({"queued": q, "note": "delivered on the site's next heartbeat (about 45 s), result via: fleetctl hub site-cmds --id " + q["id"]})
+    if a.no_wait:
+        return 0
+    end = time.time() + a.wait
+    while time.time() < end:
+        time.sleep(3)
+        r = st.commands(cid=q["id"])
+        if r and r[0]["status"] in ("done", "failed"):
+            out(r[0])
+            return 0 if r[0]["status"] == "done" else 1
+    print("no result yet; check later with: fleetctl hub site-cmds --id " + q["id"], file=sys.stderr)
+    return 3
+
+
+def cmd_remote_exec(a) -> int:
+    import fleet_remote
+    return fleet_remote.execute(a.id)
 
 
 def cmd_gate(a) -> int:
@@ -260,6 +322,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.set_defaults(fn=cmd_update)
     s.add_parser("rollback").set_defaults(fn=cmd_rollback)
     s.add_parser("restart").set_defaults(fn=cmd_restart)
+    rx = s.add_parser("remote-exec", help="(internal) run one verified hub command; started by the heartbeat via systemd-run"); rx.add_argument("id"); rx.set_defaults(fn=cmd_remote_exec)
     lg = s.add_parser("logs"); lg.add_argument("-n", type=int, default=100); lg.set_defaults(fn=cmd_logs)
     s.add_parser("selfcheck").set_defaults(fn=cmd_selfcheck)
     s.add_parser("run-heartbeat", help="service entry point (systemd)").set_defaults(fn=cmd_run_heartbeat)
@@ -282,6 +345,10 @@ def build_parser() -> argparse.ArgumentParser:
     bs = hs.add_parser("bootstrap"); bs.add_argument("--zip", default="~/.hermes/backups/ollama-20261211/site-controller-phase1.zip"); bs.add_argument("--main-key", default="~/.ssh/id_fleet.pub")
     au = hs.add_parser("audit"); au.add_argument("-n", type=int, default=50)
     cf = hs.add_parser("config"); cf.add_argument("kv", nargs="*")
+    sc = hs.add_parser("site-cmd", help="signed remote operation on a site controller (see fleet_remote.py)")
+    sc.add_argument("node"); sc.add_argument("op"); sc.add_argument("args", nargs="*")
+    sc.add_argument("--ttl", default="10m"); sc.add_argument("--wait", type=int, default=120, help="seconds to wait for the result"); sc.add_argument("--no-wait", action="store_true")
+    sl = hs.add_parser("site-cmds", help="list queued/finished site commands and their results"); sl.add_argument("--node"); sl.add_argument("--id"); sl.add_argument("-n", type=int, default=20)
     return p
 
 

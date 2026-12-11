@@ -23,6 +23,7 @@ import time
 import fleet_sign as fs
 import fleet_update as fu
 import fleet_platform as fp
+import fleet_remote as fr
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 ONLINE_S = 150.0
@@ -279,6 +280,69 @@ class FleetState:
         p = os.path.join(self.rel_dir(channel), version + ".zip")
         return p if os.path.isfile(p) else None
 
+    # ---- remote control of site controllers: signed, allowlisted commands (see fleet_remote.py) ----
+    def queue_command(self, node: str, op: str, args: dict | None = None, ttl_s: int = 600, by: str = "admin") -> dict:
+        v = self._read()["nodes"].get(node)
+        if not v or v.get("status") != "approved":
+            raise FleetError("unknown or unapproved node", 404)
+        try:
+            c = fr.make_command(self._seed(), node, op, args or {}, ttl_s, fr.nfs_allowed())
+        except ValueError as e:
+            raise FleetError(str(e), 400)
+
+        def f(d):
+            cm = d.setdefault("commands", {})
+            cm[c["id"]] = {"cmd": c, "status": "queued", "queued": time.time(), "by": by}
+            for k in sorted(cm, key=lambda x: cm[x]["queued"])[:-200]:   # keep the last 200
+                del cm[k]
+        self._mutate(f)
+        self.audit("site_cmd_queued", id=c["id"], node=node, op=op, args=c["args"], exp=c["exp"], by=by)
+        return {"id": c["id"], "node": node, "op": op, "args": c["args"], "expires": c["exp"]}
+
+    def pending_commands(self, node: str) -> list:
+        now = time.time()
+        out, ids = [], []
+        for cid, rec in (self._read().get("commands") or {}).items():
+            c = rec["cmd"]
+            if c["node"] == node and rec["status"] in ("queued", "delivered") and c["exp"] > now:
+                out.append(c)
+                if rec["status"] == "queued":
+                    ids.append(cid)
+        if ids:
+            def f(d):
+                for cid in ids:
+                    d["commands"][cid]["status"], d["commands"][cid]["delivered"] = "delivered", time.time()
+            self._mutate(f)
+            for cid in ids:
+                self.audit("site_cmd_delivered", id=cid, node=node)
+        return out
+
+    def command_result(self, node: str, body: dict) -> bool:
+        cid = str(body.get("id", ""))
+        rec = (self._read().get("commands") or {}).get(cid)
+        if not rec or rec["cmd"]["node"] != node:
+            return False
+        res = {k: body.get(k) for k in ("ok", "result", "error", "op", "ts")}
+        if len(json.dumps(res)) > 150000:
+            res = {"ok": body.get("ok"), "error": "result too large", "truncated": True}
+
+        def f(d):
+            d["commands"][cid].update(status="done" if body.get("ok") else "failed", result=res, finished=time.time())
+        self._mutate(f)
+        self.audit("site_cmd_result", id=cid, node=node, ok=bool(body.get("ok")), error=str(body.get("error") or "")[:200])
+        return True
+
+    def commands(self, node: str | None = None, cid: str | None = None, n: int = 20) -> list:
+        rows = []
+        for k, rec in (self._read().get("commands") or {}).items():
+            if (node and rec["cmd"]["node"] != node) or (cid and k != cid):
+                continue
+            exp = rec["cmd"]["exp"]
+            st = "expired" if rec["status"] in ("queued", "delivered") and exp < time.time() else rec["status"]
+            rows.append({"id": k, "node": rec["cmd"]["node"], "op": rec["cmd"]["op"], "args": rec["cmd"]["args"], "status": st, "queued": rec["queued"],
+                         "delivered": rec.get("delivered"), "finished": rec.get("finished"), "result": rec.get("result")})
+        return sorted(rows, key=lambda r: r["queued"])[-n:]
+
     # ---- admin dispatch (HTTP /fleet/admin/call and fleetctl hub ...) ----
     def admin_call(self, op: str, **a):
         ops = {
@@ -292,11 +356,13 @@ class FleetState:
             "token_revoke": lambda: self.revoke_join_token(a["id"]),
             "set_config": lambda: self.set_config(**a.get("values", {})),
             "audit_tail": lambda: self.audit_tail(int(a.get("n", 50))),
+            "site_cmd": lambda: self.queue_command(a["node"], a["op"], a.get("args"), int(a.get("ttl_s", 600)), by="admin-api"),
+            "site_cmds": lambda: self.commands(a.get("node"), a.get("id"), int(a.get("n", 20))),
         }
         if op not in ops:
             raise FleetError(f"unknown op {op}")
         res = ops[op]()
-        if op not in ("status", "nodes", "token_list", "audit_tail"):
+        if op not in ("status", "nodes", "token_list", "audit_tail", "site_cmds"):
             self.audit("admin_call", op=op, args={k: v for k, v in a.items() if k != "token"})
         return res
 
@@ -403,7 +469,18 @@ def mount(app, static_names_fn=lambda: (), state=None):
             return err("bad request", 400)
         m = fst.manifest(v.get("channel", "site-controller"))
         return {"ok": True, "status": v["status"], "server_time": time.time(), "config": fst.config(),
-                "latest": {"version": m["version"], "build": m["build"]} if m else None}
+                "latest": {"version": m["version"], "build": m["build"]} if m else None, "commands": fst.pending_commands(n)}
+
+    @app.post("/fleet/command_result")
+    async def f_cmd_result(req: Request):
+        n, v = fst.node_by_token(bearer(req))
+        if not n or v["status"] != "approved":
+            return err("unknown token", 401)
+        try:
+            ok = fst.command_result(n, await req.json())
+        except Exception:
+            return err("bad request", 400)
+        return {"ok": True} if ok else err("unknown command", 404)
 
     @app.get("/fleet/release/latest")
     async def f_latest(req: Request, channel: str = "site-controller"):
