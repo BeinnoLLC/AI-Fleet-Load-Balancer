@@ -1593,7 +1593,15 @@ def _build_app() -> FastAPI:
             # A peer FRONT (:11434) pins num_ctx itself (same code), so only raw-Ollama
             # peers (:11435, e.g. sonic) need this local pin. Pinning everything local
             # was keeping every Hermes /v1 call (they all carry num_ctx) on the 16 GB GPU.
-            if (target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
+            _big = False
+            try:  # models the local GPU cannot hold (max_model_gb) must never be pinned back to this host
+                _g = state.get("gpu")
+                _sz = (_g.model_sizes.get(model) or _g.model_sizes.get(f"{model}:latest")) if (_g and model) else None
+                _cap = float((_host_cfg_for(UPSTREAM) or {}).get("max_model_gb") or 0)
+                _big = bool(_sz and _cap and _sz > _cap)
+            except Exception:
+                _big = False
+            if (not _big and target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
                     and path.startswith("/v1/") and isinstance(opts, dict)
                     and isinstance(opts.get("num_ctx"), int) and opts["num_ctx"] > 4096 and not _read_lease()):
                 events.log("routing", chosen_upstream="local", model=model,
