@@ -18,8 +18,7 @@ deepseek-r1:14b
 devstral-small-2:latest
 ministral-3:latest
 nemotron-3.5-lightning:latest
-ornith:latest
-ornith-1.5:9b
+qwen3.8:27b
 
 # openjev:latest is the SystemOne facade alias (0 B sidecar entry): hosts
 # register it at boot; the fleet never pulls it. clef/clef-flash stay in the
@@ -40,3 +39,16 @@ nomic-embed-text:latest
 # --- decision / SystemOne (Jev-style; /v1/systemone) ---
 clef:latest
 clef-flash:latest
+
+# --- added 2026-12-07 (fit the .11 16 GB GPU; .12 Ollama is masked since 2026-12-05) ---
+gemma4:12b
+qwen3-vl:8b
+tev1:4b
+lfm3:1.7b
+north-mini-code-1.0:latest
+embeddinggemma-2:270m
+qwen3-embedding:0.6b
+
+# --- added 2026-12-11 (model review; GGUF q4_K_M tags only: nvfp4/mlx tags are MLX-only and refused on Linux) ---
+lfm2.5:8b
+mimo-v2.6:9b
