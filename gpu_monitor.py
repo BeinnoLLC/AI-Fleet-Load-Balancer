@@ -258,6 +258,7 @@ class FleetMonitor:
         # ample. Override with FLEET_MAX_REQ_SECONDS if a site needs longer.
         self.max_req_seconds = float(os.environ.get("FLEET_MAX_REQ_SECONDS", "120"))
         self.upstream_url = upstream_url  # local Ollama, for self-models in routing
+        self.local_yield_fn = None  # set by the front: () -> {"yielded":..,"yield_until":..,"yield_reason":..}
         # Smart routing: per-host performance history (1 h rolling window) and a
         # model-size registry. tok_s = measured generation speed from proxied
         # completions; fb_ms = first-byte link latency per host. Feeds
@@ -370,7 +371,8 @@ class FleetMonitor:
                     except Exception:
                         models = None
                 self.state[name] = {"url": url, "gpus": gpus, "ts": time.time(),
-                                     "reachable": True, "is_self": True, "models": models}
+                                     "reachable": True, "is_self": True, "models": models,
+                                     **(self.local_yield_fn() if self.local_yield_fn else {})}
                 for m in (models or []):
                     try:
                         if m.get("name") and m.get("size"):
@@ -384,7 +386,9 @@ class FleetMonitor:
                 # A peer whose GPU is leased for a render serves no LLM traffic: never route to it.
                 self.state[name] = {"url": url, "gpus": data.get("gpus", []), "leased": bool(data.get("leased")),
                                     "ts": time.time(), "reachable": True, "is_self": False,
-                                    "models": data.get("models")}
+                                    "models": data.get("models"),
+                                    "yielded": bool(data.get("yielded")), "yield_until": data.get("yield_until"),
+                                    "yield_reason": data.get("yield_reason")}
                 for m in (data.get("models") or []):
                     try:
                         if m.get("name") and m.get("size"):
@@ -430,7 +434,8 @@ class FleetMonitor:
                 del self.state[stale_name]
         self._record_history()
 
-    def ingest_sample(self, name: str, gpus: list[dict], models: Optional[list] = None) -> bool:
+    def ingest_sample(self, name: str, gpus: list[dict], models: Optional[list] = None,
+                      yielded: Optional[dict] = None) -> bool:
         """Accept a pushed sample from a push-mode remote agent (out-of-LAN host).
 
         Mirrors what _poll_once does for pull hosts: update state so routing,
@@ -444,7 +449,9 @@ class FleetMonitor:
             return False
         self.state[name] = {"url": entry.get("url"), "gpus": gpus if isinstance(gpus, list) else [],
                             "ts": time.time(), "reachable": True, "is_self": False,
-                            "mode": "push", "models": models if isinstance(models, list) else None}
+                            "mode": "push", "models": models if isinstance(models, list) else None,
+                            **({"yielded": bool(yielded.get("yielded")), "yield_until": yielded.get("yield_until"),
+                                "yield_reason": yielded.get("yield_reason")} if isinstance(yielded, dict) else {})}
         if isinstance(models, list):
             for m in models:
                 try:
@@ -462,6 +469,8 @@ class FleetMonitor:
         """Full table for the dashboard / /gpu/fleet endpoint."""
         out = []
         for name, entry in sorted(self.state.items()):
+            if entry.get("is_self") and self.local_yield_fn:
+                entry = {**entry, **self.local_yield_fn()}  # live, not up to one poll stale
             fresh = self._fresh(entry)
             score = _score(entry.get("gpus", [])) if fresh else None
             out.append({
@@ -475,6 +484,9 @@ class FleetMonitor:
                 "score": score,
                 "leased": entry.get("leased", False),
                 "models": entry.get("models"),
+                "yielded": bool(entry.get("yielded")) and (entry.get("yield_until") or 0) > time.time(),
+                "yield_until": entry.get("yield_until"),
+                "yield_reason": entry.get("yield_reason"),
             })
         return out
 
@@ -666,7 +678,8 @@ class FleetMonitor:
                       and h["score"]["capacity"] > 0
                       and h.get("name") not in no_route
                       and not (exclude_self and h.get("is_self"))
-                      and not h.get("leased")]
+                      and not h.get("leased")
+                      and not h.get("yielded")]  # a human is using this host's GPU: stay off it
         if exclude_urls:
             # failover retry: never hand the job back to a host that just failed it
             candidates = [h for h in candidates if (h.get("url") or "").rstrip("/") not in exclude_urls]

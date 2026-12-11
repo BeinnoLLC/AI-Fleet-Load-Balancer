@@ -342,7 +342,7 @@ def _warm_host(model, hosts, counts, affinity, now):
         affinity.pop(model, None)
         return None
     host = next((h for h in hosts if h.get("url") == hit["url"]), None)
-    if not host or not host.get("online") or host.get("leased"):
+    if not host or not host.get("online") or host.get("leased") or host.get("yielded"):
         affinity.pop(model, None)
         return None
     # Never let the warm hint pin the strong self-host: once the local GPU
@@ -351,7 +351,7 @@ def _warm_host(model, hosts, counts, affinity, now):
     # weak-first directive. A peer that declares the model must get the job.
     if host.get("is_self"):
         for h in hosts:
-            if h.get("is_self") or not h.get("online") or h.get("leased"):
+            if h.get("is_self") or not h.get("online") or h.get("leased") or h.get("yielded"):
                 continue
             names = {(m.get("name") if isinstance(m, dict) else m) for m in (h.get("models") or [])}
             if model in names or f"{model}:latest" in names:
@@ -404,6 +404,7 @@ def _build_app() -> FastAPI:
                                          poll_interval=GPU_POLL_INTERVAL, stale_after=GPU_STALE_AFTER,
                                          upstream_url=UPSTREAM)
             await state["gpu"].start(state["client"])
+            _start_yield_watcher()
         else:
             state["gpu"] = None
 
@@ -413,6 +414,66 @@ def _build_app() -> FastAPI:
             await state["gpu"].stop()
         await state["client"].aclose()
         events.close()
+
+    # ------------------------------------------------------------ yield to the human user
+    def _self_yield_cfg() -> dict | None:
+        gpu = state.get("gpu")
+        if gpu is None:
+            return None
+        for h in gpu.hosts.load():
+            try:
+                if gpu._is_self(h):
+                    return h.get("user_yield") or {}
+            except Exception:
+                continue
+        return {}
+
+    def _yield_status() -> dict:
+        w = state.get("yield")
+        return w.status() if w else {"yielded": False, "yield_until": None, "yield_reason": None,
+                                     "user_yield_enabled": False}
+
+    async def _unload_local_models(why: str) -> None:
+        """keep_alive 0 for everything resident: in-flight requests finish first (Ollama defers the unload)."""
+        try:
+            r = await state["client"].get(f"{UPSTREAM}/api/ps", timeout=5)
+            names = [m.get("name") for m in (r.json().get("models") or []) if m.get("name")]
+        except Exception:
+            names = []
+        for n in names:
+            try:
+                await state["client"].post(f"{UPSTREAM}/api/generate", json={"model": n, "keep_alive": 0}, timeout=15)
+            except Exception:
+                pass
+        events.log("routing", chosen_upstream="yield", why=f"unloaded {len(names)} model(s) to free VRAM for the user ({why})")
+
+    def _start_yield_watcher():
+        from user_gpu import YieldState
+        cfg = _self_yield_cfg()
+        if cfg is None or cfg.get("enabled") is False:
+            return
+        w = YieldState(cfg)
+        state["yield"] = w
+        state["gpu"].local_yield_fn = _yield_status
+
+        async def loop():
+            while True:
+                try:
+                    cfg_now = _self_yield_cfg() or {}
+                    w.cfg = {**w.cfg, **cfg_now}  # hot-reload thresholds from fleet_hosts.json
+                    ev = await asyncio.to_thread(w.tick)
+                    if ev in ("yield", "extend"):
+                        events.log("routing", chosen_upstream="yield",
+                                   why=f"{ev}: host yielded for {w.cfg['minutes']} min - {w.reason}")
+                        print(f"[yield] {ev}: {w.reason}", flush=True)
+                        await _unload_local_models(w.reason)
+                    elif ev == "resume":
+                        events.log("routing", chosen_upstream="yield", why="resume: user GPU use ended, host back in the fleet")
+                        print("[yield] resume", flush=True)
+                except Exception as exc:  # never let the watcher die
+                    print(f"[yield] watcher error: {exc}", flush=True)
+                await asyncio.sleep(5)
+        state["yield_task"] = asyncio.ensure_future(loop())
 
     def _pick_upstream(model=None, expect_tokens=None) -> str:
         """Which host's front should answer the next plain request.
@@ -806,7 +867,7 @@ def _build_app() -> FastAPI:
         except Exception:
             models = None  # local Ollama down: routing treats us as declarable-any
         return {"host": socket.gethostname(), "gpus": gpus, "leased": bool(_read_lease()),
-                "models": models}
+                "models": models, **_yield_status()}
 
     @app.get("/gpu/lease")
     async def gpu_lease_get():
@@ -892,7 +953,9 @@ def _build_app() -> FastAPI:
         expected = (reg.get("token") or "").strip()
         if not expected or token != expected:
             return JSONResponse({"ok": False, "error": "invalid token"}, status_code=401)
-        ok = gpu.ingest_sample(name, gpus, models)
+        ok = gpu.ingest_sample(name, gpus, models,
+                               yielded={"yielded": body.get("yielded"), "yield_until": body.get("yield_until"),
+                                        "yield_reason": body.get("yield_reason")} if "yielded" in body else None)
         if ok:
             # Push-mode hosts report every few seconds; logging each heartbeat
             # would flood the event log (and the dashboard's events pane) with
@@ -1633,6 +1696,14 @@ def _build_app() -> FastAPI:
                 events.log("routing", chosen_upstream="refused", why=why, model=model, client=client)
                 return JSONResponse({"error": "this host's GPU is reserved for a render; retry later or use another provider",
                                      "lease_until": lease.get("until")}, status_code=503, headers={"Retry-After": str(_proxy_lease_retry_after())})
+        if routed and target == UPSTREAM and _yield_status().get("yielded"):
+            st = _yield_status()
+            left = max(1, int((st.get("yield_until") or 0) - time.time()))
+            events.log("routing", chosen_upstream="refused", model=model,
+                       why=f"host yielded to a human user ({st.get('yield_reason')}); no other host could take it")
+            return JSONResponse({"error": "this host is reserved for its user's GPU use; retry shortly or use another provider",
+                                 "yield_until": st.get("yield_until")}, status_code=503,
+                                headers={"Retry-After": str(min(left, 30)), "X-Fleet-Yielded": "1"})
         if routed and with_suppress:
             patch = await _num_ctx_variant(path, with_suppress, target)
             v1_native = None
@@ -1737,7 +1808,7 @@ def _build_app() -> FastAPI:
             if (routed and gpu is not None and target != UPSTREAM
                     and not getattr(request.state, "tried", None)
                     and (status in (404, 502, 503, 504))
-                    and not resp.headers.get("retry-after")):
+                    and (not resp.headers.get("retry-after") or resp.headers.get("x-fleet-yielded"))):
                 # Peer cannot serve (model missing / daemon down behind its front):
                 # nothing reached the client yet, so hand the job to _proxy for a retry elsewhere.
                 gpu.end_request(queue_target, slot_token)
