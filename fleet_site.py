@@ -34,6 +34,11 @@ ONLINE_S = 40.0
 SLUG = re.compile(r"[^a-z0-9_-]+")
 
 
+def gz_key(name: str) -> str:
+    """Gizmo names come as "MEDIANET 1" and "MEDIANET10": drop whitespace before slugging."""
+    return slug(re.sub(r"\s+", "", name or ""))
+
+
 def slug(s: str) -> str:
     return SLUG.sub("-", (s or "").lower()).strip("-")[:40] or "pc"
 
@@ -78,7 +83,7 @@ class Site:
         with self.lock:
             fp.write_private(self.meta_path, json.dumps(self.meta, indent=1))
 
-    SETTING_DEFAULTS = {"require_gizmo": True, "settle_s": 60, "gpu_check": False, "minutes": 15, "ctx": None, "gizmo_stale_s": 15}
+    SETTING_DEFAULTS = {"require_gizmo": True, "settle_s": 60, "gpu_check": False, "require_locked": False, "minutes": 15, "ctx": None, "gizmo_stale_s": 15}
 
     def setting(self, k, d=None):
         v = self.meta.get("settings", {}).get(k)
@@ -88,7 +93,7 @@ class Site:
     def update_gizmo(self, hosts: list, configured=True):
         with self.lock:
             first = not self.gizmo
-            self.gizmo = {slug(h.get("name") or ""): h for h in hosts}
+            self.gizmo = {gz_key(h.get("name")): h for h in hosts}
             self.gizmo_by_ip = {h["ip"]: h for h in hosts if h.get("ip")}
             self.gizmo_configured, self.gizmo_ok_ts, self.gizmo_err = configured, time.time(), None
             if first and hosts:
@@ -128,7 +133,7 @@ class Site:
             return False, f"Gizmo status unknown (lock/session fields not found: {g.get('fields')})"
         if g.get("session"):
             return False, f"Gizmo session: {g.get('session_user') or 'customer logged in'}"
-        if not g.get("locked"):
+        if self.setting("require_locked", False) and not g.get("locked"):
             return False, "Gizmo: PC not locked"
         return True, ""
 

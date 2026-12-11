@@ -176,7 +176,14 @@ class SiteSim(unittest.TestCase):
         self.wait(lambda: not a.yielded)
         # Gizmo rules: session, unlocked, unknown, unreachable -> not eligible; settle delay after becoming eligible
         gz(); self.wait(lambda: site.pick("qwen2.5:3b"))
-        gz(locked=False, session=False); self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("not locked", site.eligibility("pc-test")[1])
+        gz(locked=False, session=False); self.assertEqual(site.pick("qwen2.5:3b"), "pc-test")   # default: the lock does not block
+        site.meta["settings"]["require_locked"] = True
+        self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("not locked", site.eligibility("pc-test")[1])
+        site.meta["settings"]["require_locked"] = False                                       # lock requirement off: unlocked + no session is fine
+        gz(locked=False, session=False); self.assertEqual(site.pick("qwen2.5:3b"), "pc-test")
+        gz(locked=False, session=True); self.assertIsNone(site.pick("qwen2.5:3b"))             # a session still blocks
+        site.meta["settings"]["require_locked"] = True
+        self.assertEqual(fsite.gz_key("MEDIANET 1"), "medianet1"); self.assertEqual(fg.derive_ip("MEDIANET 1"), "192.168.1.101"); self.assertEqual(fg.derive_ip("MEDIANET10"), "192.168.1.110")
         gz(locked=True, session=True, user="bob"); self.assertIsNone(site.pick("qwen2.5:3b")); self.assertIn("bob", site.eligibility("pc-test")[1])
         pc = [p for p in site.pc_list() if p["name"] == "pc-test"][0]
         self.assertTrue(pc["yielded"]); self.assertIn("Gizmo session", pc["yield_reason"]); self.assertEqual(pc["gizmo"]["user"], "bob")
@@ -277,7 +284,7 @@ class GizmoAndCreds(unittest.TestCase):
         self.assertIn("/api/v3/tasks", ctx.exception.op); self.assertEqual(ctx.exception.status, 401)
         pr = fg.probe_anonymous(f"http://127.0.0.1:{srv.server_address[1]}")
         self.assertEqual(pr["checks"]["hosts_status"]["status"], 200)
-        self.assertEqual(pr["checks"]["hosts_status"]["summary"], {"hosts": 3, "connected": 2, "locked": 2, "with_session": 1, "out_of_order": 0, "maintenance": 0, "eligible_by_rule": 1, "unreadable": 0})
+        self.assertEqual(pr["checks"]["hosts_status"]["summary"], {"hosts": 3, "connected": 2, "locked": 2, "with_session": 1, "out_of_order": 0, "maintenance": 0, "eligible_by_rule": 1, "eligible_if_locked_required": 1, "unreadable": 0})
         self.assertTrue(pr["conclusion"]["task_create_needs_auth"] is True)
         self.assertNotIn("bob", json.dumps(pr))                                       # no personal data in the probe result
         self.assertIn("sessions", pr["checks"]["hosts_status"]["fields"])

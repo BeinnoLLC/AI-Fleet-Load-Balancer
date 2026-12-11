@@ -49,8 +49,8 @@ Errors always look like `{"error": "text"}` with a 4xx or 5xx status. Show the t
 | `provision` | POST | `{}` | `{ok, note}` starts the model and asset downloads again right away |
 | `gizmo/status` | GET | none | `{configured: bool (a login is saved), mode: "anonymous" or "credentials", url, user?, connected: bool, hosts?: number, eligible_by_rule?: number, fields_used?: {locked, session, connected}, unreadable?: [hostNames], needs_credentials: [{operation, status}], error?}` |
 | `gizmo/credentials` | PUT | `{url, user, password}` | `{ok, stored, ...same fields as gizmo/status}` the password is never returned |
-| `settings` | GET | none | `{require_gizmo, settle_s, gizmo_stale_s, gpu_check, minutes, ctx, gizmo: {configured, error, age_s}}` |
-| `settings` | PUT | any of `{require_gizmo: bool, settle_s: number, gizmo_stale_s: number, gpu_check: bool, minutes: number, ctx: number}` | the same object as GET |
+| `settings` | GET | none | `{require_gizmo, require_locked, settle_s, gizmo_stale_s, gpu_check, minutes, ctx, gizmo: {configured, error, age_s}}` |
+| `settings` | PUT | any of `{require_gizmo: bool, require_locked: bool, settle_s: number, gizmo_stale_s: number, gpu_check: bool, minutes: number, ctx: number}` | the same object as GET |
 
 PC object (one per row, 11 rows by default):
 - `name` string, `ip` string, `status` one of `not-installed`, `not-enrolled`, `pending`, `approved`, `revoked`

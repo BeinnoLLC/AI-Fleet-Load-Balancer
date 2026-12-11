@@ -124,9 +124,9 @@ def derive_ip(name, number=None):
     return f"192.168.1.{100 + n}" if n and 1 <= n <= 99 else None
 
 
-def rule_eligible(e: dict) -> bool:
-    """The cafe rule, before the settle delay: connected, locked, no session, not out of order, not in maintenance."""
-    return bool(e.get("known") and e.get("connected") and e.get("locked") and not e.get("session") and not e.get("out_of_order") and not e.get("maintenance"))
+def rule_eligible(e: dict, require_locked: bool = False) -> bool:
+    """The cafe rule, before the settle delay: connected, no session, not out of order, not in maintenance (and locked, if required)."""
+    return bool(e.get("known") and e.get("connected") and (e.get("locked") or not require_locked) and not e.get("session") and not e.get("out_of_order") and not e.get("maintenance"))
 
 
 def probe_anonymous(url=None, timeout=8) -> dict:
@@ -160,7 +160,7 @@ def probe_anonymous(url=None, timeout=8) -> dict:
             ps = [parse_status(it) for it in items if isinstance(it, dict)]
             c["summary"] = {"hosts": len(ps), "connected": sum(1 for p in ps if p.get("connected")), "locked": sum(1 for p in ps if p.get("locked")),
                             "with_session": sum(1 for p in ps if p.get("session")), "out_of_order": sum(1 for p in ps if p.get("out_of_order")),
-                            "maintenance": sum(1 for p in ps if p.get("maintenance")), "eligible_by_rule": sum(1 for p in ps if rule_eligible(p)),
+                            "maintenance": sum(1 for p in ps if p.get("maintenance")), "eligible_by_rule": sum(1 for p in ps if rule_eligible(p)), "eligible_if_locked_required": sum(1 for p in ps if rule_eligible(p, True)),
                             "unreadable": sum(1 for p in ps if not p.get("known"))}
             c["names"] = sorted(str(it.get("name")) for it in items if isinstance(it, dict) and it.get("name"))
         out["checks"][name] = c

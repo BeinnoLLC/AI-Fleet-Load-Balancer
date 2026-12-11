@@ -53,7 +53,7 @@ def _tcp(ip, port, t=0.6):
         return False
 
 
-SETTING_KEYS = {"require_gizmo": bool, "settle_s": (0, 3600), "gpu_check": bool, "minutes": (1, 240), "ctx": (512, 131072), "gizmo_stale_s": (5, 600)}
+SETTING_KEYS = {"require_gizmo": bool, "settle_s": (0, 3600), "gpu_check": bool, "require_locked": bool, "minutes": (1, 240), "ctx": (512, 131072), "gizmo_stale_s": (5, 600)}
 
 
 def _check_settings(body: dict):
@@ -132,7 +132,7 @@ class Api:
         try:
             hs = g.hosts()
             out.update(connected=True, hosts=len(hs), fields_used=(hs[0].get("fields") if hs else None), unreadable=[h["name"] for h in hs if not h.get("known")],
-                       eligible_by_rule=sum(1 for h in hs if fg.rule_eligible(h)))
+                       eligible_by_rule=sum(1 for h in hs if fg.rule_eligible(h, bool(self.site.setting("require_locked", False)))), require_locked=bool(self.site.setting("require_locked", False)))
         except fg.GizmoAuthError as e:
             out.update(connected=False, error=str(e), needs_credentials=out["needs_credentials"] + [{"operation": e.op, "status": e.status}])
         except fg.GizmoError as e:
@@ -173,9 +173,9 @@ class Api:
             return self.site.gizmo_failed(str(e)[:200])
         except fg.GizmoError as e:
             return self.site.gizmo_failed(str(e)[:200])
-        dns = {fs_.slug(d["name"]): d["ip"] for d in self.disc.get("hosts", []) if d.get("name") and d.get("up")}
+        dns = {fs_.gz_key(d["name"]): d["ip"] for d in self.disc.get("hosts", []) if d.get("name") and d.get("up")}
         for h in hosts:   # MEDIANETn -> 192.168.1.(100+n); reverse DNS / NetBIOS from discovery wins when it disagrees
-            nm = fs_.slug(h.get("name") or "")
+            nm = fs_.gz_key(h.get("name"))
             if nm in dns and dns[nm] != h.get("ip"):
                 h["mapping_warning"] = f"name says {h.get('ip')}, discovery found {nm} at {dns[nm]}: using discovery"
                 h["ip"], h["ip_source"] = dns[nm], "dns"
