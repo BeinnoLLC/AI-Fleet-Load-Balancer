@@ -2462,7 +2462,12 @@ def _build_app() -> FastAPI:
     @app.api_route("/{path:path}",
                    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
     async def catchall(path: str, request: Request):
-        return await _proxy(request)
+        try:
+            return await _proxy(request)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # local backend is down (stopped, crashed, conflicting unit): say so cleanly instead of a 500
+            return JSONResponse({"error": f"local ollama backend unavailable: {exc.__class__.__name__}"}, status_code=503,
+                                headers={"Retry-After": "10", "X-Fleet-Backend-Down": "1"})
 
     return app
 

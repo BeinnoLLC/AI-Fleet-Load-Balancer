@@ -7,8 +7,17 @@ D=/home/hazemhagrass/workspace/openjev-ollama/fleet/vulcan-split
 mkdir -p /home/hazemhagrass/.cache/openjev && chown hazemhagrass: /home/hazemhagrass/.cache/openjev
 for u in ollama-g0 ollama-g1 ollama-front-g0 ollama-front-g1; do install -m 644 "$D/$u.service" /etc/systemd/system/$u.service; done
 systemctl daemon-reload
+# anything that Wants/Requires the old units would start them again and Conflicts= would stop the split (ollama-warm did)
+mkdir -p /etc/systemd/system/ollama-warm.service.d
+install -m 644 "$D/ollama-warm-split.conf" /etc/systemd/system/ollama-warm.service.d/zz-split.conf
+systemctl daemon-reload
 systemctl stop ollama-openjev-front.service
 systemctl disable ollama-openjev-front.service ollama.service
+systemctl mask ollama-openjev-front.service ollama.service
+for u in ollama.service ollama-openjev-front.service; do
+  echo "reverse deps of $u:"; systemctl list-dependencies --reverse --plain "$u" | sed 1d
+  grep -ls "$u" /etc/systemd/system/*.service /etc/systemd/system/*.timer /etc/systemd/system/*/*.conf 2>/dev/null | grep -v "ollama-g[01]\|ollama-front-g[01]\|zz-split" || true
+done
 systemctl enable --now ollama-g1.service     # Conflicts=ollama.service: stops the old two-GPU ollama
 systemctl enable --now ollama-g0.service
 systemctl enable --now ollama-front-g1.service ollama-front-g0.service
