@@ -1531,22 +1531,22 @@ def _build_app() -> FastAPI:
         """
         request.state.failover_url = None
         for attempt in (0, 1):
-            tok = _EXCLUDE_URLS.set(frozenset(request.state.__dict__.get("tried", ())))
+            tok = _EXCLUDE_URLS.set(frozenset(getattr(request.state, "tried", ())))
             try:
                 resp = await _proxy_once(request)
             except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
-                bad = request.state.__dict__.get("chosen_url")
+                bad = getattr(request.state, "chosen_url", None)
                 if attempt == 0 and bad:
-                    request.state.tried = set(request.state.__dict__.get("tried", ())) | {bad}
+                    request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
                     events.log("routing", chosen_upstream="failover", model=None,
                                why=f"{bad} unreachable ({type(exc).__name__}); retrying on another host")
                     continue
                 raise
             finally:
                 _EXCLUDE_URLS.reset(tok)
-            bad = request.state.__dict__.get("failover_url")
+            bad = getattr(request.state, "failover_url", None)
             if bad and attempt == 0:
-                request.state.tried = set(request.state.__dict__.get("tried", ())) | {bad}
+                request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
                 request.state.failover_url = None
                 events.log("routing", chosen_upstream="failover", model=None,
                            why=f"{bad} could not serve (peer error before first byte); retrying on another host")
@@ -1715,7 +1715,7 @@ def _build_app() -> FastAPI:
             resp = send_task.result()
             status = resp.status_code
             if (routed and gpu is not None and target != UPSTREAM
-                    and not request.state.__dict__.get("tried")
+                    and not getattr(request.state, "tried", None)
                     and (status in (404, 502, 503, 504))
                     and not resp.headers.get("retry-after")):
                 # Peer cannot serve (model missing / daemon down behind its front):
@@ -1856,7 +1856,7 @@ def _build_app() -> FastAPI:
             if (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                 state["model_affinity"].pop(model, None)
             if (routed and target != UPSTREAM and isinstance(_tex, httpx.ConnectTimeout)
-                    and not request.state.__dict__.get("tried")):
+                    and not getattr(request.state, "tried", None)):
                 request.state.failover_url = queue_target
             events.log("error" if routed else "request", path=path, model=model, stream=stream,
                        client=request.client.host if request.client else None,
