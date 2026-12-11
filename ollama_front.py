@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import time
@@ -59,6 +60,11 @@ GPU_STALE_AFTER = float(os.environ.get("GPU_STALE_AFTER", "30"))
 # (KV-cache geometry from /api/show + weight size from /api/tags).
 NUM_CTX_MIN = max(8192, int(os.environ.get("FLEET_MIN_NUM_CTX", "65536")))
 NUM_CTX_FLOOR = 4096
+# Upper bound on the pinned window. Every distinct window is a distinct runner (and
+# variant): clients asking 32k/64k/128k/256k for the same model made Ollama load the
+# model again at each size (glm at 128k = 61 GB, mostly CPU). A fleet-wide cap keeps
+# one resident runner per model. 0/unset = no cap.
+NUM_CTX_MAX = int(os.environ.get("FLEET_MAX_NUM_CTX", "0") or 0)
 # the model id the fleet advertises for the decision engine
 JEV_TAG = os.environ.get("JEV_OLLAMA_TAG", "openjev:latest")
 # every name an agent may use for the engine (all served by JEV_OLLAMA_MODEL)
@@ -193,6 +199,9 @@ def _queue_key(target, hosts):
 
 
 _PROXY_CAP: list[int] = []
+import contextvars
+_EXCLUDE_URLS: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar("fleet_exclude_urls", default=frozenset())
+HOP_HEADER = "x-fleet-hop"
 
 
 def _proxy_cap() -> int:
@@ -226,12 +235,39 @@ def _proxy_cap() -> int:
     return cap
 
 
-def _proxy_queue_wait() -> float:
-    """Seconds a request may wait for a free slot before being shed (0 = no wait)."""
+def _target_cap(gpu, queue_target) -> int:
+    """Admission slots for one upstream: fleet_hosts.json "slots" wins, else the VRAM-based default."""
     try:
-        return max(0.0, float(os.environ.get("JEV_QUEUE_MAX_WAIT", "20")))
+        v = int((gpu.host_cfg(queue_target) or {}).get("slots") or 0)
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    return _proxy_cap()
+
+
+def _proxy_queue_wait(request: Request | None = None) -> float:
+    """Seconds a request may wait for a free slot before being shed (0 = no wait).
+
+    Honors an optional per-request header X-Client-Max-Wait (seconds).
+    Semantics: effective wait = min(header value, JEV_QUEUE_MAX_WAIT).
+    If header is absent, invalid, or negative, falls back to JEV_QUEUE_MAX_WAIT.
+    """
+    server_max = 20.0
+    try:
+        server_max = max(0.0, float(os.environ.get("JEV_QUEUE_MAX_WAIT", "20")))
     except ValueError:
-        return 20.0
+        server_max = 20.0
+
+    if request is not None:
+        header_val = request.headers.get("X-Client-Max-Wait")
+        if header_val is not None:
+            try:
+                client_val = float(header_val)
+                return min(max(0.0, client_val), server_max)
+            except ValueError:
+                pass
+    return server_max
 
 
 def _proxy_busy_retry_after() -> int:
@@ -395,8 +431,11 @@ def _build_app() -> FastAPI:
         # fit/speed estimate; _warm_host can still pin a recently-used host.
         snap_for_model = _hosts_with_model(model, snap)
         warm_url = _warm_host(model, snap_for_model, gpu.inflight_counts(), state["model_affinity"], time.monotonic())
+        excl = set(_EXCLUDE_URLS.get())
+        if warm_url and warm_url.rstrip("/") in excl:
+            warm_url = None
         best_url = warm_url or gpu.pick_host(
-            exclude_self=bool(lease), model=model,
+            exclude_self=bool(lease), model=model, exclude_urls=excl or None,
             expect_tokens=(float(expect_tokens)
                            if isinstance(expect_tokens, (int, float)) and expect_tokens > 0
                            else 250.0))
@@ -1115,13 +1154,41 @@ def _build_app() -> FastAPI:
         _kv_cache[(target, model)] = (now, stats)
         return stats
 
+    def _host_cfg_for(target: str) -> dict:
+        gpu = state.get("gpu")
+        if gpu is None:
+            return {}
+        if target == UPSTREAM:
+            h = next((h for h in gpu.snapshot() if h.get("is_self")), None)
+            return gpu.host_cfg(h.get("url")) if h else {}
+        return gpu.host_cfg(target)
+
+    def _host_total_vram(target: str) -> float | None:
+        gpu = state.get("gpu")
+        if gpu is None:
+            return None
+        for h in gpu.snapshot():
+            if (h.get("is_self") and target == UPSTREAM) or (not h.get("is_self") and h.get("url") == target):
+                tot = [g.get("memory_total_mb") or 0 for g in h.get("gpus", [])]
+                return max(tot) * 1e6 if tot and max(tot) else None
+        return None
+
     def _fit_num_ctx(want: int, kv_tok, weights, target: str) -> int | None:
-        """Shrink `want` to what the host's freest GPU holds next to the weights."""
+        """Shrink `want` to what the host's GPU can hold next to the weights.
+
+        Deterministic: sized from the card's TOTAL VRAM, never from what is free right
+        now (free VRAM already contains the same model's resident copy, so a free-based
+        fit shrank the window while the model was loaded -> a different variant ->
+        reload thrash). Only hosts flagged "ctx_fit": true in fleet_hosts.json are fitted
+        (the small laptop GPU); big hosts get the requested window as is.
+        """
+        if not _host_cfg_for(target).get("ctx_fit"):
+            return 1 << max(11, want.bit_length() - 1) if want >= NUM_CTX_FLOOR else None
         if kv_tok and weights:
-            free = _host_free_vram(target)
-            if free:
-                budget = free - weights - 2_000_000_000  # 2 GB for activations/compute buffers
-                fit = int(budget // kv_tok) if budget > 0 else 0
+            total = _host_total_vram(target)
+            if total:
+                budget = total * 0.92 - weights - 2_000_000_000  # 2 GB for activations/compute buffers
+                fit = int(budget // (kv_tok * 0.5)) if budget > 0 else 0  # q8_0 KV ~ half of fp16
                 want = min(want, fit)
         if want < NUM_CTX_FLOOR:
             return None  # cannot fit even ~4k: leave the host's default window alone
@@ -1194,9 +1261,13 @@ def _build_app() -> FastAPI:
             # slow FUSE-backed model store /api/show and /api/tags take minutes
             # and wedge the daemon behind them (t_e9d04992).
             return None
+        # "model-ctx128k" / "model-ctx64k-ctx64k" -> base name: the window is re-derived below.
+        model = re.sub(r"(?:-ctx\d+k)+$", "", model) or model
         num_ctx_hint = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else None
         if num_ctx_hint is not None:
             n = min(1 << (num_ctx_hint - 1).bit_length(), 262144) if num_ctx_hint > 0 else 0
+            if NUM_CTX_MAX and n > NUM_CTX_MAX:
+                n = NUM_CTX_MAX
             if not is_v1:
                 return None  # native route honours the caller's num_ctx as-is
             if num_ctx_hint <= 4096:
@@ -1451,6 +1522,39 @@ def _build_app() -> FastAPI:
 
     # ------------------------- transparent passthrough ------------------------- #
     async def _proxy(request: Request) -> StreamingResponse | Response:
+        """_proxy_once with ONE failover retry on another host.
+
+        Retried only when nothing has been streamed to the client yet and the
+        failure says the chosen PEER cannot serve: connect refused/timeout, a
+        peer 502/503/504, or a peer 404 'model not found'. The failed host is
+        excluded for the retry (the local backend is the final fallback).
+        """
+        request.state.failover_url = None
+        for attempt in (0, 1):
+            tok = _EXCLUDE_URLS.set(frozenset(request.state.__dict__.get("tried", ())))
+            try:
+                resp = await _proxy_once(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                bad = request.state.__dict__.get("chosen_url")
+                if attempt == 0 and bad:
+                    request.state.tried = set(request.state.__dict__.get("tried", ())) | {bad}
+                    events.log("routing", chosen_upstream="failover", model=None,
+                               why=f"{bad} unreachable ({type(exc).__name__}); retrying on another host")
+                    continue
+                raise
+            finally:
+                _EXCLUDE_URLS.reset(tok)
+            bad = request.state.__dict__.get("failover_url")
+            if bad and attempt == 0:
+                request.state.tried = set(request.state.__dict__.get("tried", ())) | {bad}
+                request.state.failover_url = None
+                events.log("routing", chosen_upstream="failover", model=None,
+                           why=f"{bad} could not serve (peer error before first byte); retrying on another host")
+                continue
+            return resp
+        return resp
+
+    async def _proxy_once(request: Request) -> StreamingResponse | Response:
         path = request.url.path
         t0 = time.monotonic()
         routed = path in ("/api/chat", "/api/generate", "/v1/chat/completions",
@@ -1479,10 +1583,18 @@ def _build_app() -> FastAPI:
                 expect = opts["num_predict"]
             elif isinstance(body_json.get("max_tokens"), (int, float)):
                 expect = body_json["max_tokens"]  # OpenAI-compatible
-            target = _pick_upstream(model, expect_tokens=expect) if model else _pick_upstream()
+            if request.headers.get(HOP_HEADER):
+                # already forwarded by a peer front: serve here, never bounce back
+                target = UPSTREAM
+            else:
+                target = _pick_upstream(model, expect_tokens=expect) if model else _pick_upstream()
             # Only this host can pin a requested window (peer stores may be read-only), so a /v1
             # request asking for num_ctx stays local unless the GPU is leased for a render.
-            if (target != UPSTREAM and path.startswith("/v1/") and isinstance(opts, dict)
+            # A peer FRONT (:11434) pins num_ctx itself (same code), so only raw-Ollama
+            # peers (:11435, e.g. sonic) need this local pin. Pinning everything local
+            # was keeping every Hermes /v1 call (they all carry num_ctx) on the 16 GB GPU.
+            if (target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
+                    and path.startswith("/v1/") and isinstance(opts, dict)
                     and isinstance(opts.get("num_ctx"), int) and opts["num_ctx"] > 4096 and not _read_lease()):
                 events.log("routing", chosen_upstream="local", model=model,
                            why=f"num_ctx {opts['num_ctx']} requested: only local can pin the window")
@@ -1531,6 +1643,9 @@ def _build_app() -> FastAPI:
         else:
             v1_native = None
         queue_target = _queue_key(target, gpu.snapshot()) if gpu is not None else target
+        request.state.chosen_url = queue_target if target != UPSTREAM else None
+        if routed and target != UPSTREAM:
+            headers[HOP_HEADER] = "1"
         upstream_path = "/api/chat" if v1_native is not None else path
         url = f"{target}{upstream_path}"
         # Per-request timeout belongs on build_request(): httpx >=0.20 stores
@@ -1549,9 +1664,9 @@ def _build_app() -> FastAPI:
             # slots serialise them for minutes, every client hits its own 60 s
             # timeout, retries, and the queue never drains (observed: 26k-token
             # prefills stacked 4 deep on one 16 GB GPU => 350-430 s replies).
-            cap = _proxy_cap()
+            cap = _target_cap(gpu, queue_target)
             if cap > 0:
-                wait_s = _proxy_queue_wait()
+                wait_s = _proxy_queue_wait(request)
                 deadline = time.monotonic() + wait_s
                 while gpu.inflight_counts().get(queue_target, 0) >= cap:
                     if time.monotonic() >= deadline:
@@ -1599,6 +1714,18 @@ def _build_app() -> FastAPI:
             send_watch.cancel()
             resp = send_task.result()
             status = resp.status_code
+            if (routed and gpu is not None and target != UPSTREAM
+                    and not request.state.__dict__.get("tried")
+                    and (status in (404, 502, 503, 504))
+                    and not resp.headers.get("retry-after")):
+                # Peer cannot serve (model missing / daemon down behind its front):
+                # nothing reached the client yet, so hand the job to _proxy for a retry elsewhere.
+                gpu.end_request(queue_target, slot_token)
+                if status != 404:
+                    gpu.note_upstream_fail(queue_target)
+                await resp.aclose()
+                request.state.failover_url = queue_target
+                return JSONResponse({"error": f"peer {queue_target} answered {status}"}, status_code=status)
             if routed and gpu is not None and status >= 500:
                 # Mark the host sick: an upstream 5xx (e.g. ollama failed to
                 # load the model) triggers a pick_host cooldown so the next
@@ -1728,6 +1855,9 @@ def _build_app() -> FastAPI:
                 gpu.note_upstream_fail(queue_target)
             if (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                 state["model_affinity"].pop(model, None)
+            if (routed and target != UPSTREAM and isinstance(_tex, httpx.ConnectTimeout)
+                    and not request.state.__dict__.get("tried")):
+                request.state.failover_url = queue_target
             events.log("error" if routed else "request", path=path, model=model, stream=stream,
                        client=request.client.host if request.client else None,
                        chosen_upstream=target, status=502,

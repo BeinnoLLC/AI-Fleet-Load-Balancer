@@ -612,8 +612,17 @@ class FleetMonitor:
             return True
         return (now_t - last) >= self.FAIL_COOLDOWN_S
 
+    def host_cfg(self, url: str) -> dict:
+        """Registry entry (fleet_hosts.json) of the host whose front/serve URL is `url`."""
+        u = (url or "").rstrip("/")
+        for h in self.hosts.load():
+            if (h.get("url") or "").rstrip("/") == u:
+                return h
+        return {}
+
     def pick_host(self, exclude_self: bool = False, model: Optional[str] = None,
-                  expect_tokens: float = 250.0) -> Optional[str]:
+                  expect_tokens: float = 250.0,
+                  exclude_urls: Optional[set] = None) -> Optional[str]:
         """Return the front URL of the host that should take the next job.
 
         Smart selection (user directive: never jump to the strongest GPU by
@@ -658,6 +667,9 @@ class FleetMonitor:
                       and h.get("name") not in no_route
                       and not (exclude_self and h.get("is_self"))
                       and not h.get("leased")]
+        if exclude_urls:
+            # failover retry: never hand the job back to a host that just failed it
+            candidates = [h for h in candidates if (h.get("url") or "").rstrip("/") not in exclude_urls]
         if not candidates:
             return None
 
@@ -665,6 +677,22 @@ class FleetMonitor:
         # hosts) and doesn't have this one cannot serve it. Hosts without a
         # declared list (poll hosts) are assumed pull-capable / resident.
         size_gb = self.model_sizes.get(model) if model else None
+        if model and not size_gb and ":" not in model:
+            size_gb = self.model_sizes.get(model + ":latest")
+        # Placement by weight size (fleet_hosts.json "max_model_gb"): a host that
+        # cannot hold the model fully in VRAM (e.g. the 16 GB laptop GPU and a 19 GB
+        # glm) is not a candidate while any host that can is available. Soft rule:
+        # if nobody that fits is left, the original list stays (degraded > 503).
+        if model and size_gb:
+            def _cap(h):
+                try:
+                    return float(self.host_cfg(h.get("url")).get("max_model_gb") or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+            fits = [h for h in candidates if not _cap(h) or size_gb <= _cap(h)]
+            if fits and len(fits) < len(candidates):
+                self._last_note = f"placement: {model} ({size_gb:.1f} GB) kept off hosts with a smaller max_model_gb"
+                candidates = fits
         if model:
             kept = []
             for h in candidates:
@@ -674,6 +702,11 @@ class FleetMonitor:
                 # declared-but-lacking -> reject; undeclared/empty -> keep as
                 # assumed pull-capable. Tolerate ollama's ":latest" suffix.
                 if names and model not in names and f"{model}:latest" not in names:
+                    continue
+                # A push-mode host that has not declared ANY model list (agent just
+                # restarted / front just rebooted) must not take model-specific
+                # traffic: it 404s instantly. Pull hosts without a list stay eligible.
+                if not names and h.get("mode") == "push":
                     continue
                 kept.append(h)
             if kept:
@@ -716,6 +749,18 @@ class FleetMonitor:
             return None
 
         counts = self.inflight_counts()
+
+        # "secondary": true hosts (shared / not always on, e.g. sonic) only take
+        # overflow: used when no primary candidate has a free slot (or none is up).
+        def _slots(h):
+            try:
+                return int(self.host_cfg(h.get("url")).get("slots") or 2)
+            except (TypeError, ValueError):
+                return 2
+        prim = [h for h in candidates if not self.host_cfg(h.get("url")).get("secondary")]
+        if prim and len(prim) < len(candidates):
+            if any(counts.get(h["url"], 0) < _slots(h) for h in prim):
+                candidates = prim
 
         def est_secs(h: dict) -> "tuple[float, float]":
             # Generation speed: trust history when measurable (≥3 samples).
