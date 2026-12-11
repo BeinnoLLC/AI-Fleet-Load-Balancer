@@ -109,7 +109,8 @@ class Release(unittest.TestCase):
         self.src = os.path.join(self.d, "src")
         os.makedirs(self.src)
         for f in fu.CHANNELS["site-controller"]:
-            shutil.copy(os.path.join(ROOT, f), self.src)
+            os.makedirs(os.path.dirname(os.path.join(self.src, f)), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, f), os.path.join(self.src, f))
 
     def tearDown(self):
         shutil.rmtree(self.d, ignore_errors=True)
@@ -186,7 +187,8 @@ class E2E(unittest.TestCase):
         cls.src = os.path.join(cls.d, "src")
         os.makedirs(cls.src)
         for f in fu.CHANNELS["site-controller"]:
-            shutil.copy(os.path.join(ROOT, f), cls.src)
+            os.makedirs(os.path.dirname(os.path.join(cls.src, f)), exist_ok=True)
+            shutil.copy(os.path.join(ROOT, f), os.path.join(cls.src, f))
         cls.port = free_port()
         env = {**os.environ, "JEV_PORT": str(cls.port), "JEV_HOST": "127.0.0.1", "FLEET_ROLE": "hub", "FLEET_STATE_DIR": cls.sdir,
                "JEV_EVENT_DB": os.path.join(cls.d, "ev.db"), "ENABLE_GPU_ROUTE": "0", "OLLAMA_UPSTREAM": "http://127.0.0.1:9",

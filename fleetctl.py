@@ -115,6 +115,55 @@ def cmd_run_heartbeat(a) -> int:
     return 0
 
 
+def cmd_site(a) -> int:
+    import logging
+    import threading
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    import fleet_gizmo, fleet_site, fleet_siteapi, fleet_tunnel
+    cfg = fp.load_conf()
+    if a.site_cmd == "enable":
+        return subprocess.call([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "postinstall.py")])
+    site = fleet_site.Site()
+    fleet_site.serve_lan(site, int(cfg.get("FLEET_SITE_PORT", "8097")))
+    api = fleet_siteapi.Api(site, fleet_gizmo.Creds(), (cfg.get("FLEET_PC_FROM", "192.168.1.101"), cfg.get("FLEET_PC_TO", "192.168.1.111")))
+    fleet_siteapi.serve_api(api, int(cfg.get("FLEET_API_PORT", "8098")))
+    node = fc.load_node()
+    if node.get("token") and fc.hub_url(cfg, node):
+        url = fc.hub_url(cfg, node).replace("https://", "wss://").replace("http://", "ws://") + "/fleet/tunnel"
+        import ssl
+        fleet_tunnel.TunnelClient(url, {"Authorization": f"Bearer {node['token']}", **fc.cf_headers(cfg)}, site.handle, site.state_frame).start()
+    def loop():
+        while True:
+            try:
+                api.pcs()   # refreshes Gizmo customer-activity flags
+                with open(os.path.join(fp.DATA_DIR, "site-status.json"), "w") as fh:
+                    json.dump(site.state_frame()["nodes"], fh)
+            except Exception as e:
+                logging.warning("status loop: %s", e)
+            time.sleep(5)
+    threading.Thread(target=loop, daemon=True).start()
+    while True:
+        try:
+            site.provision_once()
+        except Exception as e:
+            logging.warning("provision: %s", e)
+        time.sleep(600)
+
+
+def cmd_nodes(a) -> int:
+    """List the site's PCs through the local API (token file is group-readable by `fleet`)."""
+    tf = os.environ.get("FLEET_API_TOKEN_FILE") or os.path.join(os.path.dirname(fp.CONF_FILE), "api.token")
+    try:
+        tok = open(tf).read().strip()
+        import urllib.request
+        req = urllib.request.Request("http://127.0.0.1:8098/v1/pcs", headers={"X-Fleet-Api": tok})
+        out(json.loads(urllib.request.urlopen(req, timeout=15).read()))
+        return 0
+    except Exception as e:
+        out({"error": f"site service not reachable or token unreadable: {e}"})
+        return 1
+
+
 def cmd_placeholder(a) -> int:
     out({"error": f"'{a.cmd}' arrives with phase 2 (Windows GPU nodes). Phase 1 manages this controller only."})
     return 3
@@ -209,7 +258,10 @@ def build_parser() -> argparse.ArgumentParser:
     lg = s.add_parser("logs"); lg.add_argument("-n", type=int, default=100); lg.set_defaults(fn=cmd_logs)
     s.add_parser("selfcheck").set_defaults(fn=cmd_selfcheck)
     s.add_parser("run-heartbeat", help="service entry point (systemd)").set_defaults(fn=cmd_run_heartbeat)
-    for n in ("nodes", "deploy", "rollout", "exec"):
+    st = s.add_parser("site", help="site service (PC registry, router, tunnel, local API)"); sp = st.add_subparsers(dest="site_cmd", required=True)
+    sp.add_parser("run"); sp.add_parser("enable"); st.set_defaults(fn=cmd_site)
+    s.add_parser("nodes").set_defaults(fn=cmd_nodes)
+    for n in ("deploy", "rollout", "exec"):
         pp = s.add_parser(n); pp.add_argument("rest", nargs="*"); pp.set_defaults(fn=cmd_placeholder)
     g = s.add_parser("gate"); g.add_argument("--mode", choices=("ro", "rw"), default="ro"); g.set_defaults(fn=cmd_gate)
     h = s.add_parser("hub"); hs = h.add_subparsers(dest="hub_cmd", required=True); h.set_defaults(fn=cmd_hub)

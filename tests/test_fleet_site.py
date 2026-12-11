@@ -1,0 +1,281 @@
+"""Site simulation: VM site service + fake PCs (node agent + fake Ollama), router, yield, jobs, Gizmo connector, creds, local API."""
+import hashlib
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import fleet_gizmo as fg  # noqa: E402
+import fleet_models as fm  # noqa: E402
+import fleet_nodeagent as na  # noqa: E402
+import fleet_platform as fp  # noqa: E402
+import fleet_site as fsite  # noqa: E402
+import fleet_siteapi as api  # noqa: E402
+
+GPU8 = json.dumps([{"index": 0, "name": "NVIDIA GeForce RTX 3070", "memory_total_mb": 8192.0, "memory_used_mb": 300.0, "utilization_pct": 1.0, "temperature_c": 40.0}])
+
+
+def port():
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); p = s.getsockname()[1]; s.close(); return p
+
+
+def fake_model(store, name, size):
+    cfg = b'{"model_format":"gguf"}'
+    layer = os.urandom(size)
+    digs = []
+    os.makedirs(os.path.join(store, "blobs"), exist_ok=True)
+    for b in (cfg, layer):
+        h = hashlib.sha256(b).hexdigest()
+        open(os.path.join(store, "blobs", "sha256-" + h), "wb").write(b)
+        digs.append((h, len(b)))
+    m = {"schemaVersion": 2, "config": {"digest": "sha256:" + digs[0][0], "size": digs[0][1]}, "layers": [{"digest": "sha256:" + digs[1][0], "size": digs[1][1]}]}
+    mp = fm.manifest_path(store, name)
+    os.makedirs(os.path.dirname(mp), exist_ok=True)
+    json.dump(m, open(mp, "w"))
+
+
+def fake_ollama(store, log):
+    class H(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        def log_message(self, *a): pass
+        def _j(self, o):
+            b = json.dumps(o).encode(); self.send_response(200); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+        def do_GET(self):
+            if self.path == "/api/tags": return self._j({"models": [{"name": m["name"], "size": m["size"]} for m in fm.local_models(store)]})
+            return self._j({"models": []})
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            log.append((self.path, body))
+            if self.path == "/api/chat":
+                data = b"".join((json.dumps({"message": {"content": f"t{i}"}, "done": i == 2}) + "\n").encode() for i in range(3))
+                self.send_response(200); self.send_header("Content-Type", "application/x-ndjson"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+            else:
+                self._j({})
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class SiteSim(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.d = tempfile.mkdtemp(prefix="site-sim-")
+        cls.old = (fp.DATA_DIR, fp.CONF_FILE)
+        fp.DATA_DIR = os.path.join(cls.d, "data"); fp.CONF_FILE = os.path.join(cls.d, "etc", "site.env")
+        os.makedirs(fp.DATA_DIR); os.makedirs(os.path.dirname(fp.CONF_FILE))
+        cls.site = fsite.Site(os.path.join(cls.d, "site"))
+        cls.site.profiles = lambda: [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192}, {"min_vram_gb": 0, "models": ["qwen2.5:3b"], "ctx": 8192}]
+        fake_model(cls.site.store, "qwen2.5:3b", 200_000)
+        fake_model(cls.site.store, "qwen2.5:7b", 600_000)
+        cls.lan_port = port()
+        cls.lan = fsite.serve_lan(cls.site, cls.lan_port, "127.0.0.1")
+        cls.url = f"http://127.0.0.1:{cls.lan_port}"
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.lan.shutdown()
+        fp.DATA_DIR, fp.CONF_FILE = cls.old
+        shutil.rmtree(cls.d, ignore_errors=True)
+
+    def start_pc(self, host, kbps=0):
+        work = os.path.join(self.d, host)
+        os.makedirs(work, exist_ok=True)
+        log = []
+        oll = fake_ollama(os.path.join(work, "models"), log)
+        p = port()
+        cfg = {"FLEET_SITE_URL": self.url, "FLEET_NODE_DIR": work, "OLLAMA_MODELS": os.path.join(work, "models"), "OLLAMA_URL": f"http://127.0.0.1:{oll.server_address[1]}",
+               "FLEET_SERVE_PORT": str(p), "FLEET_ALLOW_FROM": "127.0.0.1", "FLEET_FAKE_GPUS": GPU8, "FLEET_SYNC_S": "0.3", "FLEET_COPY_KBPS": str(kbps)}
+        a = na.Agent(cfg)
+        a.name_override = host
+        a.ystate.sampler = lambda: []
+        a.ystate.session_fn = lambda: False
+        a.work = work
+        t0 = time.time()
+        threading.Thread(target=a.run, daemon=True).start()
+        return a, oll, log, t0
+
+    def wait(self, fn, timeout=15):
+        end = time.time() + timeout
+        while time.time() < end:
+            v = fn()
+            if v:
+                return v
+            time.sleep(0.1)
+        self.fail("timeout")
+
+    def test_full_pc_lifecycle(self):
+        socket.gethostname = lambda: "pc-test"
+        a, oll, log, t0 = self.start_pc("pc-test")
+        site = self.site
+        self.wait(lambda: "pc-test" in site.fst._read()["nodes"])
+        self.assertEqual(site.fst._read()["nodes"]["pc-test"]["status"], "pending")          # unknown PCs wait for the panel
+        self.assertIsNone(site.pick("qwen2.5:3b"))                                           # never routed while pending
+        # panel: Install -> approve + install flag (no Gizmo creds in this test: the flag is still set)
+        class NoCreds:
+            def get(self): return None
+        ap = api.Api(site, NoCreds(), ("127.0.0.1", "127.0.0.1"))
+        res = ap.install("pc-test")
+        self.assertTrue(res["install_flag"]); self.assertIn("error", res["gizmo_task"])
+        # smallest model first, copied from the VM cache with sha256 verification
+        self.wait(lambda: a.first_model_at is not None)
+        self.assertTrue(fm.have(a.store, "qwen2.5:3b"))
+        self.wait(lambda: fm.have(a.store, "qwen2.5:7b"))
+        print(f"\nboot -> first model on PC: {a.first_model_at:.2f}s (fake 0.2 MB model, LAN loopback)")
+        self.assertEqual(site.config_for(8)["models"], ["qwen2.5:3b", "qwen2.5:7b"])        # smallest first
+        self.assertEqual(site.config_for(6)["models"], ["qwen2.5:3b"])                         # 6 GB card: 3B only
+        self.assertFalse(any(fsite.FORBIDDEN.match(m) for m in site.needed_models()))
+        # routed inference through router -> agent proxy -> fake ollama (token enforced, ctx clamped)
+        self.wait(lambda: site.pick("qwen2.5:3b"))
+        st, hdrs, it = site.handle("POST", "/api/chat", {"content-type": "application/json"}, json.dumps({"model": "qwen2.5:3b", "options": {"num_ctx": 131072}}).encode())
+        body = b"".join(it).decode()
+        self.assertEqual(st, 200); self.assertIn("t2", body)
+        chat = [b for p, b in log if p == "/api/chat"][-1]
+        self.assertEqual(chat["options"]["num_ctx"], 8192)
+        st, _, it = site.handle("POST", "/api/chat", {}, json.dumps({"model": "glm-4.7-flash"}).encode())
+        self.assertEqual(st, 503)                                                              # glm is nowhere: never pulled, never routed
+        # nobody but the site (with the token) may talk to the PC proxy; pulls are blocked
+        for hdr in ({}, {"X-Fleet-Token": "wrong"}):
+            rq = urllib.request.Request(f"http://127.0.0.1:{a.port}/api/tags", headers=hdr)
+            with self.assertRaises(urllib.error.HTTPError) as c:
+                urllib.request.urlopen(rq, timeout=5)
+            self.assertEqual(c.exception.code, 403)
+        rq = urllib.request.Request(f"http://127.0.0.1:{a.port}/api/pull", data=b"{}", headers={"X-Fleet-Token": a.token})
+        with self.assertRaises(urllib.error.HTTPError) as c:
+            urllib.request.urlopen(rq, timeout=5)
+        self.assertEqual(c.exception.code, 403)
+        # user activity => yield (15 min), models unloaded, never routed, reported with hub field names
+        open(os.path.join(a.work, "force-yield"), "w").write("1")
+        self.wait(lambda: a.yielded)
+        self.wait(lambda: site.effective_yield("pc-test", site.pcs["pc-test"]))
+        self.assertIsNone(site.pick("qwen2.5:3b"))
+        st, _, it = site.handle("POST", "/api/chat", {}, json.dumps({"model": "qwen2.5:3b"}).encode())
+        self.assertEqual(st, 503)
+        pc = [p for p in site.pc_list() if p["name"] == "pc-test"][0]
+        self.assertTrue(pc["yielded"]); self.assertIn("forced", pc["yield_reason"]); self.assertIsNotNone(pc["yield_until"])
+        self.assertFalse(site.state_frame()["slots"])                                          # site advertises no capacity to the hub
+        os.remove(os.path.join(a.work, "force-yield"))
+        a.ystate.until = 0  # fast-forward the 15 min window
+        self.wait(lambda: not a.yielded)
+        # Gizmo customer session = not eligible either
+        self.wait(lambda: site.pick("qwen2.5:3b"))
+        site.gizmo_users["pc-test"] = True
+        self.assertIsNone(site.pick("qwen2.5:3b"))
+        site.gizmo_users["pc-test"] = False
+        # jobs: diagnostic, logs, remove
+        j = site.add_job("pc-test", "diagnostic")
+        self.wait(lambda: site.jobs[j["id"]]["status"] == "done")
+        self.assertTrue(site.jobs[j["id"]]["result"]["status"]["ollama_ok"])
+        with self.assertRaises(Exception):
+            site.add_job("pc-test", "run_script")                                              # no arbitrary exec
+        ap.remove("pc-test")
+        self.wait(lambda: a.removed)
+        self.assertTrue(os.path.exists(os.path.join(a.work, "remove.flag")))
+        self.assertFalse(site.meta["install"]["pc-test"])
+
+
+class FakeGizmo(BaseHTTPRequestHandler):
+    tasks, ctasks = [], []
+    def log_message(self, *a): pass
+    def _j(self, o, code=200):
+        b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+    def _body(self): return json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+    def do_GET(self):
+        if self.headers.get("Authorization", "").startswith("Basic ") is False: return self._j({}, 401)
+        p = self.path
+        if p == "/openapi/v3.json":
+            return self._j({"components": {"schemas": {"ScriptTypes": {"enum": [0, 1, 2], "x-enum-varnames": ["Batch", "PowerShell", "VBScript"]},
+                            "ClientTaskActivationType": {"enum": [0, 1, 2, 3], "x-enum-varnames": ["None", "ClientStartup", "UserLogin", "UserLogout"]}}},
+                            "paths": {"/api/v3/hosts/{id}/lock/{value}": {"post": {"operationId": "LockHost", "summary": "Lock host"}},
+                                      "/api/v3/hosts/{id}/execute": {"post": {"operationId": "ExecuteOnHost", "summary": "Run a command on the host"}}}})
+        if p == "/openapi/v3.json" and False: return
+        if p == "/api/v3/tasks": return self._j({"result": {"data": self.tasks}})
+        if p == "/api/v3/clienttasks": return self._j({"result": self.ctasks})
+        if p == "/api/v3/hosts": return self._j({"result": [{"id": 1, "name": "PC1", "ipAddress": "192.168.1.101"}, {"id": 2, "name": "PC2", "ipAddress": "192.168.1.102"}]})
+        if p == "/api/v3/hosts/status": return self._j({"result": [{"hostId": 1, "currentUserId": 0}, {"hostId": 2, "currentUserId": 77}]})
+        self._j({}, 404)
+    def do_POST(self):
+        b = self._body()
+        if self.path == "/api/v3/tasks/script":
+            t = {"id": len(self.tasks) + 1, **b}; self.tasks.append(t); return self._j({"result": t})
+        if self.path == "/api/v3/clienttasks":
+            c = {"id": len(self.ctasks) + 10, **b}; self.ctasks.append(c); return self._j({"result": c})
+        self._j({}, 404)
+    def do_PUT(self):
+        b = self._body(); p = self.path
+        if p.startswith("/api/v3/tasks/"):
+            for t in self.tasks:
+                if p.startswith(f"/api/v3/tasks/{t['id']}/"): t.update(b); return self._j({})
+        for c in self.ctasks:
+            if p == f"/api/v3/clienttasks/{c['id']}/enable": c["isEnabled"] = True; return self._j({})
+            if p == f"/api/v3/clienttasks/{c['id']}/disable": c["isEnabled"] = False; return self._j({})
+        self._j({}, 404)
+
+
+class GizmoAndCreds(unittest.TestCase):
+    def test_connector_idempotent_enable_disable_hosts(self):
+        FakeGizmo.tasks, FakeGizmo.ctasks = [], []
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), FakeGizmo)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        g = fg.Gizmo(f"http://127.0.0.1:{srv.server_address[1]}", "op", "pw")
+        r = g.ensure_enroll_task("script-v1")
+        r2 = g.ensure_enroll_task("script-v2")                                  # update, no duplicates
+        self.assertEqual((len(FakeGizmo.tasks), len(FakeGizmo.ctasks)), (1, 2))
+        self.assertEqual(FakeGizmo.tasks[0]["script"], "script-v2"); self.assertEqual(FakeGizmo.tasks[0]["type"], 1)
+        self.assertEqual(sorted(c["activation"] for c in FakeGizmo.ctasks), [1, 2])
+        self.assertTrue(all(c["isEnabled"] for c in FakeGizmo.ctasks))
+        g.set_enabled(False)
+        self.assertFalse(any(c["isEnabled"] for c in FakeGizmo.ctasks))
+        cands = g.exec_candidates()
+        self.assertEqual([c["path"] for c in cands], ["/api/v3/hosts/{id}/execute"])
+        hs = g.hosts()
+        self.assertEqual([(h["name"], h["customer_active"]) for h in hs], [("PC1", False), ("PC2", True)])
+        srv.shutdown()
+
+    def test_creds_encrypted_at_rest(self):
+        d = tempfile.mkdtemp()
+        c = fg.Creds(d + "/g.enc", d + "/k")
+        c.set("http://gizmo", "operator", "s3cret-pass")
+        raw = open(d + "/g.enc").read()
+        self.assertNotIn("s3cret", raw); self.assertNotIn("operator", raw)
+        self.assertEqual(c.get()["password"], "s3cret-pass")
+        self.assertEqual(oct(os.stat(d + "/g.enc").st_mode & 0o777), "0o600")
+        shutil.rmtree(d)
+
+
+class LocalApi(unittest.TestCase):
+    def test_token_host_check_and_endpoints(self):
+        d = tempfile.mkdtemp()
+        os.environ["FLEET_API_TOKEN_FILE"] = d + "/tok"
+        site = fsite.Site(d + "/site")
+        a = api.Api(site, fg.Creds(d + "/g.enc", d + "/k"), ("127.0.0.1", "127.0.0.1"))
+        srv = api.serve_api(a, 0)
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        def call(m, p, body=None, hdr=None):
+            rq = urllib.request.Request(base + p, data=json.dumps(body).encode() if body is not None else None, method=m, headers={"Content-Type": "application/json", **(hdr or {})})
+            try:
+                with urllib.request.urlopen(rq, timeout=10) as r: return r.status, json.loads(r.read() or b"{}")
+            except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
+        self.assertEqual(call("GET", "/v1/pcs")[0], 401)
+        H = {"X-Fleet-Api": a.token}
+        self.assertEqual(call("GET", "/v1/pcs", hdr=H)[0], 200)
+        self.assertEqual(call("PUT", "/v1/gizmo/credentials", {"url": "http://x", "user": "u", "password": "p"}, H)[0], 200)
+        self.assertTrue(call("GET", "/v1/gizmo/status", hdr=H)[1]["configured"])
+        self.assertEqual(call("GET", "/v1/jobs/nope", hdr=H)[0], 404)
+        self.assertEqual(call("POST", "/v1/pcs/ghost/preflight", {}, H)[0], 404)
+        html = urllib.request.urlopen(urllib.request.Request(base + "/ui")).read().decode()
+        self.assertIn(a.token, html)                                                      # same-origin page carries the token
+        self.assertEqual(call("GET", "/v1/pcs", hdr={**H, "Host": "evil.example"})[0], 403)     # DNS-rebinding guard
+        srv.shutdown(); shutil.rmtree(d)
+
+
+if __name__ == "__main__":
+    unittest.main()

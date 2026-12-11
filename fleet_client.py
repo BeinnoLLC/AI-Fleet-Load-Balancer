@@ -152,12 +152,20 @@ def current_release() -> dict:
     return {"version": "dev", "build": 0, "channel": "site-controller"}
 
 
+def _site_nodes() -> list:
+    try:
+        with open(os.path.join(fp.DATA_DIR, "site-status.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return []
+
+
 def build_heartbeat(cfg: dict, node: dict) -> dict:
     rel = current_release()
     st = load_state()
     return {"name": node.get("name"), "role": cfg.get("FLEET_ROLE", "site-controller"),
             "version": rel.get("version"), "build": rel.get("build"), "channel": rel.get("channel"),
-            "stats": fp.host_stats(), "reachable_nodes": [], "last_update": st.get("last_update"),
+            "stats": fp.host_stats(), "reachable_nodes": _site_nodes(), "last_update": st.get("last_update"),
             "bad_versions": st.get("bad_versions", [])}
 
 
@@ -175,6 +183,11 @@ def heartbeat_loop(cfg: dict) -> None:
             code, resp = heartbeat_once(cfg, node)
             ok = code == 200
             err = "" if ok else f"hub {code} {resp.get('error', '')}"
+            if ok and resp.get("config") is not None:   # hub-managed settings (model profiles ...) for the site service
+                st = load_state()
+                if st.get("upstream_config") != resp["config"]:
+                    st["upstream_config"] = resp["config"]
+                    save_state(st)
         except Exception as e:  # network down, hub restarting: keep trying
             err = str(e)[:200]
         try:  # world-readable on purpose (no secrets): lets the unprivileged `fleet` user run `fleetctl status`

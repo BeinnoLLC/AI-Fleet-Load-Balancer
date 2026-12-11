@@ -1,0 +1,33 @@
+# Phase 2 - Ollama nodes on the medianet PCs (Gizmo-enrolled, Shadow Defender safe)
+
+## How it works
+- The VM runs `openjev-fleet-site` (installed automatically by the next site-controller update): LAN server :8097 for the PCs, local API :8098 + `/ui`, the model/asset cache, the router across the PCs, and one outbound WebSocket to the hub (`wss://fleet.beinno.com/fleet/tunnel`). To the hub the site is one overflow-only host: used for small models when home hosts are busy or yielded.
+- **Every PC boots clean** (Shadow Defender reverts all drives). A Gizmo client task `openjev-node-enroll`, bound to client startup and user login, runs on every PC; it fetches `/pc/enroll.ps1` from the VM and (once the panel says Install) downloads the portable Ollama + Python + node agent from the VM, copies the models (smallest first, throttled, paused while a customer is active), starts everything and rejoins. Identity = hostname + MAC; approved once, no re-approval after reboots.
+- **Eligibility = no user activity at all.** A PC takes work only if: Gizmo reports no session/in-use for its host; no keyboard/mouse input within the idle window (default 180 s, GetLastInputInfo in a per-user logon task: works on Home and Pro); no fullscreen/game; no non-AI GPU use; and it is not inside a 15 min yield. Any signal => yielded 15 min, models unloaded, reported as `yielded` / `yield_until` / `yield_reason` (same names as the hub). If the idle helper is silent the PC counts as active.
+- Models per VRAM from the hub config `model_profiles` (edit: `fleetctl hub config model_profiles='[...]'`): >= 7 GB: qwen2.5:7b + qwen2.5:3b; smaller: qwen2.5:3b + llama3.2:3b; context 8192, parallel 1, KV q8_0. Names starting `glm` or `clef` are filtered out in code. PCs never pull from the internet: only from the VM cache; the proxy on each PC blocks /api/pull, create, delete, copy, push.
+- The VM never loads models (3 GB RAM): it only stores files (`MemoryMax=900M`; pulls skipped below 6 GB free disk).
+
+## Local API (127.0.0.1:8098, header `X-Fleet-Api: <token from /etc/openjev/api.token>`, Host must be 127.0.0.1/localhost)
+| Call | Meaning |
+|---|---|
+| `GET /v1/pcs` | every PC: name, ip, status (pending/approved/not-enrolled), online, yielded + reason + until, gpu, vram, models, user, uptime, last enroll, `needs_rerun`, `power` |
+| `POST /v1/pcs/{name}/preflight` | reachability, enrolment, eligibility, plain-language advice (blank-password block, Gizmo task) |
+| `POST /v1/pcs/{name}/install` , `/v1/pcs/install-all` | approve + enable the Gizmo task (idempotent) |
+| `POST /v1/pcs/{name}/update` | signed job: refetch agent, restart |
+| `POST /v1/pcs/{name}/rerun` , `/v1/pcs/rerun-all` | re-apply now: job if the agent is alive, otherwise the Gizmo task (see below) |
+| `POST /v1/pcs/{name}/remove` , `/v1/pcs/remove-all` | stop job; remove-all also disables the Gizmo task |
+| `POST /v1/pcs/{name}/logs` | job returning the agent log; poll `GET /v1/jobs/{id}` |
+| `GET /v1/jobs/{id}` | queued / sent / done / failed + result |
+| `POST /v1/discover` , `GET /v1/discover` | TCP sweep of 192.168.1.101-111 (135/445/5985/22/3389) + names |
+| `PUT /v1/gizmo/credentials` `{url,user,password}` | stored encrypted (AES-256, key file 0600) on the VM only; `GET /v1/gizmo/status` |
+| `GET /v1/gizmo/exec-candidates` | operations in Gizmo's own OpenAPI that might run something on a host now |
+| `GET/PUT /v1/settings` | `yield_on_gizmo_user` (default true), `ctx` |
+Embed: `<iframe src="http://127.0.0.1:8098/ui">` (the page carries the token for same-origin calls). Swarm server-side code calls the JSON API with the token file.
+
+## Running it now without a reboot
+- Agent alive on the PC: Update / Re-run now = signed job over our channel (no Gizmo).
+- Agent not there (fresh boot, wiped): the Gizmo task runs at that PC's next startup or customer login (a cafe has logins all day). For immediate effect: Gizmo Manager > Tasks > select PCs > Execute `openjev-node-enroll`. No "execute now on host" endpoint was found in what I could verify; `GET /v1/gizmo/exec-candidates` lists any the real spec has.
+- The panel shows `needs re-run` when a PC is installed, answering network probes, but its node has not rejoined.
+
+## Not tested against the real thing
+PowerShell scripts (no pwsh here, only brace balance checked), the Gizmo connector against the real server (tested against a fake that follows the spec facts we have: bodies, enums via x-enum-varnames), the Windows GPU counters/idle helper, and real LAN timings. Simulated boot-to-first-model with a 0.2 MB fake model: 0.02 s; the real figure is dominated by Ollama zip (~2 GB) + qwen2.5:3b (~2 GB) over the LAN: expect ~30 s on gigabit, ~3-4 min on 100 Mbps, once per boot.

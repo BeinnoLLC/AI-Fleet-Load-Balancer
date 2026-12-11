@@ -1,0 +1,18 @@
+[Unit]
+Description=OpenJev site service (PC registry, LAN server :8097, local API 127.0.0.1:8098, tunnel to the hub)
+After=network-online.target openjev-fleet-heartbeat.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/openjev-fleet/current/fleetctl.py site run
+Restart=always
+RestartSec=10
+Nice=5
+# never load models here: this VM has ~3 GB RAM. It only caches files and routes.
+MemoryMax=900M
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/var/lib/openjev-fleet /etc/openjev
+
+[Install]
+WantedBy=multi-user.target

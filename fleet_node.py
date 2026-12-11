@@ -26,7 +26,10 @@ import fleet_platform as fp
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 ONLINE_S = 150.0
-DEFAULT_CONFIG = {"models": ["glm-4.7-flash:latest"], "auto_update": "all", "ctx": 65536}
+DEFAULT_CONFIG = {"models": ["glm-4.7-flash:latest"], "auto_update": "all", "ctx": 65536,
+                  # site PCs (6-8 GB GPUs): edit with `fleetctl hub config model_profiles='[...]'`; glm/clef are never allowed there
+                  "model_profiles": [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192},
+                                     {"min_vram_gb": 0, "models": ["qwen2.5:3b", "llama3.2:3b"], "ctx": 8192}]}
 
 
 def _sha(s: str) -> str:
@@ -222,7 +225,9 @@ class FleetState:
 
     def sites_public(self) -> list:
         return [{k: n[k] for k in ("name", "role", "online", "last_seen_s_ago", "version", "status")} | {"load": (n.get("stats") or {}).get("load"),
-                "uptime_s": (n.get("stats") or {}).get("uptime_s")} for n in self.nodes() if n["status"] == "approved"]
+                "uptime_s": (n.get("stats") or {}).get("uptime_s"),
+                "disk_free_gb": ((n.get("stats") or {}).get("disk", {}).get("/") or {}).get("free_gb"),
+                "mem_available_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("available"), "mem_total_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("total")} for n in self.nodes() if n["status"] == "approved"]
 
     def hosts(self) -> list:
         """Approved nodes that serve inference, as fleet_hosts.json-style push entries (phase 2 routing)."""

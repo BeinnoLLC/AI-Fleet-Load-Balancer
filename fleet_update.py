@@ -26,6 +26,9 @@ import fleet_sign as fs
 CHANNELS = {
     "site-controller": [
         "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_update.py", "fleetctl.py", "VERSION",
+        "fleet_node.py", "fleet_site.py", "fleet_siteapi.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
+        "fleet_nodeagent.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
+        "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service",
     ],
 }
 KEEP_RELEASES = 3
@@ -131,6 +134,19 @@ def prune(keep: int = KEEP_RELEASES) -> None:
 
 def default_restart() -> None:
     fp.service_restart("heartbeat")
+    if fp.service_active("site"):
+        fp.service_restart("site")
+
+
+def run_postinstall() -> None:
+    """New release may ship a root-run hook (installs the site service unit). Failure never blocks the update."""
+    p = os.path.join(fp.APP_ROOT, "current", "postinstall.py")
+    if os.path.exists(p) and not os.environ.get("FLEET_NO_POSTINSTALL"):
+        try:
+            import subprocess
+            subprocess.run([sys.executable, p], timeout=120, check=False)
+        except Exception as e:
+            fc.log(f"postinstall failed: {e}")
 
 
 def default_health(since: float, timeout: float = 120.0) -> bool:
@@ -210,6 +226,7 @@ def update(cfg: dict, force: bool = False, version: str | None = None, restart=d
     if old and old != m["version"]:
         swap_link(prevlink, os.path.join("releases", old))
     swap_link(curlink, os.path.join("releases", m["version"]))
+    run_postinstall()
     restart()
     if health(t0):
         st = fc.load_state()
