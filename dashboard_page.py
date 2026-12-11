@@ -711,7 +711,7 @@ function hostCard(h,hs,srv){
 function renderHosts(d){
   if(VIEW.overview==='list'){renderHostList();const lr0=d.stats&&d.stats.last_route;setHTML($('#hostsnote'),lr0?`last routed: ${esc(lr0.model||'')} → ${esc(lr0.host)} · ${AGO(lr0.ts)}`:'');return}
   const hs=(d.stats&&d.stats.hosts)||{};
-  const hosts=(d.hosts||[]).slice().sort((a,b)=>(!!b.is_self-!!a.is_self)||(isTunnel(a)-isTunnel(b))||String(a.name).localeCompare(b.name));
+  const hosts=(d.hosts||[]).filter(h=>!(isTunnel(h)&&!(h.gpus||[]).length)).sort((a,b)=>(!!b.is_self-!!a.is_self)||(isTunnel(a)-isTunnel(b))||String(a.name).localeCompare(b.name));
   const srv={};groupServers(d.hosts||[]).forEach(s=>s.hosts.forEach(h=>srv[h.name]=s.name));
   setHTML($('#hosts'),hosts.map(h=>hostCard(h,hs[h.name],srv[h.name])).join(''));
   const lr=d.stats&&d.stats.last_route;
@@ -996,7 +996,7 @@ function buildServers(d){
     if(s.last_seen_s_ago!=null)meta.push(`seen ${AGO(d.ts-s.last_seen_s_ago)}`);
     out.push({key:'site:'+s.name,name:s.name,site:s.name,kind:'site',role:'site',online:!!s.online,
       label:'Server · site controller (routes only, no GPU)',icon:ICON.site,
-      workers:(s.pcs&&s.pcs.length)?s.pcs:(s.router?[{...s.router,name:s.router.name||s.name}]:[]),meta,status:st,empty:'No PCs reporting yet — they appear here once the site\'s tunnel sends per-PC state.'});
+      workers:s.pcs||[], /* the controller routes only: never a worker row or count */ meta,status:st,empty:'No PCs reporting yet — they appear here once the site\'s tunnel sends per-PC state.'});
   });
   return out;
 }
