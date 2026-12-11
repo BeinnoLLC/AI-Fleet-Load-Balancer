@@ -218,6 +218,28 @@ class SiteSim(unittest.TestCase):
         self.assertFalse(site.meta["install"]["pc-test"])
 
 
+class InstallMatch(unittest.TestCase):
+    def test_flag_by_gizmo_name_matches_pc_by_ip(self):
+        d = tempfile.mkdtemp(prefix="site-inst-")
+        old = (fp.DATA_DIR, fp.CONF_FILE)
+        try:
+            fp.DATA_DIR = os.path.join(d, "data"); fp.CONF_FILE = os.path.join(d, "etc", "site.env")
+            os.makedirs(fp.DATA_DIR); os.makedirs(os.path.dirname(fp.CONF_FILE))
+            s = fsite.Site(os.path.join(d, "site"))
+            s.gizmo = {"medianet4": {"ip": "192.168.1.104"}, "medianet5": {"ip": "192.168.1.105"}}
+            s.meta["install"]["medianet4"] = True
+            self.assertTrue(s.install_wanted("desktop-ab12cd", "192.168.1.104"))   # Windows name differs from Gizmo name
+            self.assertFalse(s.install_wanted("desktop-ef34gh", "192.168.1.105"))  # medianet5 not flagged
+            self.assertFalse(s.install_wanted("desktop-ab12cd", ""))
+            r = s.enroll({"hostname": "DESKTOP-AB12CD", "mac": "aa:bb"}, "192.168.1.104")
+            self.assertTrue(r["install"]); self.assertEqual(r["status"], "approved")
+            r5 = s.enroll({"hostname": "DESKTOP-EF34GH", "mac": "cc:dd"}, "192.168.1.105")
+            self.assertFalse(r5["install"]); self.assertEqual(r5["status"], "pending")
+        finally:
+            fp.DATA_DIR, fp.CONF_FILE = old
+            shutil.rmtree(d, ignore_errors=True)
+
+
 class FakeGizmo(BaseHTTPRequestHandler):
     tasks, ctasks = [], []
     def log_message(self, *a): pass

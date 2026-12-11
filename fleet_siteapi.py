@@ -190,7 +190,7 @@ class Api:
         for n, h in list(self.site.gizmo.items()):
             r = rows.get(n) or by_ip.get(h.get("ip"))
             if r is None:
-                r = rows[n] = {"name": n, "ip": h.get("ip"), "status": "not-enrolled", "online": False, "installed": False}
+                r = rows[n] = {"name": n, "ip": h.get("ip"), "status": "not-enrolled", "online": False, "installed": self.site.install_wanted(n, h.get("ip") or "")}
                 if h.get("ip"):
                     by_ip[h["ip"]] = r
             r["gizmo"] = self.site._gizmo_view(n) or {}

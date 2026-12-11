@@ -213,7 +213,9 @@ class Site:
             if n and n.get("info", {}).get("mac") not in (None, "", mac) and mac:
                 raise fn.FleetError("hostname already enrolled from another MAC", 409)
             tok = "fnt-" + fn.secrets.token_urlsafe(24)   # new token every boot (Shadow Defender wipes the old one)
-            st = (n or {}).get("status") or ("approved" if self.meta.get("install_all") else "pending")
+            st = (n or {}).get("status") or ("approved" if self.install_wanted(name, ip) else "pending")
+            if st == "pending" and self.install_wanted(name, ip):
+                st = "approved"   # flagged in the panel (possibly under its Gizmo name): approve on first contact
             d["nodes"][name] = {**(n or {}), "node_id": mac or name, "token": tok, "status": st, "serve_url": f"http://{ip}:{int(body.get('serve_port') or 11434)}",
                                 "role": "pc", "info": info, "joined": (n or {}).get("joined", time.time()), "last_seen": time.time(), "channel": "node"}
         self.fst._mutate(f)
@@ -222,7 +224,7 @@ class Site:
             p = self.pcs.setdefault(name, {})
             p.update(ip=ip, port=int(body.get("serve_port") or 11434), vram_gb=round(vram, 1), enrolled=time.time(), inflight=0, fails=0, open_until=0)
         self.fst.audit("pc_enroll", name=name, ip=ip, status=v["status"], vram_gb=round(vram, 1), persistent=body.get("persistent"))
-        install = bool(self.meta["install"].get(name) or self.meta.get("install_all"))
+        install = self.install_wanted(name, ip)
         return {"ok": True, "name": name, "status": v["status"], "token": tok, "install": install, "config": self.config_for(vram)}
 
     def node_auth(self, token: str):
@@ -276,6 +278,18 @@ class Site:
                 "off": g.get("off"), "connected": g.get("connected"), "maintenance": g.get("maintenance"), "out_of_order": g.get("out_of_order"),
                 "sessions": g.get("session_count"), "fields": g.get("fields"), "mapped_ip": g.get("ip"), "ip_source": g.get("ip_source"), "mapping_warning": g.get("mapping_warning")}
 
+    def install_wanted(self, name: str, ip: str = "") -> bool:
+        """Install flag for a PC: by its enrolled name, or by IP via the Gizmo name -> IP map (Windows hostname may
+        differ from the Gizmo host name the panel shows)."""
+        inst = self.meta.get("install") or {}
+        if self.meta.get("install_all") or inst.get(name):
+            return True
+        if ip:
+            for gn, g in (self.gizmo or {}).items():
+                if inst.get(gn) and (g or {}).get("ip") == ip:
+                    return True
+        return False
+
     def pc_list(self) -> list:
         nodes = self.fst._read().get("nodes", {})
         out = []
@@ -284,7 +298,7 @@ class Site:
                 continue
             p = self.pcs.get(n, {})
             out.append({"name": n, "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
-                        "installed": bool(self.meta["install"].get(n) or self.meta.get("install_all")), "yielded": self.effective_yield(n, p) if p else None,
+                        "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
                         "gizmo": self._gizmo_view(n), "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
@@ -632,7 +646,7 @@ def make_lan_handler(site: Site):
                 return self._json(401, {"error": "unauthorized"})
             if u.path == "/site/sync":
                 if v["status"] != "approved":
-                    return self._json(200, {"ok": True, "approved": False, "install": bool(site.meta["install"].get(n) or site.meta.get("install_all")), "jobs": []})
+                    return self._json(200, {"ok": True, "approved": False, "install": site.install_wanted(n, self.client_address[0]), "jobs": []})
                 return self._json(200, site.sync(n, body.get("status") or {}))
             if u.path == "/site/job_result":
                 site.job_result(n, body.get("id", ""), body.get("result") or {})
