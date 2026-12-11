@@ -311,6 +311,25 @@ class LocalApi(unittest.TestCase):
         self.assertTrue(st["configured"]); self.assertFalse(st["connected"]); self.assertNotIn("s3cret-pw", json.dumps(st))
         sc, pj = call("PUT", "/v1/gizmo/credentials", {"url": "http://127.0.0.1:9", "user": "op", "password": "s3cret-pw"}, H)
         self.assertEqual(sc, 200); self.assertNotIn("s3cret-pw", json.dumps(pj))
+        # cache share: unmounted dir => nothing downloaded and the panel says so; mounted => ollama/ + assets/ layout, free disk from the share
+        cdir = d + "/share"; os.makedirs(cdir)
+        sc = fsite.Site(d + "/site3", cache_dir=cdir)
+        self.assertEqual((sc.store, sc.assets), (cdir + "/ollama", cdir + "/assets"))
+        self.assertFalse(sc.cache_mounted())
+        sc.ASSETS = {"x.zip": "http://127.0.0.1:9/x"}
+        sc.provision_once()
+        self.assertEqual(sc.prov_status["x.zip"], "cache share not mounted"); self.assertFalse(os.path.exists(cdir + "/assets"))
+        a3 = api.Api(sc, fg.Creds(d + "/g3.enc", d + "/k3"), ("127.0.0.1", "127.0.0.1"))
+        self.assertFalse(a3.disk()["ok"]); self.assertFalse(a3.disk()["cache"]["mounted"])
+        os.environ["FLEET_CACHE_NO_MOUNT_CHECK"] = "1"
+        try:
+            sc.ASSETS = {}; sc.needed_models = lambda: []
+            sc.provision_once()
+            self.assertTrue(os.path.isdir(cdir + "/assets") and os.path.isdir(cdir + "/ollama"))
+            self.assertTrue(a3.disk()["cache"]["writable"])
+        finally:
+            del os.environ["FLEET_CACHE_NO_MOUNT_CHECK"]
+        self.assertIsNone(fp.site_dropin_text({})); self.assertIn("RequiresMountsFor=/mnt/ai-models", fp.site_dropin_text({"FLEET_CACHE_DIR": "/mnt/ai-models"}))
         html = urllib.request.urlopen(urllib.request.Request(base + "/ui")).read().decode()
         self.assertIn(a.token, html)                                                      # same-origin page carries the token
         self.assertEqual(call("GET", "/v1/pcs", hdr={**H, "Host": "evil.example"})[0], 403)     # DNS-rebinding guard

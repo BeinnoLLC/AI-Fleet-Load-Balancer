@@ -110,10 +110,10 @@ class Api:
         return out
 
     def disk(self):
-        import shutil
-        free = shutil.disk_usage(self.site.dir).free / 1024 ** 3
-        return {"path": self.site.dir, "free_gb": round(free, 1), "needed_gb": 12, "ok": free >= 12, "assets_min_gb": 4, "models_min_gb": 6,
-                "provision": self.site.prov_status}
+        cs = self.site.cache_state()
+        free = cs["free_gb"]
+        return {"path": cs["path"], "free_gb": free, "needed_gb": 12, "ok": bool(cs["mounted"] and free is not None and free >= 12),
+                "assets_min_gb": 4, "models_min_gb": 6, "provision": self.site.prov_status, "cache": cs}
 
     def discover(self):
         ips = self.range_ips()
@@ -280,7 +280,7 @@ async function saveGz(){const b={url:gu.value,user:gn.value,password:gp.value};g
 const j=await api('PUT','/v1/gizmo/credentials',b);showGz(j);return false}
 function showGz(j){gs.innerHTML=!j.configured?'<span class=warn>not configured</span>':(j.connected?`<span class=ok>connected</span>, ${j.hosts} hosts; fields used: lock=${(j.fields_used||{}).locked}, session=${((j.fields_used||{}).session||[]).join('/')}${(j.unreadable||[]).length?' <b class=bad>unreadable: '+j.unreadable.join(',')+'</b>':''}`:`<span class=bad>not connected</span> ${j.error||''}`);if(j.user)gn.value=j.user;if(j.url)gu.value=j.url}
 api('GET','/v1/gizmo/status').then(showGz);
-async function load(){const r=await api('GET','/v1/pcs');const d=r.disk;disk.innerHTML=`VM disk free: <b class=${d.ok?'ok':'bad'}>${d.free_gb} GB</b> (needs about ${d.needed_gb} GB: assets &ge;${d.assets_min_gb}, models &ge;${d.models_min_gb}) &mdash; downloads: ${Object.entries(d.provision||{}).map(([k,v])=>k+': '+v).join('; ')||'none yet'}`;t.innerHTML='<tr><th>PC<th>IP<th>State / reason<th>Gizmo<th>GPU<th>Models<th>User<th>Last enroll / uptime<th>Actions</tr>'+r.pcs.map(p=>{const s=p.yielded?`<span class=warn>not eligible</span> ${p.yield_reason||''}`:(p.online?'<span class=ok>online</span>':`<span class=bad>${p.state_text||p.status}</span>`);
+async function load(){const r=await api('GET','/v1/pcs');const d=r.disk;const c=d.cache||{};disk.innerHTML=(c.configured?(c.mounted?`Cache share <b class=ok>${c.path} mounted</b>${c.writable===false?' <b class=bad>(not writable: '+(c.error||'')+')</b>':''}<br>`:`<b class=bad>cache share not mounted (${c.path}): downloads are paused</b><br>`):'')+`Cache disk free: <b class=${d.ok?'ok':'bad'}>${d.free_gb} GB</b> (needs about ${d.needed_gb} GB: assets &ge;${d.assets_min_gb}, models &ge;${d.models_min_gb}) &mdash; downloads: ${Object.entries(d.provision||{}).map(([k,v])=>k+': '+v).join('; ')||'none yet'}`;t.innerHTML='<tr><th>PC<th>IP<th>State / reason<th>Gizmo<th>GPU<th>Models<th>User<th>Last enroll / uptime<th>Actions</tr>'+r.pcs.map(p=>{const s=p.yielded?`<span class=warn>not eligible</span> ${p.yield_reason||''}`:(p.online?'<span class=ok>online</span>':`<span class=bad>${p.state_text||p.status}</span>`);
 return `<tr><td>${p.name}<td>${p.ip||''}<td>${s}<td>${p.gizmo?(p.gizmo.known?((p.gizmo.locked?'locked':'<b>unlocked</b>')+', '+(p.gizmo.session?('session '+(p.gizmo.user||'')):'no session')):'<span class=bad>unknown</span>'):'-'}<td>${p.gpu||''} ${p.vram_gb||''}<td>${(p.models||[]).join(', ')}<td>${p.user||''}<td>${p.needs_rerun?'<b class=bad>needs re-run</b> ':''}${p.last_enroll_s_ago==null?'-':Math.round(p.last_enroll_s_ago/60)+' min ago'} / ${p.uptime_s==null?'-':Math.round(p.uptime_s/60)+' min'}<td>
 <button onclick="act('/v1/pcs/${p.name}/preflight')">Preflight</button><button onclick="act('/v1/pcs/${p.name}/install')">Install</button><button onclick="act('/v1/pcs/${p.name}/update')">Update</button><button onclick="act('/v1/pcs/${p.name}/rerun')">Re-run now</button><button onclick="act('/v1/pcs/${p.name}/remove')">Remove</button><button onclick="act('/v1/pcs/${p.name}/logs')">Logs</button></tr>`}).join('')}
 load();setInterval(load,10000)</script>"""

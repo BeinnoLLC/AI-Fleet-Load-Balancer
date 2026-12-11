@@ -160,7 +160,9 @@ def ensure_site_unit() -> bool:
         dst = "/etc/systemd/system/openjev-fleet-site.service"
         if not os.path.exists(src) or not os.path.exists(os.path.join(cur, "postinstall.py")):
             return False
-        stale = not os.path.exists(dst) or open(dst).read() != open(src).read()
+        want = fp.site_dropin_text()
+        have = open(fp.SITE_DROPIN).read() if os.path.exists(fp.SITE_DROPIN) else None
+        stale = not os.path.exists(dst) or open(dst).read() != open(src).read() or want != have
         if stale:
             fc.log("site unit missing or stale: running postinstall")
             run_postinstall()

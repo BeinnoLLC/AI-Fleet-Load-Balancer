@@ -39,13 +39,18 @@ def slug(s: str) -> str:
 
 
 class Site:
-    def __init__(self, data_dir: str | None = None):
+    def __init__(self, data_dir: str | None = None, cache_dir: str | None = None):
         self.dir = data_dir or os.path.join(fp.DATA_DIR, "site")
         os.makedirs(self.dir, exist_ok=True)
         self.fst = fn.FleetState(os.path.join(self.dir, "state"))
-        self.store = os.environ.get("FLEET_SITE_MODELS") or os.path.join(self.dir, "models")
-        self.assets = os.path.join(self.dir, "assets")
-        os.makedirs(self.assets, exist_ok=True)
+        # Downloaded assets/models may live on a share (FLEET_CACHE_DIR, e.g. an NFS mount); registry, creds and state stay in self.dir.
+        self.cache_dir = (cache_dir if cache_dir is not None else fp.load_conf().get("FLEET_CACHE_DIR", "")).rstrip("/") or None
+        if self.cache_dir:
+            self.store, self.assets = os.path.join(self.cache_dir, "ollama"), os.path.join(self.cache_dir, "assets")
+        else:
+            self.store = os.environ.get("FLEET_SITE_MODELS") or os.path.join(self.dir, "models")
+            self.assets = os.path.join(self.dir, "assets")
+            os.makedirs(self.assets, exist_ok=True)
         self.lock = threading.RLock()
         self.pcs: dict[str, dict] = {}       # name -> live info (ip, last sync, models, gpus, yielded, inflight, fails)
         self.meta_path = os.path.join(self.dir, "site.json")
@@ -407,22 +412,98 @@ class Site:
     ASSETS = {"python-embed.zip": "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip",
               "ollama-windows-amd64.zip": "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"}
 
+    # ---- cache share ----
+    def cache_mounted(self) -> bool:
+        """True when no share is configured, or the configured dir sits on a mounted filesystem (not an empty mountpoint on the root fs)."""
+        if not self.cache_dir:
+            return True
+        if os.environ.get("FLEET_CACHE_NO_MOUNT_CHECK"):
+            return os.path.isdir(self.cache_dir)
+        mp = (fp.load_conf().get("FLEET_CACHE_MOUNT") or self.cache_dir).rstrip("/")   # the share's mountpoint (default: the cache dir itself)
+        try:
+            return os.path.ismount(mp)
+        except OSError:
+            pass
+        return False
+
+    def cache_state(self) -> dict:
+        import shutil
+        base = self.cache_dir or self.dir
+        mounted = self.cache_mounted()
+        out = {"configured": bool(self.cache_dir), "path": base, "mounted": mounted, "free_gb": None, "writable": None,
+               "layout": {"models": self.store, "assets": self.assets}}
+        if mounted:
+            try:
+                out["free_gb"] = round(shutil.disk_usage(base).free / 1024 ** 3, 1)
+                probe = os.path.join(base, f".probe-{os.getpid()}")
+                with open(probe, "w") as fh:
+                    fh.write("x")
+                os.remove(probe)
+                out["writable"] = True
+            except OSError as e:
+                out["writable"], out["error"] = False, str(e)[:120]
+        else:
+            out["error"] = "cache share not mounted"
+        return out
+
+    @staticmethod
+    def _retry(fn_, tries=3, wait=5.0):
+        """A dropped NFS mount raises OSError (ESTALE/EIO/timeouts): retry, then report instead of crashing the service."""
+        for i in range(tries):
+            try:
+                return fn_()
+            except OSError:
+                if i == tries - 1:
+                    raise
+                time.sleep(wait * (i + 1))
+
     def provision_once(self):
+        import hashlib
         import shutil
         import urllib.request
+        cs = self.cache_state()
+        names = list({**self.ASSETS, **(self.meta.get("assets") or {})}) + list(self.needed_models())
+        if not cs["mounted"]:
+            for n in names:
+                self.prov_status[n] = "cache share not mounted"
+            return
+        if cs["writable"] is False:
+            for n in names:
+                self.prov_status[n] = f"cache not writable: {cs.get('error')}"
+            return
+        base = self.cache_dir or self.dir
+        for d in (self.assets, self.store):
+            os.makedirs(d, exist_ok=True)
         for fnm, url in {**self.ASSETS, **(self.meta.get("assets") or {})}.items():
             dest = os.path.join(self.assets, fnm)
             if os.path.isfile(dest):
                 self.prov_status[fnm] = "ready"
                 continue
-            if shutil.disk_usage(self.dir).free < 4 * 1024 ** 3:
-                self.prov_status[fnm] = "skipped: <4 GB free on the VM"
+            if shutil.disk_usage(base).free < 4 * 1024 ** 3:
+                self.prov_status[fnm] = "skipped: <4 GB free on the VM" + (" cache" if self.cache_dir else "")
                 continue
             self.prov_status[fnm] = "downloading"
             try:
-                with urllib.request.urlopen(url, timeout=120) as r, open(dest + ".part", "wb") as out:
-                    shutil.copyfileobj(r, out, 1 << 20)
-                os.replace(dest + ".part", dest)
+                def get(url=url, dest=dest):
+                    h, n = hashlib.sha256(), 0
+                    with urllib.request.urlopen(url, timeout=120) as r, open(dest + ".part", "wb") as out:
+                        want = int(r.headers.get("Content-Length") or 0)
+                        for c in iter(lambda: r.read(1 << 20), b""):
+                            h.update(c); out.write(c); n += len(c)
+                        out.flush(); os.fsync(out.fileno())
+                    if want and n != want:
+                        raise OSError(f"short download {n}/{want}")
+                    h2 = hashlib.sha256()          # re-read from the share: what was written is what was downloaded
+                    with open(dest + ".part", "rb") as fh:
+                        for c in iter(lambda: fh.read(1 << 20), b""):
+                            h2.update(c)
+                    if h2.hexdigest() != h.hexdigest():
+                        os.remove(dest + ".part")
+                        raise OSError("checksum mismatch after writing to the cache")
+                    os.replace(dest + ".part", dest)
+                    with open(dest + ".sha256", "w") as fh:
+                        fh.write(h.hexdigest() + "\n")
+                self._retry(get)
                 self.prov_status[fnm] = "ready"
             except Exception as e:
                 self.prov_status[fnm] = f"error: {str(e)[:100]}"
@@ -430,12 +511,12 @@ class Site:
             if fm.have(self.store, m):
                 self.prov_status[m] = "ready"
                 continue
-            if shutil.disk_usage(self.dir).free < 6 * 1024 ** 3:
-                self.prov_status[m] = "skipped: <6 GB free on the VM"
+            if shutil.disk_usage(base).free < 6 * 1024 ** 3:
+                self.prov_status[m] = "skipped: <6 GB free on the VM" + (" cache" if self.cache_dir else "")
                 continue
             self.prov_status[m] = "pulling"
             try:
-                fm.pull_registry(self.store, m, log.info)
+                self._retry(lambda m=m: fm.pull_registry(self.store, m, log.info))
                 self.prov_status[m] = "ready"
             except Exception as e:
                 self.prov_status[m] = f"error: {str(e)[:100]}"

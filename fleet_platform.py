@@ -106,3 +106,14 @@ def service_active(name: str) -> bool:
     if IS_WIN:
         return False
     return subprocess.run(["systemctl", "is-active", "--quiet", f"{SERVICE_PREFIX}{name}"]).returncode == 0
+
+
+SITE_DROPIN = "/etc/systemd/system/openjev-fleet-site.service.d/cache.conf"
+
+
+def site_dropin_text(cfg: dict | None = None) -> str | None:
+    """systemd drop-in for the site unit when FLEET_CACHE_DIR is set (mount ordering + write access); None otherwise."""
+    d = (cfg if cfg is not None else load_conf()).get("FLEET_CACHE_DIR", "").strip()
+    if not d or not d.startswith("/") or any(c in d for c in " \t\n\"'"):
+        return None
+    return f"[Unit]\nRequiresMountsFor={d}\n\n[Service]\nReadWritePaths={d}\n"

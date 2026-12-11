@@ -58,3 +58,14 @@ The site's tunnel state frames carry per PC: ip, gpu, vram_gb, models, yielded/y
 - The PC list always shows every IP of the range (default .101-.111) as "not installed / unknown|PC on|PC off", merged by IP/name with Gizmo hosts and enrolled PCs. A TCP discovery sweep runs at start and every 10 min; the Discover button runs it now.
 - The top of the page shows VM free disk against the ~12 GB needed and the status of each asset/model download; "Retry downloads" (`POST /v1/provision`) re-runs provisioning without waiting for the 10 min cycle. `GET /v1/disk` returns the same.
 - Self-heal: the heartbeat (root) and each update start check that `openjev-fleet-site.service` exists and matches the release; if not, `postinstall.py` runs.
+
+## Cache on an NFS share (FLEET_CACHE_DIR)
+In `/etc/openjev/site.env` on the VM:
+
+    FLEET_CACHE_DIR=/mnt/ai-models        # unset = old behaviour (cache under /var/lib/openjev-fleet/site)
+    # FLEET_CACHE_MOUNT=/mnt/ai-models    # only if the mountpoint differs from the cache dir
+
+Layout on the share: `ollama/{blobs,manifests}` (models) and `assets/` (python-embed, ollama-windows zips). The registry, credentials and state stay in `/var/lib/openjev-fleet`. Disk-free checks, `/v1/disk` and `/ui` use the share.
+- Not mounted (the dir is not a mountpoint, e.g. an empty folder on the root fs): nothing is downloaded, every item shows "cache share not mounted", `/ui` shows a red banner.
+- NFS-safe: downloads go to `.part`, are fsynced, re-read and sha256-compared, then renamed; models are sha256-verified per blob before they become visible; no chown/chmod is used (works with all_squash 99:100); OSErrors (dropped mount) are retried 3x with backoff and then reported per item without stopping the service.
+- systemd: `postinstall.py` writes `/etc/systemd/system/openjev-fleet-site.service.d/cache.conf` (`RequiresMountsFor=` + `ReadWritePaths=`) only when FLEET_CACHE_DIR is set, and removes it when unset. The heartbeat self-heal (every 5 min) notices a conf change and re-runs postinstall (restarts the site service once).
