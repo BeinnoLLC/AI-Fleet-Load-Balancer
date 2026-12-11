@@ -5,6 +5,10 @@ set -e
 systemctl disable --now ollama-front-g0.service ollama-front-g1.service ollama-g0.service ollama-g1.service || true
 rm -f /etc/systemd/system/ollama-warm.service.d/zz-split.conf
 systemctl unmask ollama.service ollama-openjev-front.service
+P=/etc/systemd/system/.pre-split
+for u in ollama.service ollama-openjev-front.service; do
+  [ -f "$P/$u" ] && mv "$P/$u" /etc/systemd/system/$u
+done
 systemctl daemon-reload
 systemctl enable --now ollama.service            # Conflicts: also guarantees the per-GPU ones are stopped
 systemctl enable --now ollama-openjev-front.service

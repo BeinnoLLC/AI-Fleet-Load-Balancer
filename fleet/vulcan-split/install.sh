@@ -11,8 +11,16 @@ systemctl daemon-reload
 mkdir -p /etc/systemd/system/ollama-warm.service.d
 install -m 644 "$D/ollama-warm-split.conf" /etc/systemd/system/ollama-warm.service.d/zz-split.conf
 systemctl daemon-reload
-systemctl stop ollama-openjev-front.service
-systemctl disable ollama-openjev-front.service ollama.service
+systemctl stop ollama-openjev-front.service ollama.service || true
+systemctl disable ollama-openjev-front.service ollama.service || true
+# `mask` refuses while a real unit file sits in /etc/systemd/system: park the originals (rollback.sh restores them)
+P=/etc/systemd/system/.pre-split
+mkdir -p "$P"
+for u in ollama-openjev-front.service ollama.service; do
+  f=/etc/systemd/system/$u
+  if [ -f "$f" ] && [ ! -L "$f" ]; then mv "$f" "$P/$u"; fi
+done
+systemctl daemon-reload
 systemctl mask ollama-openjev-front.service ollama.service
 for u in ollama.service ollama-openjev-front.service; do
   echo "reverse deps of $u:"; systemctl list-dependencies --reverse --plain "$u" | sed 1d
