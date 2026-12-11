@@ -1,0 +1,22 @@
+[
+  {
+    "name": "vulcan-g0",
+    "url": "http://192.168.1.12:11444",
+    "slots": 2,
+    "max_model_gb": 9,
+    "max_model_hard": true,
+    "ctx_fit": true,
+    "gpu_index": 0,
+    "user_yield": {
+      "enabled": true,
+      "minutes": 15,
+      "util_pct": 15,
+      "vram_mb": 1500,
+      "sustain_s": 30,
+      "idle_s": 300,
+      "ignore": [],
+      "deny": [],
+      "gpu_index": 0
+    }
+  }
+]

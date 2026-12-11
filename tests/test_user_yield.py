@@ -50,8 +50,10 @@ def PG(name, gpu, sm=0, fb=0, kind="C+G", cmd=""):
 
 class CpuAndPerGpu(unittest.TestCase):
     def test_interactive_cpu_is_a_user_signal_background_jobs_are_not(self):
-        v = evaluate([], {}, False, cpu_procs=[("chrome", 0.9), ("Isolated Web Co", 0.1)])
-        self.assertTrue(v.in_use); self.assertEqual(v.kind, "cpu"); self.assertIn("interactive CPU", v.reason)
+        # browser/agent CPU alone is NOT presence (Chrome automation runs all day); with recent input it is only evidence
+        self.assertFalse(evaluate([], {}, False, cpu_procs=[("chrome", 0.9), ("Isolated Web Co", 0.1)]).in_use)
+        v = evaluate([], {}, True, cpu_procs=[("chrome", 0.9), ("Isolated Web Co", 0.1)])
+        self.assertTrue(v.in_use); self.assertEqual(v.kind, "session"); self.assertIn("interactive CPU", v.reason)
         self.assertFalse(evaluate([], {}, False, cpu_procs=[("cc1plus", 20.0), ("restic", 8.0), ("ollama", 12.0),
                                                            ("python3", 6.0), ("hermes", 3.0)]).in_use)
 
@@ -103,7 +105,8 @@ class AiServicesAndVms(unittest.TestCase):
 
     def test_ai_python_cpu_is_ignored_but_interactive_chrome_counts(self):
         self.assertFalse(evaluate([], {}, False, cpu_procs=[("python3", 3.0, "python3 /home/x/.hermes/hermes-agent/run.py")]).in_use)
-        self.assertTrue(evaluate([], {}, False, cpu_procs=[("chrome", 1.2, "/opt/google/chrome/chrome")]).in_use)
+        self.assertFalse(evaluate([], {}, False, cpu_procs=[("chrome", 1.2, "/opt/google/chrome/chrome")]).in_use)
+        self.assertIn("interactive CPU", evaluate([], {}, True, cpu_procs=[("chrome", 1.2, "/opt/google/chrome/chrome")]).reason)
 
     def test_vms_never_count_by_default_but_can_be_switched_on(self):
         qemu = PG("qemu-system-x86", 1, 100, 970, "G", "/usr/bin/qemu-system-x86_64 -name guest=acasia-desktop,debug-threads=on -S")
@@ -119,14 +122,16 @@ class Watching(unittest.TestCase):
     PRESENT = {"active": False, "idle_s": 1500.0, "present": True, "session": "7", "user": "bob", "source": "mutter"}
 
     def test_idle_inhibit_audio_or_decode_with_a_present_session_is_user_activity(self):
-        v = evaluate([], {}, self.PRESENT, watch={"inhibitors": ["mutter: idle-inhibit"], "audio": []})
+        # an inhibitor alone or audio alone never counts (keep-awake tools, background audio)
+        self.assertFalse(evaluate([], {}, self.PRESENT, watch={"inhibitors": ["mutter: idle-inhibit"], "audio": []}).in_use)
+        self.assertFalse(evaluate([], {}, self.PRESENT, watch={"inhibitors": [], "audio": ["Google Chrome|chrome"]}).in_use)
+        v = evaluate([], {}, self.PRESENT, watch={"inhibitors": ["mutter: idle-inhibit"], "audio": ["Google Chrome|chrome"]})
         self.assertTrue(v.in_use); self.assertEqual(v.kind, "watching"); self.assertIn("idle inhibited", v.reason)
-        v = evaluate([], {}, self.PRESENT, watch={"inhibitors": [], "audio": ["Google Chrome|chrome"]})
-        self.assertTrue(v.in_use); self.assertIn("audio playing", v.reason)
         v = evaluate([PG("chrome", 0, 5, 300, "C+G")], {}, self.PRESENT)  # no decode info -> nothing
         self.assertFalse(v.in_use)
         dec = Proc(9, "C+G", 5, 300, "chrome", "chrome", 1, 22.0, 0.0)
-        v = evaluate([dec], {}, self.PRESENT)
+        self.assertFalse(evaluate([dec], {}, self.PRESENT).in_use)       # decode alone: could be a muted background tab
+        v = evaluate([dec], {}, self.PRESENT, watch={"inhibitors": [], "audio": ["Google Chrome|chrome"]})
         self.assertTrue(v.in_use); self.assertEqual(v.kind, "watching"); self.assertIn("GPU1", v.reason); self.assertEqual(set(v.gpus), {1})
 
     def test_without_a_present_session_watching_signals_do_not_count(self):
@@ -333,3 +338,45 @@ class Routing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackgroundIsNotPresence(unittest.TestCase):
+    """2026-12-11 correction: an unlocked session open all day, Chrome automation, inhibitors never decide alone."""
+    OPEN = {"active": False, "idle_s": 4000.0, "present": True, "session": "7", "user": "u", "source": "mutter"}
+    HERE = {"active": True, "idle_s": 3.0, "present": True, "session": "7", "user": "u", "source": "mutter"}
+
+    def test_open_session_with_chrome_automation_and_inhibitors_is_eligible(self):
+        procs = [PG("gnome-shell", 0, kind="G"), PG("chrome", 0, 40, 2500, "C+G"), PG("llama-server", 0, 60, 9000, "C")]
+        v = evaluate(procs, {}, self.OPEN, cpu_procs=[("chrome", 3.0, "/opt/google/chrome/chrome"), ("claude", 1.0, "claude")],
+                     watch={"inhibitors": ["mutter: idle-inhibit", "Claude: keep awake"], "audio": []})
+        self.assertFalse(v.in_use)
+
+    def test_heavy_browser_gpu_use_alone_is_not_presence_but_a_game_is(self):
+        self.assertFalse(evaluate([PG("chrome", 0, 80, 3000, "C+G")], {}, self.OPEN).in_use)
+        self.assertTrue(evaluate([PG("steam", 0, 80, 3000, "G")], {}, self.OPEN).in_use)
+
+    def test_input_makes_it_active_and_lists_background_as_evidence(self):
+        v = evaluate([PG("gnome-shell", 0, kind="G")], {}, self.HERE, cpu_procs=[("chrome", 2.0, "chrome")])
+        self.assertTrue(v.in_use); self.assertEqual(v.kind, "session"); self.assertIn("interactive CPU", v.reason)
+
+    def test_per_gpu_instance_only_yields_for_its_own_gpu(self):
+        procs = [PG("gnome-shell", 0, kind="G"), PG("gnome-shell", 1, kind="G"), PG("chrome", 0, 30, 2500, "C+G"),
+                 PG("qemu-system-x86", 1, 90, 5000, "G", "/usr/bin/qemu-system-x86_64 -name guest=vm1")]
+        g0 = evaluate(procs, {"gpu_index": 0}, self.HERE, display={0})
+        g1 = evaluate(procs, {"gpu_index": 1}, self.HERE, display={0})
+        self.assertTrue(g0.in_use); self.assertEqual(set(g0.gpus), {0})
+        self.assertFalse(g1.in_use)                                   # user at GPU0; VMs on GPU1 do not count
+        self.assertFalse(evaluate(procs, {"gpu_index": 0}, self.OPEN, display={0}).in_use)   # idle again: both eligible
+
+    def test_user_app_on_second_gpu_makes_that_instance_yield_too(self):
+        procs = [PG("chrome", 1, 30, 2500, "C+G")]
+        self.assertTrue(evaluate(procs, {"gpu_index": 1}, self.HERE, display={0}).in_use)
+
+    def test_watching_needs_audio_with_decode_or_inhibitor_on_the_display_gpu(self):
+        w = {"inhibitors": ["mutter: idle-inhibit"], "audio": ["mpv|mpv"]}
+        self.assertTrue(evaluate([], {"gpu_index": 0}, self.OPEN, watch=w, display={0}).in_use)
+        self.assertFalse(evaluate([], {"gpu_index": 1}, self.OPEN, watch=w, display={0}).in_use)
+
+    def test_remote_desktop_peer_is_named_in_the_reason(self):
+        sa = {**self.HERE, "remote": ["192.168.1.12"]}
+        self.assertIn("remote desktop from 192.168.1.12", evaluate([], {}, sa).reason)

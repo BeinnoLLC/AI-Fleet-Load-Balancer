@@ -1,0 +1,35 @@
+[Unit]
+Description=OpenJev front for vulcan-g1 (GPU1, :11445 -> 127.0.0.1:11437)
+After=network-online.target ollama-g1.service
+Wants=network-online.target ollama-g1.service
+
+[Service]
+Type=simple
+User=hazemhagrass
+Group=hazemhagrass
+WorkingDirectory=/home/hazemhagrass/workspace/openjev-ollama
+Environment=OLLAMA_UPSTREAM=http://127.0.0.1:11437
+Environment=JEV_HOST=0.0.0.0
+Environment=JEV_PORT=11445
+Environment=ENABLE_GPU_ROUTE=1
+Environment=FLEET_SELF_NAME=vulcan-g1
+Environment=FLEET_GPU_INDEXES=1
+Environment=FLEET_HOSTS_FILE=/home/hazemhagrass/workspace/openjev-ollama/fleet/vulcan-split/hosts-g1.json
+Environment=JEV_EVENT_DB=/home/hazemhagrass/.cache/openjev/events-g1.db
+Environment=GPU_POLL_INTERVAL=5
+Environment=GPU_STALE_AFTER=30
+Environment=OLLAMA_TAGS_CACHE_TTL=120
+Environment=OLLAMA_TAGS_TIMEOUT=2
+Environment=JEV_QUEUE_MAX_WAIT=90
+Environment=JEV_BUSY_RETRY_AFTER=15
+Environment=JEV_PROXY_READ_TIMEOUT=300
+Environment=JEV_TLS_PORT=
+Environment=JEV_TLS_CERT=
+Environment=JEV_TLS_KEY=
+ExecStartPre=/usr/bin/mkdir -p /home/hazemhagrass/.cache/openjev
+ExecStart=/home/hazemhagrass/workspace/openjev-ollama/.venv/bin/python /home/hazemhagrass/workspace/openjev-ollama/ollama_front.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

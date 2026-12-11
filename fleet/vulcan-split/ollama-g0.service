@@ -1,0 +1,35 @@
+# GPU0 = RTX 3090 Ti, drives the main screen (DRM card2 = PCI 0000:01:00.0 = renderD129) and holds hermes-voice + desktop apps: small models only; yields to the person at the desk
+[Unit]
+Description=Ollama pinned to GPU0 (vulcan-g0, 127.0.0.1:11436)
+After=network-online.target
+RequiresMountsFor=/media/hazemhagrass/Master
+# starting this stops the single two-GPU ollama.service (and starting that one stops this): never both
+Conflicts=ollama.service
+
+[Service]
+ExecStart=/usr/local/bin/ollama serve
+User=root
+Group=root
+Restart=always
+RestartSec=3
+CPUQuota=200%
+Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+Environment="OLLAMA_MODELS=/media/hazemhagrass/Master/llm-models"
+Environment="OLLAMA_IDENTITY=/usr/share/ollama/.ollama/id_ed25519"
+Environment="OLLAMA_ORIGINS=*"
+Environment="OLLAMA_HOST=127.0.0.1:11436"
+# pin by PCI bus order so index 0 is always the same card (nvidia-smi index 0)
+Environment="CUDA_DEVICE_ORDER=PCI_BUS_ID"
+Environment="CUDA_VISIBLE_DEVICES=0"
+Environment="OLLAMA_SCHED_SPREAD=0"
+Environment="OLLAMA_NUM_PARALLEL=2"
+Environment="OLLAMA_MAX_LOADED_MODELS=2"
+Environment="OLLAMA_MAX_QUEUE=512"
+Environment="OLLAMA_KEEP_ALIVE=-1"
+Environment="OLLAMA_LOAD_TIMEOUT=30m"
+Environment="OLLAMA_CONTEXT_LENGTH=65536"
+Environment="OLLAMA_FLASH_ATTENTION=1"
+Environment="OLLAMA_KV_CACHE_TYPE=q8_0"
+
+[Install]
+WantedBy=multi-user.target

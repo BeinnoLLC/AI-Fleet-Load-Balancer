@@ -76,6 +76,10 @@ async def read_local_gpus() -> list[dict]:
                 except ValueError:
                     pass
             gpus.append(g)
+        only = os.environ.get("FLEET_GPU_INDEXES", "").strip()   # per-GPU front: this host entry is only these GPUs
+        if only:
+            keep = {int(x) for x in only.replace(" ", "").split(",") if x.strip().isdigit()}
+            gpus = [g for g in gpus if g["index"] in keep]
         return gpus
     except Exception:
         return []
@@ -343,6 +347,8 @@ class FleetMonitor:
     def _is_self(self, host: dict) -> bool:
         if self.self_name and host["name"] == self.self_name:
             return True
+        if self.self_name and any(h.get("name") == self.self_name for h in self.hosts.load()):
+            return False   # several entries share this machine's IP (per-GPU hosts): only the named one is self
         return _url_host(host["url"]) in self._local_ips
 
     async def start(self, client) -> None:
