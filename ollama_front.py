@@ -610,6 +610,8 @@ def _build_app() -> FastAPI:
         health = state.get("health")
         if health is not None:
             excl |= health.down_urls()
+        # a host with user activity is never a candidate: no warm/loaded/pick path may select it
+        excl |= {(h.get("url") or "").rstrip("/") for h in snap if h.get("yielded")}
         # demote hosts that keep failing THIS model (one recovery probe per interval); yielded and
         # circuit-open hosts stay excluded regardless, this only ever removes more hosts
         _viable = [h["url"].rstrip("/") for h in snap_for_model
@@ -1214,15 +1216,8 @@ def _build_app() -> FastAPI:
             return names.get(u, u)
         return name_of
 
-    @app.get("/gpu/overview")
-    async def gpu_overview():
-        """One read-only payload for the dashboard: hosts (state, GPUs, loaded models, slots,
-        queue by priority, TTFT/tok-s), fleet queue counters and cached 15 min / 24 h stats.
-        Never calls pick_host() (that would move routing stickiness)."""
+    async def _dash_hosts(view: dict) -> list:
         gpu = state.get("gpu")
-        view = _fleet_view()
-        name_of = _dash_name_of()
-        stats_task = asyncio.ensure_future(asyncio.to_thread(dash.stats, name_of))
         snap = {h["url"]: h for h in (gpu.snapshot() if gpu else [])}
         cfg = {(h.get("url") or "").rstrip("/"): h for h in (gpu.hosts.load() if gpu else [])}
         targets = [(u, UPSTREAM if (snap.get(u) or {}).get("is_self") else u) for u in cfg if u]
@@ -1237,10 +1232,23 @@ def _build_app() -> FastAPI:
                                                           "gpus", "score", "leased", "yielded",
                                                           "yield_until", "yield_reason")},
                           "models_count": len(s.get("models") or []),
+                          "model_names": sorted({m.get("name") for m in (s.get("models") or [])
+                                                 if isinstance(m, dict) and m.get("name")}),
                           "max_model_gb": c.get("max_model_gb"),
+                          "dynamic": bool(c.get("dynamic")), "tunnel": bool(c.get("tunnel")),
                           "queue": qby.get(u) or {"depth": 0, "by_priority": {}, "oldest_wait_s": 0.0},
                           "loaded": ps.get(u),
                           "perf": perf_summary(gpu.perf, u) if gpu else {}})
+        return hosts
+
+    @app.get("/gpu/overview")
+    async def gpu_overview():
+        """One read-only payload for the dashboard: hosts (state, GPUs, loaded models, slots,
+        queue by priority, TTFT/tok-s), fleet queue counters and cached 15 min / 24 h stats.
+        Never calls pick_host() (that would move routing stickiness)."""
+        view = _fleet_view()
+        stats_task = asyncio.ensure_future(asyncio.to_thread(dash.stats, _dash_name_of()))
+        hosts = await _dash_hosts(view)
         try:
             stats = await asyncio.wait_for(stats_task, timeout=8)
         except Exception as exc:
@@ -1251,6 +1259,14 @@ def _build_app() -> FastAPI:
         return {"ts": time.time(), "status": view.get("status"), "hosts_up": view.get("hosts_up"),
                 "hosts_total": view.get("hosts_total"), "routing_policy": view.get("routing_policy"),
                 "hosts": hosts, "queue": queue, "stats": stats}
+
+    @app.get("/gpu/nodes")
+    async def gpu_nodes():
+        """Every server connected to the fleet: home GPU hosts (router view), site controllers from the
+        hub registry (FLEET_ROLE=hub) and the PCs behind each site (tunnel state frames). Read-only, no tokens."""
+        from dashboard_api import build_nodes
+        hosts = await _dash_hosts(_fleet_view())
+        return build_nodes(hosts, getattr(app.state, "fleet", None), getattr(app.state, "tunnels", None))
 
     @app.get("/gpu/feed")
     async def gpu_feed(cats: str = "", hours: float = 24, limit: int = 150, q: str = ""):
@@ -1342,6 +1358,16 @@ def _build_app() -> FastAPI:
         if not host or not model:
             return JSONResponse({"error": "host and model required"}, status_code=400)
         base = host.rstrip("/")
+        _g = state.get("gpu")
+        _hy = next((h for h in (_g.snapshot() if _g else []) if (h.get("url") or "").rstrip("/") == base and h.get("yielded")), None)
+        if _hy is None and _g is not None:
+            _me = next((h for h in _g.snapshot() if h.get("is_self")), None)
+            if _me and _yield_status().get("yielded") and base in (UPSTREAM, (_me.get("url") or "").rstrip("/")):
+                _hy = {"yield_reason": _yield_status().get("yield_reason")}
+        if _hy is not None:
+            return JSONResponse({"ok": False, "host": host, "model": model, "yielded": True,
+                                 "error": "host has user activity; tests are not sent to it (" + str(_hy.get("yield_reason")) + ")"},
+                                status_code=409)
         t0 = time.monotonic()
         reply = None
         err = None
@@ -1973,6 +1999,7 @@ def _build_app() -> FastAPI:
             except Exception:
                 _big = False
             if (not _big and target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
+                    and not _yield_status().get("yielded")
                     and path.startswith("/v1/") and isinstance(opts, dict)
                     and isinstance(opts.get("num_ctx"), int) and opts["num_ctx"] > 4096 and not _read_lease()):
                 events.log("routing", chosen_upstream="local", model=model,
@@ -1992,6 +2019,15 @@ def _build_app() -> FastAPI:
                 events.log("routing", chosen_upstream="refused", why=why, model=model, client=client)
                 return JSONResponse({"error": "this host's GPU is reserved for a render; retry later or use another provider",
                                      "lease_until": lease.get("until")}, status_code=503, headers={"Retry-After": str(_proxy_lease_retry_after())})
+        if routed and target == UPSTREAM and _yield_status().get("yielded") and not request.headers.get(HOP_HEADER):
+            # This host's user is active: wait (up to the caller's queue limit) for another eligible
+            # host to free up, never serve locally. Hermes /v1 callers get the short JEV_V1_MAX_WAIT.
+            _deadline = time.monotonic() + _proxy_queue_wait(request)
+            while target == UPSTREAM and _yield_status().get("yielded") and time.monotonic() < _deadline:
+                await asyncio.sleep(3.0)
+                if await request.is_disconnected():
+                    return Response(status_code=499)
+                target = _pick_upstream(model, expect_tokens=expect) if model else _pick_upstream()
         if routed and target == UPSTREAM and _yield_status().get("yielded"):
             st = _yield_status()
             left = max(1, int((st.get("yield_until") or 0) - time.time()))

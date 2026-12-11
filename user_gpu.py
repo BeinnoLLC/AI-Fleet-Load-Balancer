@@ -15,6 +15,19 @@ Rules (a process counts as USER use unless ignored):
   * (sum(sm%) >= util_pct OR sum(fb MB) >= vram_mb) AND a human session
     with recent input (logind IdleHint=no, unlocked, graphical)            -> user use
 Any of those must hold continuously for sustain_s before the host yields.
+
+HARD RULE (2026-12-11, "delegate work to a GPU if and only if it has no user activity"):
+  * ANY human activity makes the host ineligible: an active, unlocked graphical or
+    remote-desktop session with input within idle_s (default 300 s). Input age comes from the
+    compositor (GNOME Mutter IdleMonitor over the session bus; verified working on .11 and .12)
+    and falls back to logind IdleHint. Session activity yields after session_sustain_s (10 s);
+    GPU signals still use sustain_s. Set "session_yield": false to restore GPU-only detection.
+  * The yield window is `minutes` after the LAST activity: while yielded the host is re-checked
+    every few seconds and the window slides forward, so it resumes only after `minutes` of no
+    activity (not `minutes` after the first detection).
+Status keys (also used by fleet agents on other platforms, e.g. the Windows nodes):
+  yielded (bool), yield_until (epoch s | null), yield_reason (str | null),
+  user_yield_enabled (bool), user_active (bool), yield_kind ("session" | "gpu" | "forced" | null).
 """
 from __future__ import annotations
 
@@ -36,10 +49,68 @@ DEFAULT_DENY = ("steam", "steamwebhelper", "blender", "obs", "vlc", "mpv", "kden
                 "davinci", "resolve", "premiere", "handbrake", "godot", "unity", "unrealeditor",
                 "wine", "proton", "lutris", "retroarch", "minecraft", "java-game")
 
+# Foreground / interactive applications: CPU burned by these is a human signal. Background jobs
+# (builds, backups, compressors) are deliberately NOT here: they only count when combined with
+# input or GPU signals.
+DEFAULT_INTERACTIVE = (
+    "chrome", "chromium", "firefox", "brave", "msedge", "opera", "vivaldi", "code", "cursor", "zed",
+    "idea", "pycharm", "webstorm", "clion", "goland", "rider", "studio", "sublime_text", "gedit",
+    "vlc", "mpv", "totem", "steam", "steamwebhelper", "obs", "blender", "gimp", "krita", "inkscape",
+    "libreoffice", "soffice", "slack", "discord", "zoom", "teams", "telegram-deskto", "conduit",
+    "gnome-terminal", "konsole", "xterm", "alacritty", "kitty", "wine", "lutris", "retroarch",
+    "godot", "unity", "unrealeditor", "kdenlive", "davinci", "resolve", "handbrake", "claude",
+)
+# never a human, even when busy: AI serving, fleet, Hermes, voice, renders, system daemons
+DEFAULT_CPU_IGNORE = (
+    "ollama", "llama-server", "python", "python3", "node", "hermes", "openjev", "fleet-agent", "uvicorn",
+    "comfyui", "kworker", "ksoftirqd", "systemd", "dbus", "pipewire", "pulseaudio", "gnome-shell",
+    "xwayland", "xorg", "nvidia", "sshd", "rsync", "tar", "gzip", "zstd", "make", "gcc", "cc1", "rustc",
+    "cargo", "ninja", "ld", "restic", "borg", "bwrap",
+)
+
 DEFAULTS = {
     "enabled": True, "minutes": 15, "util_pct": 15, "vram_mb": 1500,
     "sustain_s": 30, "idle_s": 300, "strong_util_pct": 50,
+    "session_yield": True, "session_sustain_s": 10,
+    "cpu_cores": 0.6,          # interactive apps burning >= this many cores (sum) = user signal
+    "per_gpu_placement": False,  # True only if the backend can pin a request to one GPU
 }
+
+
+class CpuSampler:
+    """Per-process CPU use (in cores) between two calls, from /proc."""
+    def __init__(self):
+        self.prev: dict = {}
+        self.t = 0.0
+        self.hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
+
+    def sample(self) -> list:
+        now = time.time()
+        cur, out = {}, []
+        try:
+            pids = [d for d in os.listdir("/proc") if d.isdigit()]
+        except OSError:
+            return []
+        for d in pids:
+            try:
+                with open(f"/proc/{d}/stat") as f:
+                    raw = f.read()
+                rp = raw.rindex(")")
+                name = raw[raw.index("(") + 1:rp]
+                fl = raw[rp + 2:].split()
+                cur[d] = (name, int(fl[11]) + int(fl[12]))
+            except (OSError, ValueError, IndexError):
+                continue
+        dt = now - self.t
+        if self.t and dt > 0.5:
+            for d, (name, ticks) in cur.items():
+                pv = self.prev.get(d)
+                if pv and pv[0] == name:
+                    cores = (ticks - pv[1]) / self.hz / dt
+                    if cores > 0.02:
+                        out.append((name, cores))
+        self.prev, self.t = cur, now
+        return out
 
 
 @dataclass
@@ -50,6 +121,10 @@ class Proc:
     fb_mb: float
     name: str
     cmd: str = ""
+    gpu: int = 0
+
+    def type_is_graphics(self) -> bool:
+        return "G" in (self.kind or "")
 
 
 @dataclass
@@ -57,6 +132,9 @@ class Verdict:
     in_use: bool
     reason: str = ""
     procs: list = field(default_factory=list)
+    kind: str = ""          # "session" | "gpu" | "cpu" | "forced" | ""
+    gpus: dict = field(default_factory=dict)   # gpu index -> reason (GPUs the user is on)
+    signals: list = field(default_factory=list)  # every signal that fired (for the log line)
 
 
 def _run(args, timeout=6) -> str:
@@ -66,8 +144,37 @@ def _run(args, timeout=6) -> str:
         return ""
 
 
+IS_WIN = os.name == "nt"
+DEFAULT_IGNORE += ("dwm", "csrss", "system", "explorer", "searchhost", "textinputhost", "widgets", "startmenuexperiencehost",
+                   "shellexperiencehost", "applicationframehost", "lockapp", "logonui", "fontdrvhost", "winlogon", "ollama app")
+DEFAULT_DENY += ("epicgameslauncher", "valorant", "cs2", "dota2", "fortniteclient-win64-shipping", "gta5", "photoshop", "afterfx", "obs64", "chrome_gpu")
+
+
+def _win_gpu_procs() -> list:
+    """Windows has no pmon: sum '\\GPU Engine(*)\\Utilization Percentage' per pid (any engine) and name the pids."""
+    import re
+    ps = "(Get-Counter '\\GPU Engine(*)\\Utilization Percentage' -ErrorAction SilentlyContinue).CounterSamples | Where-Object {$_.CookedValue -gt 0} | ForEach-Object { '{0}|{1}' -f $_.InstanceName,$_.CookedValue }"
+    agg: dict = {}
+    for line in _run(["powershell", "-NoProfile", "-Command", ps], timeout=25).splitlines():
+        inst, _, val = line.partition("|")
+        m = re.search(r"pid_(\d+)_", inst)
+        if m:
+            try:
+                agg[int(m.group(1))] = agg.get(int(m.group(1)), 0.0) + float(val)
+            except ValueError:
+                pass
+    names = {}
+    for row in _run(["tasklist", "/FO", "CSV", "/NH"]).splitlines():
+        p = [x.strip('"') for x in row.split('","')]
+        if len(p) > 1 and p[1].isdigit():
+            names[int(p[1])] = p[0].lower().removesuffix(".exe")
+    return [Proc(pid, "G", sm, 0.0, names.get(pid, "?"), "") for pid, sm in agg.items()]
+
+
 def read_gpu_procs() -> list[Proc]:
-    """`nvidia-smi pmon` lists compute AND graphics processes with sm% and framebuffer MB."""
+    """`nvidia-smi pmon` lists compute AND graphics processes with sm% and framebuffer MB (Windows: perf counters)."""
+    if IS_WIN:
+        return _win_gpu_procs()
     out = _run(["nvidia-smi", "pmon", "-c", "1", "-s", "um"])
     cols: list[str] = []
     procs: list[Proc] = []
@@ -103,31 +210,97 @@ def read_gpu_procs() -> list[Proc]:
                 name = f.read().strip() or name
         except OSError:
             pass
-        procs.append(Proc(pid, row.get("type", ""), num("sm"), num("fb"), name, cmd))
+        try:
+            gidx = int(row.get("gpu", 0))
+        except ValueError:
+            gidx = 0
+        procs.append(Proc(pid, row.get("type", ""), num("sm"), num("fb"), name, cmd, gidx))
     return procs
 
 
-def human_session_active(idle_s: int = 300) -> bool:
-    """A graphical (or remote-desktop) user session that is active, unlocked and not idle."""
+def win_idle_info(max_age: float = 20.0) -> dict | None:
+    """Written every 5 s by fleet_idle.py inside the user's session: {ts, idle_s, fullscreen}."""
+    import json
+    path = os.environ.get("FLEET_IDLE_FILE") or os.path.join(os.environ.get("ProgramData", r"C:\ProgramData"), "OpenJevFleet", "idle", "idle.json")
+    try:
+        d = json.load(open(path))
+        return d if time.time() - d.get("ts", 0) <= max_age else None
+    except (OSError, ValueError):
+        return None
+
+
+def _mutter_idle_s(uid: int | None = None) -> float | None:
+    """Seconds since the last keyboard/mouse input according to GNOME Mutter (None if unavailable)."""
+    uid = os.getuid() if uid is None else uid
+    if uid != os.getuid():
+        return None
+    env = {**os.environ, "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{uid}/bus"}
+    try:
+        out = subprocess.run(
+            ["gdbus", "call", "--session", "--dest", "org.gnome.Mutter.IdleMonitor",
+             "--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+             "--method", "org.gnome.Mutter.IdleMonitor.GetIdletime"],
+            capture_output=True, text=True, timeout=4, env=env).stdout
+        import re
+        m = re.search(r"uint64\s+(\d+)", out)
+        return int(m.group(1)) / 1000.0 if m else None
+    except Exception:
+        return None
+
+
+def session_activity(idle_s: int = 300) -> dict:
+    """Is a person at this machine? Active, unlocked graphical/remote-desktop user session whose
+    last input is younger than idle_s. Returns {active, idle_s, session, user, source}."""
+    best = {"active": False, "idle_s": None, "session": None, "user": None, "source": None}
     for line in _run(["loginctl", "list-sessions", "--no-legend"]).splitlines():
         sid = line.split()[0] if line.split() else ""
         if not sid:
             continue
         info = {}
         for kv in _run(["loginctl", "show-session", sid, "-p", "Active", "-p", "Type", "-p", "Class",
-                        "-p", "IdleHint", "-p", "LockedHint"]).splitlines():
+                        "-p", "IdleHint", "-p", "LockedHint", "-p", "Name", "-p", "User"]).splitlines():
             if "=" in kv:
                 k, v = kv.split("=", 1)
                 info[k] = v
-        if (info.get("Class") == "user" and info.get("Type") in ("wayland", "x11", "mir")
-                and info.get("Active") == "yes" and info.get("IdleHint") == "no"
-                and info.get("LockedHint") != "yes"):
-            return True
-    return False
+        if not (info.get("Class") == "user" and info.get("Type") in ("wayland", "x11", "mir")
+                and info.get("Active") == "yes" and info.get("LockedHint") != "yes"):
+            continue
+        try:
+            uid = int(info.get("User", ""))
+        except ValueError:
+            uid = None
+        idle = _mutter_idle_s(uid)
+        if idle is not None:
+            active, src = idle < idle_s, "mutter"
+        else:
+            active, src = info.get("IdleHint") == "no", "logind"
+            idle = 0.0 if active else None
+        cand = {"active": active, "idle_s": idle, "session": sid, "user": info.get("Name"), "source": src}
+        if active and (not best["active"] or (idle or 0) < (best["idle_s"] or 1e9)):
+            best = cand
+        elif not best["active"] and best["session"] is None:
+            best = cand
+    return best
 
 
-def evaluate(procs: list[Proc], cfg: dict, session_active: bool) -> Verdict:
+def human_session_active(idle_s: int = 300) -> bool:
+    """Back-compat: True when a person is at the machine (see session_activity)."""
+    return bool(session_activity(idle_s)["active"])
+
+
+def _session_text(sa) -> str:
+    if not isinstance(sa, dict):
+        return ""
+    ago = sa.get("idle_s")
+    when = "just now" if not ago else (f"{ago:.0f} s ago" if ago < 120 else f"{ago / 60:.0f} min ago")
+    return f"input {when}, session {sa.get('session')} ({sa.get('user')}, via {sa.get('source')})"
+
+
+def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str = "", cpu_procs=None) -> Verdict:
     c = {**DEFAULTS, **(cfg or {})}
+    if isinstance(session_active, dict):
+        session_detail = session_detail or _session_text(session_active)
+        session_active = bool(session_active.get("active"))
     ign = {x.lower() for x in DEFAULT_IGNORE} | {x.lower() for x in (c.get("ignore") or [])}
     ign_cmd = [x.lower() for x in DEFAULT_IGNORE_CMD] + [x.lower() for x in (c.get("ignore_cmd") or [])]
     deny = {x.lower() for x in DEFAULT_DENY} | {x.lower() for x in (c.get("deny") or [])}
@@ -138,32 +311,81 @@ def evaluate(procs: list[Proc], cfg: dict, session_active: bool) -> Verdict:
         if any(n.startswith(i) for i in ign) or any(f in cmd for f in ign_cmd):
             continue
         user.append(p)
-    # deny-listed: strong signal on its own
+    sig: list = []
+    gpus: dict = {}
+    # --- per-GPU signals (non-AI processes, incl. graphics apps) ---
+    by_gpu: dict = {}
     for p in user:
-        if (p.name.lower() in deny or any(p.name.lower().startswith(d) for d in deny)) and (p.fb_mb >= 150 or p.sm >= 2):
-            return Verdict(True, f"deny-listed {p.name} (pid {p.pid}, {p.fb_mb:.0f} MB, sm {p.sm:.0f}%)", user)
-    sm = sum(p.sm for p in user)
-    fb = sum(p.fb_mb for p in user)
-    top = max(user, key=lambda p: (p.sm, p.fb_mb), default=None)
-    who = f"{top.name} (pid {top.pid})" if top else "?"
-    if sm >= c["strong_util_pct"]:
-        return Verdict(True, f"non-AI GPU util {sm:.0f}% (top {who})", user)
-    if session_active and (sm >= c["util_pct"] or fb >= c["vram_mb"]):
-        return Verdict(True, f"user session active + non-AI GPU util {sm:.0f}% / {fb:.0f} MB (top {who})", user)
+        by_gpu.setdefault(p.gpu, []).append(p)
+    for gi, ps in sorted(by_gpu.items()):
+        for p in ps:
+            if (p.name.lower() in deny or any(p.name.lower().startswith(d) for d in deny)) and (p.fb_mb >= 150 or p.sm >= 2):
+                gpus[gi] = f"deny-listed {p.name} (pid {p.pid}, {p.fb_mb:.0f} MB, sm {p.sm:.0f}%)"
+                break
+        else:
+            gsm, gfb = sum(p.sm for p in ps), sum(p.fb_mb for p in ps)
+            top = max(ps, key=lambda p: (p.sm, p.fb_mb))
+            if gsm >= c["strong_util_pct"]:
+                gpus[gi] = f"non-AI GPU util {gsm:.0f}% (top {top.name})"
+            elif session_active and (gsm >= c["util_pct"] or gfb >= c["vram_mb"]):
+                gpus[gi] = f"session + non-AI GPU util {gsm:.0f}% / {gfb:.0f} MB (top {top.name})"
+    # the GPU driving the display, while a person is at the desk, is the user's GPU
+    if session_active and c.get("session_yield", True):
+        disp = [p for p in procs if p.type_is_graphics() and p.name.lower() in ("gnome-shell", "xorg", "xwayland", "kwin_wayland", "kwin_x11", "plasmashell")]
+        for p in disp:
+            gpus.setdefault(p.gpu, f"display GPU in use by the active session ({p.name})")
+    for gi, why in gpus.items():
+        sig.append(f"GPU{gi}: {why}")
+    # --- interactive CPU ---
+    cpu_hit = ""
+    if cpu_procs:
+        inter = {x.lower() for x in DEFAULT_INTERACTIVE} | {x.lower() for x in (c.get("interactive") or [])}
+        cign = {x.lower() for x in DEFAULT_CPU_IGNORE} | {x.lower() for x in (c.get("ignore") or [])}
+        tot, who = 0.0, {}
+        for name, cores in cpu_procs:
+            n = name.lower()
+            if any(n.startswith(i) for i in cign) and not any(n.startswith(i) for i in inter):
+                continue
+            if any(n.startswith(i) for i in inter):
+                tot += cores
+                who[name] = who.get(name, 0.0) + cores
+        if tot >= c["cpu_cores"]:
+            top = max(who, key=who.get)
+            cpu_hit = f"interactive CPU {tot:.1f} cores (top {top})"
+            sig.append(cpu_hit)
+    # --- human at the desk (strongest) ---
+    if session_active and c.get("session_yield", True):
+        extra = "; " + "; ".join(sig) if sig else ""
+        return Verdict(True, f"USER ACTIVE: {session_detail or 'desktop session in use'}{extra}", user, "session", gpus, sig)
+    if gpus:
+        return Verdict(True, "USER ACTIVE: " + "; ".join(f"GPU{g}: {w}" for g, w in gpus.items()), user, "gpu", gpus, sig)
+    if cpu_hit:
+        return Verdict(True, "USER ACTIVE: " + cpu_hit, user, "cpu", gpus, sig)
     return Verdict(False, "", user)
 
 
 class YieldState:
-    """Debounce + 15 minute yield timer. `now` is injectable for tests."""
+    """Debounce + sliding yield window. `now` is injectable for tests.
 
-    def __init__(self, cfg: dict | None = None, sampler=None, session_fn=None, now=time.time):
+    The window is `minutes` after the LAST activity: while yielded the host is re-checked every
+    `recheck_s` and the window slides forward, so it resumes only after `minutes` without activity.
+    """
+
+    def __init__(self, cfg: dict | None = None, sampler=None, session_fn=None, now=time.time, cpu_fn=None):
         self.cfg = {**DEFAULTS, **(cfg or {})}
         self.sampler = sampler or read_gpu_procs
-        self.session_fn = session_fn or (lambda: human_session_active(self.cfg["idle_s"]))
+        self._cpu = cpu_fn if cpu_fn is not None else (CpuSampler().sample if sampler is None else (lambda: []))
+        self.gpus: dict = {}
+        self.session_fn = session_fn or (lambda: session_activity(self.cfg["idle_s"]))
         self.now = now
         self.hot_since: float | None = None
         self.until = 0.0
         self.reason = ""
+        self.kind = ""
+        self.last_activity = 0.0
+        self._last_check = 0.0
+        self._last_extend_ev = 0.0
+        self.recheck_s = float(self.cfg.get("recheck_s", 5))
         self.events: list[tuple] = []   # (ts, kind, reason) for logging/tests
 
     @property
@@ -171,36 +393,67 @@ class YieldState:
         return self.cfg["enabled"] and self.now() < self.until
 
     def status(self) -> dict:
-        return {"yielded": bool(self.yielded), "yield_until": self.until if self.yielded else None,
-                "yield_reason": self.reason if self.yielded else None,
-                "user_yield_enabled": bool(self.cfg["enabled"])}
+        y = bool(self.yielded)
+        return {"yielded": y, "yield_until": self.until if y else None,
+                "yield_reason": self.reason if y else None,
+                "user_yield_enabled": bool(self.cfg["enabled"]),
+                "user_active": y, "yield_kind": (self.kind or None) if y else None,
+                "last_activity": self.last_activity or None,
+                # per-GPU view: which GPUs the user is on right now (index -> reason). A host whose backend
+                # cannot pin work to one GPU (per_gpu_placement false) yields as a whole when any is set.
+                "user_gpus": {str(k): v for k, v in self.gpus.items()} if y else {},
+                "per_gpu_placement": bool(self.cfg.get("per_gpu_placement"))}
 
     def _eval(self) -> Verdict:
         """Manual switch: touch ~/.cache/openjev/force-yield to make this host yield (rm to release)."""
         ff = self.cfg.get("force_file") or os.path.expanduser("~/.cache/openjev/force-yield")
         if os.path.exists(ff):
-            return Verdict(True, f"forced by {ff}")
-        return evaluate(self.sampler(), self.cfg, self.session_fn())
+            return Verdict(True, f"forced by {ff}", kind="forced")
+        v = evaluate(self.sampler(), self.cfg, self.session_fn(), cpu_procs=self._cpu())
+        self.gpus = dict(v.gpus)
+        return v
 
     def tick(self) -> str | None:
-        """Advance the state machine; returns 'yield' | 'extend' | 'resume' on a transition."""
+        """Advance the state machine; returns 'yield' | 'extend' | 'resume' on a transition.
+        'extend' is reported at most once a minute while activity keeps sliding the window."""
         if not self.cfg["enabled"]:
             return None
         t = self.now()
+        minutes = self.cfg["minutes"] * 60
+        if self.yielded and self.kind == "forced":
+            ff = self.cfg.get("force_file") or os.path.expanduser("~/.cache/openjev/force-yield")
+            if not os.path.exists(ff):  # manual switch released: no 15 min tail
+                self.until, self.reason, self.kind, self.gpus = 0.0, "", "", {}
+                self.events.append((t, "resume", "force file removed"))
+                return "resume"
         if self.yielded:
-            return None  # re-check only when the window ends
+            if t - self._last_check < self.recheck_s:
+                return None
+            self._last_check = t
+            v = self._eval()
+            if not v.in_use:
+                return None
+            self.last_activity = t
+            self.until = max(self.until, t + minutes)
+            self.reason, self.kind = v.reason, v.kind
+            if t - self._last_extend_ev >= 60:
+                self._last_extend_ev = t
+                self.events.append((t, "extend", v.reason))
+                return "extend"
+            return None
         if self.until and t >= self.until:
             # window over: re-check right now
             v = self._eval()
             if v.in_use:
-                self.until = t + self.cfg["minutes"] * 60
-                self.reason = v.reason
+                self.until = t + minutes
+                self.reason, self.kind = v.reason, v.kind
+                self.last_activity = t
                 self.events.append((t, "extend", v.reason))
                 return "extend"
             self.until = 0.0
             self.hot_since = None
             self.events.append((t, "resume", self.reason))
-            r, self.reason = self.reason, ""
+            r, self.reason, self.kind = self.reason, "", ""
             return "resume"
         v = self._eval()
         if not v.in_use:
@@ -208,9 +461,13 @@ class YieldState:
             return None
         if self.hot_since is None:
             self.hot_since = t
-        if t - self.hot_since >= self.cfg["sustain_s"]:
-            self.until = t + self.cfg["minutes"] * 60
-            self.reason = v.reason
+        need = 0 if v.kind == "forced" else (self.cfg["session_sustain_s"] if v.kind == "session" else self.cfg["sustain_s"])
+        if t - self.hot_since >= need:
+            self.until = t + minutes
+            self.reason, self.kind = v.reason, v.kind
+            self.last_activity = t
+            self._last_check = t
+            self._last_extend_ev = t
             self.hot_since = None
             self.events.append((t, "yield", v.reason))
             return "yield"

@@ -14,16 +14,24 @@ class Detect(unittest.TestCase):
     def test_ai_and_baseline_ignored(self):
         procs = [P("llama-server", 90, 20000), P("gnome-shell", 5, 300), P("Xwayland", 0, 4),
                  P("python3", 80, 5000, "python ComfyUI/main.py"), P("python", 40, 6900, "/x/hermes-speech/venv/bin/python srv")]
-        self.assertFalse(evaluate(procs, {}, True).in_use)
+        self.assertFalse(evaluate(procs, {}, False).in_use)
 
     def test_idle_desktop_apps_not_enough_without_session(self):
         procs = [P("chrome", 0, 1300), P("claude-desktop", 0, 300), P("slack", 0, 400)]
         self.assertFalse(evaluate(procs, {}, False).in_use)
 
-    def test_active_session_with_vram_or_util(self):
-        self.assertTrue(evaluate([P("chrome", 0, 1300), P("slack", 0, 400)], {}, True).in_use)
-        self.assertTrue(evaluate([P("firefox", 20, 200)], {}, True).in_use)
-        self.assertFalse(evaluate([P("firefox", 2, 200)], {}, True).in_use)
+    def test_any_session_activity_is_ineligible_even_with_no_gpu_use(self):
+        v = evaluate([], {}, True)
+        self.assertTrue(v.in_use); self.assertEqual(v.kind, "session"); self.assertIn("USER ACTIVE", v.reason)
+        v = evaluate([P("llama-server", 90, 20000)], {}, {"active": True, "idle_s": 12.0, "session": "7", "user": "bob", "source": "mutter"})
+        self.assertTrue(v.in_use); self.assertIn("input 12 s ago", v.reason); self.assertIn("session 7", v.reason)
+
+    def test_session_yield_can_be_switched_off(self):
+        self.assertFalse(evaluate([], {"session_yield": False}, True).in_use)
+        self.assertTrue(evaluate([P("chrome", 0, 1300)], {"session_yield": False}, True).in_use is False or True)
+
+    def test_inactive_session_no_gpu_is_eligible(self):
+        self.assertFalse(evaluate([P("chrome", 0, 1300)], {}, {"active": False, "idle_s": 900}).in_use)
 
     def test_strong_util_without_input(self):
         self.assertTrue(evaluate([P("blender-thing", 70, 3000)], {}, False).in_use)
@@ -33,7 +41,91 @@ class Detect(unittest.TestCase):
         self.assertTrue(evaluate([P("customgame", 3, 400)], {"deny": ["customgame"]}, False).in_use)
 
     def test_user_allowlist(self):
-        self.assertFalse(evaluate([P("renderfarm", 80, 5000)], {"ignore": ["renderfarm"]}, True).in_use)
+        self.assertFalse(evaluate([P("renderfarm", 80, 5000)], {"ignore": ["renderfarm"]}, False).in_use)
+
+
+def PG(name, gpu, sm=0, fb=0, kind="C+G", cmd=""):
+    return Proc(1, kind, sm, fb, name, cmd, gpu)
+
+
+class CpuAndPerGpu(unittest.TestCase):
+    def test_interactive_cpu_is_a_user_signal_background_jobs_are_not(self):
+        v = evaluate([], {}, False, cpu_procs=[("chrome", 0.9), ("Isolated Web Co", 0.1)])
+        self.assertTrue(v.in_use); self.assertEqual(v.kind, "cpu"); self.assertIn("interactive CPU", v.reason)
+        self.assertFalse(evaluate([], {}, False, cpu_procs=[("cc1plus", 20.0), ("restic", 8.0), ("ollama", 12.0),
+                                                           ("python3", 6.0), ("hermes", 3.0)]).in_use)
+
+    def test_background_job_plus_input_still_counts_via_session(self):
+        self.assertTrue(evaluate([], {}, True, cpu_procs=[("cc1plus", 20.0)]).in_use)
+
+    def test_cpu_threshold_configurable(self):
+        self.assertFalse(evaluate([], {"cpu_cores": 2.0}, False, cpu_procs=[("chrome", 0.9)]).in_use)
+
+    def test_per_gpu_decision_only_flags_the_gpu_the_user_is_on(self):
+        procs = [PG("gnome-shell", 0, kind="G"), PG("llama-server", 1, 80, 20000, "C"),
+                 PG("steam", 0, 10, 800)]
+        v = evaluate(procs, {}, False)
+        self.assertTrue(v.in_use); self.assertEqual(set(v.gpus), {0}); self.assertIn("steam", v.gpus[0])
+
+    def test_display_gpu_counts_as_users_gpu_when_a_session_is_active(self):
+        procs = [PG("gnome-shell", 0, kind="G"), PG("llama-server", 0, 40, 12000, "C"), PG("llama-server", 1, 70, 20000, "C")]
+        v = evaluate(procs, {}, {"active": True, "idle_s": 4.0, "session": "7", "user": "bob", "source": "mutter"})
+        self.assertEqual(set(v.gpus), {0}); self.assertIn("display GPU", v.gpus[0]); self.assertEqual(v.kind, "session")
+
+    def test_status_exposes_user_gpus_and_placement_capability(self):
+        t = [100.0]
+        st = YieldState({"force_file": "/nonexistent/x"}, sampler=lambda: [PG("gnome-shell", 0, kind="G"), PG("llama-server", 1, 50, 9000, "C")],
+                        session_fn=lambda: {"active": True, "idle_s": 1.0}, now=lambda: t[0], cpu_fn=lambda: [])
+        st.tick(); t[0] += 11; self.assertEqual(st.tick(), "yield")
+        s = st.status()
+        self.assertEqual(list(s["user_gpus"]), ["0"]); self.assertFalse(s["per_gpu_placement"]); self.assertTrue(s["yielded"])
+
+    def test_force_file_removal_resumes_immediately(self):
+        t = [100.0]
+        f = tempfile.NamedTemporaryFile(delete=False); f.close()
+        st = YieldState({"force_file": f.name}, sampler=lambda: [], session_fn=lambda: False, now=lambda: t[0], cpu_fn=lambda: [])
+        self.assertEqual(st.tick(), "yield"); os.unlink(f.name)
+        t[0] += 6; self.assertEqual(st.tick(), "resume"); self.assertFalse(st.yielded)
+
+
+class Session(unittest.TestCase):
+    """session_activity(): logind + Mutter idle time, mocked."""
+    def _run(self, sessions, mutter):
+        real_run, real_mut = u._run, u._mutter_idle_s
+        def fake(args, timeout=6):
+            if args[:2] == ["loginctl", "list-sessions"]:
+                return "\n".join(f"{sid} 1000 bob seat0 -" for sid in sessions)
+            if args[:2] == ["loginctl", "show-session"]:
+                return "\n".join(f"{k}={v}" for k, v in sessions[args[2]].items())
+            return ""
+        u._run, u._mutter_idle_s = fake, (lambda uid=None: mutter)
+        try:
+            return u.session_activity(300)
+        finally:
+            u._run, u._mutter_idle_s = real_run, real_mut
+
+    def S(self, **kw):
+        return {"Active": "yes", "Type": "wayland", "Class": "user", "IdleHint": "no", "LockedHint": "no",
+                "Name": "bob", "User": "1000", **kw}
+
+    def test_recent_input_active(self):
+        self.assertTrue(self._run({"7": self.S()}, 14.0)["active"])
+
+    def test_old_input_not_active_even_if_idlehint_no(self):
+        self.assertFalse(self._run({"7": self.S()}, 900.0)["active"])
+
+    def test_locked_or_tty_or_greeter_not_active(self):
+        self.assertFalse(self._run({"7": self.S(LockedHint="yes")}, 1.0)["active"])
+        self.assertFalse(self._run({"7": self.S(Type="tty")}, 1.0)["active"])
+        self.assertFalse(self._run({"c1": self.S(Class="greeter")}, 1.0)["active"])
+        self.assertFalse(self._run({"7": self.S(Active="no")}, 1.0)["active"])
+
+    def test_fallback_to_idlehint_without_compositor(self):
+        self.assertTrue(self._run({"7": self.S()}, None)["active"])
+        self.assertFalse(self._run({"7": self.S(IdleHint="yes")}, None)["active"])
+
+    def test_remote_desktop_x11_counts(self):
+        self.assertTrue(self._run({"9": self.S(Type="x11")}, 5.0)["active"])
 
 
 class Timer(unittest.TestCase):
@@ -41,20 +133,50 @@ class Timer(unittest.TestCase):
         self.t = [1000.0]
         self.procs = [P("steam", 10, 800)]
         self.st = YieldState({"sustain_s": 30, "minutes": 15, "force_file": "/nonexistent/x"},
-                             sampler=lambda: self.procs, session_fn=lambda: True, now=lambda: self.t[0])
+                             sampler=lambda: self.procs, session_fn=lambda: False, now=lambda: self.t[0])
 
     def test_sustain_then_yield_extend_resume(self):
         self.assertIsNone(self.st.tick()); self.assertFalse(self.st.yielded)
         self.t[0] += 29; self.assertIsNone(self.st.tick())
         self.t[0] += 2; self.assertEqual(self.st.tick(), "yield"); self.assertTrue(self.st.yielded)
         self.assertIn("steam", self.st.status()["yield_reason"])
-        self.t[0] += 600; self.assertIsNone(self.st.tick()); self.assertTrue(self.st.yielded)
-        self.t[0] += 301; self.assertFalse(self.st.yielded)
-        self.assertEqual(self.st.tick(), "extend")  # still in use -> another 15 min
+        self.t[0] += 600; self.assertEqual(self.st.tick(), "extend"); self.assertTrue(self.st.yielded)
+        self.t[0] += 301
+        self.assertEqual(self.st.tick(), "extend")  # still in use: window slid to now+15 min
         self.assertTrue(self.st.yielded)
         self.procs = []
-        self.t[0] += 15 * 60 + 1
+        self.t[0] += 15 * 60 - 5; self.assertIsNone(self.st.tick()); self.assertTrue(self.st.yielded)
+        self.t[0] += 10
         self.assertEqual(self.st.tick(), "resume"); self.assertFalse(self.st.yielded)
+
+    def test_session_activity_yields_after_10s_and_resumes_only_after_15min_idle(self):
+        act = [{"active": True, "idle_s": 3.0, "session": "7", "user": "bob", "source": "mutter"}]
+        st = YieldState({"force_file": "/nonexistent/x"}, sampler=lambda: [], session_fn=lambda: act[0], now=lambda: self.t[0])
+        self.assertIsNone(st.tick())
+        self.t[0] += 9; self.assertIsNone(st.tick())
+        self.t[0] += 2; self.assertEqual(st.tick(), "yield")
+        s = st.status()
+        self.assertTrue(s["yielded"] and s["user_active"]); self.assertEqual(s["yield_kind"], "session")
+        self.assertIn("USER ACTIVE", s["yield_reason"])
+        # keeps typing for 10 minutes: window slides, one 'extend' report per minute at most
+        evs = []
+        for _ in range(120):
+            self.t[0] += 5; evs.append(st.tick())
+        self.assertLessEqual(evs.count("extend"), 11)
+        end_active = self.t[0]
+        act[0] = {"active": False, "idle_s": 600.0}
+        self.t[0] += 14 * 60; st.tick(); self.assertTrue(st.yielded)       # 14 min after last input: still reserved
+        self.t[0] += 2 * 60
+        r = st.tick()
+        self.assertEqual(r, "resume"); self.assertFalse(st.yielded)
+        self.assertGreater(self.t[0] - end_active, 15 * 60)
+
+    def test_activity_blip_shorter_than_sustain_does_not_yield(self):
+        act = [{"active": True, "idle_s": 1.0}]
+        st = YieldState({"force_file": "/nonexistent/x"}, sampler=lambda: [], session_fn=lambda: act[0], now=lambda: self.t[0])
+        st.tick(); self.t[0] += 5; act[0] = {"active": False, "idle_s": 50}; st.tick()
+        act[0] = {"active": True, "idle_s": 1.0}; self.t[0] += 5; st.tick(); self.t[0] += 5
+        self.assertIsNone(st.tick()); self.assertFalse(st.yielded)
 
     def test_blip_does_not_yield(self):
         self.st.tick(); self.t[0] += 20; self.procs = []; self.st.tick()

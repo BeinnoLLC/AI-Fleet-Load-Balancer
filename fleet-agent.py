@@ -149,7 +149,8 @@ def main() -> int:
             ystate = YieldState({k: (float(cfg[e]) if k != "enabled" else True)
                                  for k, e in (("minutes", "YIELD_MINUTES"), ("util_pct", "YIELD_UTIL_PCT"),
                                               ("vram_mb", "YIELD_VRAM_MB"), ("sustain_s", "YIELD_SUSTAIN_S"),
-                                              ("idle_s", "YIELD_IDLE_S")) if e in cfg})
+                                              ("idle_s", "YIELD_IDLE_S"), ("session_sustain_s", "YIELD_SESSION_SUSTAIN_S"),
+                                              ("cpu_cores", "YIELD_CPU_CORES")) if e in cfg})
         except Exception as e:
             print(f"fleet-agent: user-yield disabled ({e})", file=sys.stderr)
     interval = float(cfg.get("PUSH_INTERVAL", "5"))
