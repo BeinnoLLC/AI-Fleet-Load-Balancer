@@ -300,6 +300,17 @@ class LocalApi(unittest.TestCase):
         self.assertTrue(call("GET", "/v1/gizmo/status", hdr=H)[1]["configured"])
         self.assertEqual(call("GET", "/v1/jobs/nope", hdr=H)[0], 404)
         self.assertEqual(call("POST", "/v1/pcs/ghost/preflight", {}, H)[0], 404)
+        # empty site: all 11 PCs of the range are listed; disk info present; Gizmo form saves and never echoes the password
+        a2 = api.Api(fsite.Site(d + "/site2"), fg.Creds(d + "/g2.enc", d + "/k2"), ("192.168.1.101", "192.168.1.111"))
+        rows = a2.pcs()
+        self.assertEqual(len(rows), 11); self.assertEqual(rows[0]["name"], "pc-101"); self.assertIn("not installed", rows[0]["state_text"])
+        self.assertIn("free_gb", a2.disk()); self.assertEqual(a2.disk()["needed_gb"], 12)
+        self.assertEqual(a2.gizmo_status(), {"configured": False})
+        a2.creds.set("http://127.0.0.1:9", "op", "s3cret-pw")
+        st = a2.gizmo_status()
+        self.assertTrue(st["configured"]); self.assertFalse(st["connected"]); self.assertNotIn("s3cret-pw", json.dumps(st))
+        sc, pj = call("PUT", "/v1/gizmo/credentials", {"url": "http://127.0.0.1:9", "user": "op", "password": "s3cret-pw"}, H)
+        self.assertEqual(sc, 200); self.assertNotIn("s3cret-pw", json.dumps(pj))
         html = urllib.request.urlopen(urllib.request.Request(base + "/ui")).read().decode()
         self.assertIn(a.token, html)                                                      # same-origin page carries the token
         self.assertEqual(call("GET", "/v1/pcs", hdr={**H, "Host": "evil.example"})[0], 403)     # DNS-rebinding guard

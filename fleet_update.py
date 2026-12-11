@@ -149,6 +149,27 @@ def run_postinstall() -> None:
             fc.log(f"postinstall failed: {e}")
 
 
+def ensure_site_unit() -> bool:
+    """Self-heal: the first update that ships postinstall.py is swapped in by the OLD updater, which never runs it.
+    Root only. Runs postinstall when the site unit is missing or differs from the one in the current release."""
+    try:
+        if os.name != "posix" or os.geteuid() != 0 or not os.path.exists("/run/systemd/system"):
+            return False
+        cur = os.path.join(fp.APP_ROOT, "current")
+        src = os.path.join(cur, "fleet-pkg", "phase2", "openjev-fleet-site.service")
+        dst = "/etc/systemd/system/openjev-fleet-site.service"
+        if not os.path.exists(src) or not os.path.exists(os.path.join(cur, "postinstall.py")):
+            return False
+        stale = not os.path.exists(dst) or open(dst).read() != open(src).read()
+        if stale:
+            fc.log("site unit missing or stale: running postinstall")
+            run_postinstall()
+        return stale
+    except Exception as e:
+        fc.log(f"ensure_site_unit failed: {e}")
+        return False
+
+
 def default_health(since: float, timeout: float = 120.0) -> bool:
     """New release is healthy when its heartbeat service reports ok after the swap."""
     hb = os.path.join(fp.DATA_DIR, "heartbeat.json")
@@ -183,6 +204,8 @@ def rollback(reason: str = "manual", restart=default_restart) -> dict:
 def update(cfg: dict, force: bool = False, version: str | None = None, restart=default_restart, health=default_health,
            dry_run: bool = False) -> dict:
     """One update pass; also records `last_check` (every attempt, incl. up-to-date and errors) in state.json."""
+    if not dry_run and not os.environ.get("FLEET_NO_POSTINSTALL"):
+        ensure_site_unit()
     res = _update(cfg, force, version, restart, health, dry_run)
     if not dry_run:
         try:

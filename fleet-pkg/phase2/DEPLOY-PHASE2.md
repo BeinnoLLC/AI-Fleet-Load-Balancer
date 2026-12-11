@@ -52,3 +52,9 @@ A PC takes AI work only when Gizmo reports it **locked** and with **no session**
 
 `GET/PUT /v1/settings`: `require_gizmo` (true), `settle_s` (60), `gizmo_stale_s` (15), `gpu_check` (false), `minutes` (15, only for gpu_check), `ctx`.
 The site's tunnel state frames carry per PC: ip, gpu, vram_gb, models, yielded/yield_reason/yield_until, locked, session_user, customer_active, agent version, last enroll/seen, uptime, power, needs_rerun (no tokens).
+
+## Panel additions (release after 184937)
+- `/ui` has a "Gizmo connection" form (URL prefilled http://192.168.1.1, user, password): Save stores it encrypted on the VM and shows connected / host count / field names used; the password is never returned.
+- The PC list always shows every IP of the range (default .101-.111) as "not installed / unknown|PC on|PC off", merged by IP/name with Gizmo hosts and enrolled PCs. A TCP discovery sweep runs at start and every 10 min; the Discover button runs it now.
+- The top of the page shows VM free disk against the ~12 GB needed and the status of each asset/model download; "Retry downloads" (`POST /v1/provision`) re-runs provisioning without waiting for the 10 min cycle. `GET /v1/disk` returns the same.
+- Self-heal: the heartbeat (root) and each update start check that `openjev-fleet-site.service` exists and matches the release; if not, `postinstall.py` runs.

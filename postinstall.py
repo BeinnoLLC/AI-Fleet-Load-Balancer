@@ -9,7 +9,7 @@ import sys
 here = os.path.dirname(os.path.abspath(__file__))
 unit_src = os.path.join(here, "fleet-pkg", "phase2", "openjev-fleet-site.service")
 dst = "/etc/systemd/system/openjev-fleet-site.service"
-if os.name != "posix" or not os.path.exists("/run/systemd/system") or not os.path.exists(unit_src):
+if os.name != "posix" or os.geteuid() != 0 or os.environ.get("FLEET_NO_POSTINSTALL") or not os.path.exists("/run/systemd/system") or not os.path.exists(unit_src):
     sys.exit(0)
 changed = not os.path.exists(dst) or open(dst).read() != open(unit_src).read()
 if changed:

@@ -196,8 +196,16 @@ def heartbeat_once(cfg: dict, node: dict) -> tuple[int, dict]:
 def heartbeat_loop(cfg: dict) -> None:
     interval = max(10.0, float(cfg.get("FLEET_HEARTBEAT_S", "45")))
     hb_file = os.path.join(fp.DATA_DIR, "heartbeat.json")
+    last_heal = 0.0
     while True:
         ok, err = False, ""
+        if cfg.get("FLEET_ROLE", "site-controller") == "site-controller" and time.time() - last_heal > 300 and not os.environ.get("FLEET_NO_POSTINSTALL"):   # runs as root: make sure the site unit exists
+            last_heal = time.time()
+            try:
+                import fleet_update
+                fleet_update.ensure_site_unit()
+            except Exception as e:
+                log(f"self-heal: {e}")
         try:
             node = ensure_joined(cfg)
             code, resp = heartbeat_once(cfg, node)

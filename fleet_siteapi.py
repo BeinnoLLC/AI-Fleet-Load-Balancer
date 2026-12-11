@@ -54,6 +54,7 @@ class Api:
     def __init__(self, site: fs_.Site, creds: fg.Creds, pc_range=("192.168.1.101", "192.168.1.111")):
         self.site, self.creds, self.pc_range = site, creds, pc_range
         self.token = self._token()
+        self.disc = {"at": 0, "hosts": []}
         self.enroll_script = lambda: open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet-pkg", "windows", "enroll-gizmo.ps1")).read()
 
     def _token(self):
@@ -71,11 +72,48 @@ class Api:
         c = self.creds.get()
         if not c:
             raise fg.GizmoError("Gizmo credentials not set (PUT /v1/gizmo/credentials)")
-        return fg.Gizmo(c["url"], c["user"], c["password"])
+        key = (c["url"], c["user"], c["password"])
+        if getattr(self, "_gz_key", None) != key:       # keep one client so the host list cache (60 s) is effective
+            self._gz_key, self._gz = key, fg.Gizmo(*key)
+        return self._gz
 
     def range_ips(self):
         a, b = (int(ipaddress.ip_address(x)) for x in self.pc_range)
         return [str(ipaddress.ip_address(i)) for i in range(a, b + 1)]
+
+    def discover_refresh(self):
+        try:
+            self.disc = {"at": time.time(), "hosts": self.discover()}
+        except Exception:
+            pass
+
+    def start_discovery(self, every=600):
+        def loop():
+            while True:
+                self.discover_refresh()
+                time.sleep(every)
+        threading.Thread(target=loop, daemon=True, name="discover").start()
+
+    def gizmo_status(self):
+        """Connection check for the panel form. Never returns the password."""
+        c = self.creds.get()
+        if not c:
+            return {"configured": False}
+        out = {"configured": True, "url": c["url"], "user": c["user"]}
+        try:
+            g = self.gizmo()
+            hs = g.hosts()
+            out.update(connected=True, hosts=len(hs), fields_used=(hs[0].get("fields") if hs else None), unreadable=[h["name"] for h in hs if not h.get("known")],
+                       spec_status_fields=g.status_fields())
+        except fg.GizmoError as e:
+            out.update(connected=False, error=str(e))
+        return out
+
+    def disk(self):
+        import shutil
+        free = shutil.disk_usage(self.site.dir).free / 1024 ** 3
+        return {"path": self.site.dir, "free_gb": round(free, 1), "needed_gb": 12, "ok": free >= 12, "assets_min_gb": 4, "models_min_gb": 6,
+                "provision": self.site.prov_status}
 
     def discover(self):
         ips = self.range_ips()
@@ -102,10 +140,30 @@ class Api:
 
     def pcs(self):
         rows = {p["name"]: p for p in self.site.pc_list()}
+        by_ip = {r["ip"]: r for r in rows.values() if r.get("ip")}
+        disc = {d["ip"]: d for d in self.disc.get("hosts", [])}
         for n, h in list(self.site.gizmo.items()):
-            r = rows.setdefault(n, {"name": n, "ip": h.get("ip"), "status": "not-enrolled", "online": False, "installed": False})
+            r = rows.get(n) or by_ip.get(h.get("ip"))
+            if r is None:
+                r = rows[n] = {"name": n, "ip": h.get("ip"), "status": "not-enrolled", "online": False, "installed": False}
+                if h.get("ip"):
+                    by_ip[h["ip"]] = r
             r["gizmo"] = {"locked": h.get("locked"), "session": h.get("session"), "user": h.get("session_user"), "known": h.get("known"),
                           "state": h.get("state"), "off": h.get("off"), "fields": h.get("fields")}
+        for ip in self.range_ips():          # every PC of the configured range is listed, even before Gizmo/enrollment knows it
+            if ip not in by_ip:
+                d = disc.get(ip) or {}
+                nm = fs_.slug(d.get("name") or "") if d.get("name") else "pc-" + ip.rsplit(".", 1)[1]
+                if nm in rows:
+                    nm = "pc-" + ip.rsplit(".", 1)[1]
+                rows[nm] = by_ip[ip] = {"name": nm, "ip": ip, "status": "not-installed", "online": False, "installed": False}
+        for r in rows.values():
+            d = disc.get(r.get("ip")) or {}
+            if d and r.get("status") == "not-installed":
+                r["power"] = "on" if d.get("up") else "off"
+                r["seen_ports"] = d.get("ports")
+            if r.get("status") in ("not-installed", "not-enrolled"):
+                r["state_text"] = "not installed / " + ("unknown" if not d else ("PC on" if d.get("up") else "PC off or unreachable"))
         for r in rows.values():
             gzh = r.get("gizmo") or {}
             if r.get("installed") and not r.get("online") and r.get("ip"):
@@ -208,13 +266,21 @@ class Api:
 UI = """<!doctype html><meta charset=utf-8><title>OpenJev PCs</title><style>
 body{font:14px system-ui;margin:16px}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #ddd;padding:5px 8px;text-align:left}
 button{margin:0 2px}.ok{color:#080}.warn{color:#b60}.bad{color:#b00}pre{background:#f6f6f6;padding:8px;max-height:220px;overflow:auto}</style>
-<h3>Ollama nodes (medianet PCs) <button onclick=act('/v1/pcs/install-all')>Install all</button> <button onclick=act('/v1/pcs/rerun-all')>Re-run all now</button> <button onclick=act('/v1/pcs/remove-all')>Remove all</button> <button onclick=load()>Refresh</button></h3>
+<h3>Ollama nodes (medianet PCs) <button onclick=act('/v1/pcs/install-all')>Install all</button> <button onclick=act('/v1/pcs/rerun-all')>Re-run all now</button> <button onclick=act('/v1/pcs/remove-all')>Remove all</button> <button onclick=act('/v1/discover')>Discover</button> <button onclick=act('/v1/provision')>Retry downloads</button> <button onclick=load()>Refresh</button></h3>
+<div id=disk></div>
+<fieldset><legend>Gizmo connection</legend><form onsubmit="return saveGz()" autocomplete=off>
+URL <input id=gu value="http://192.168.1.1" size=24> user <input id=gn autocomplete=off size=14> password <input id=gp type=password autocomplete=new-password size=14>
+<button type=submit>Save &amp; test</button> <span id=gs></span></form></fieldset>
 <table id=t></table><pre id=out></pre><script>
 const TOKEN="__TOKEN__";const H={'X-Fleet-Api':TOKEN,'Content-Type':'application/json'};
 async function api(m,p,b){const r=await fetch(p,{method:m,headers:H,body:b?JSON.stringify(b):undefined});return r.json()}
 async function act(p){const j=await api('POST',p,{});out.textContent=JSON.stringify(j,null,1);poll(j);load()}
 async function poll(j){const ids=(j.jobs||[]).concat(j.job?[j.job]:[]);for(const id of ids){for(let i=0;i<60;i++){const r=await api('GET','/v1/jobs/'+id);out.textContent=JSON.stringify(r,null,1);if(r.status=='done'||r.status=='failed')break;await new Promise(x=>setTimeout(x,2000))}}}
-async function load(){const r=await api('GET','/v1/pcs');t.innerHTML='<tr><th>PC<th>IP<th>State / reason<th>Gizmo<th>GPU<th>Models<th>User<th>Last enroll / uptime<th>Actions</tr>'+r.pcs.map(p=>{const s=p.yielded?`<span class=warn>not eligible</span> ${p.yield_reason||''}`:(p.online?'<span class=ok>online</span>':`<span class=bad>${p.status}</span>`);
+async function saveGz(){const b={url:gu.value,user:gn.value,password:gp.value};gp.value='';gs.textContent='testing...';
+const j=await api('PUT','/v1/gizmo/credentials',b);showGz(j);return false}
+function showGz(j){gs.innerHTML=!j.configured?'<span class=warn>not configured</span>':(j.connected?`<span class=ok>connected</span>, ${j.hosts} hosts; fields used: lock=${(j.fields_used||{}).locked}, session=${((j.fields_used||{}).session||[]).join('/')}${(j.unreadable||[]).length?' <b class=bad>unreadable: '+j.unreadable.join(',')+'</b>':''}`:`<span class=bad>not connected</span> ${j.error||''}`);if(j.user)gn.value=j.user;if(j.url)gu.value=j.url}
+api('GET','/v1/gizmo/status').then(showGz);
+async function load(){const r=await api('GET','/v1/pcs');const d=r.disk;disk.innerHTML=`VM disk free: <b class=${d.ok?'ok':'bad'}>${d.free_gb} GB</b> (needs about ${d.needed_gb} GB: assets &ge;${d.assets_min_gb}, models &ge;${d.models_min_gb}) &mdash; downloads: ${Object.entries(d.provision||{}).map(([k,v])=>k+': '+v).join('; ')||'none yet'}`;t.innerHTML='<tr><th>PC<th>IP<th>State / reason<th>Gizmo<th>GPU<th>Models<th>User<th>Last enroll / uptime<th>Actions</tr>'+r.pcs.map(p=>{const s=p.yielded?`<span class=warn>not eligible</span> ${p.yield_reason||''}`:(p.online?'<span class=ok>online</span>':`<span class=bad>${p.state_text||p.status}</span>`);
 return `<tr><td>${p.name}<td>${p.ip||''}<td>${s}<td>${p.gizmo?(p.gizmo.known?((p.gizmo.locked?'locked':'<b>unlocked</b>')+', '+(p.gizmo.session?('session '+(p.gizmo.user||'')):'no session')):'<span class=bad>unknown</span>'):'-'}<td>${p.gpu||''} ${p.vram_gb||''}<td>${(p.models||[]).join(', ')}<td>${p.user||''}<td>${p.needs_rerun?'<b class=bad>needs re-run</b> ':''}${p.last_enroll_s_ago==null?'-':Math.round(p.last_enroll_s_ago/60)+' min ago'} / ${p.uptime_s==null?'-':Math.round(p.uptime_s/60)+' min'}<td>
 <button onclick="act('/v1/pcs/${p.name}/preflight')">Preflight</button><button onclick="act('/v1/pcs/${p.name}/install')">Install</button><button onclick="act('/v1/pcs/${p.name}/update')">Update</button><button onclick="act('/v1/pcs/${p.name}/rerun')">Re-run now</button><button onclick="act('/v1/pcs/${p.name}/remove')">Remove</button><button onclick="act('/v1/pcs/${p.name}/logs')">Logs</button></tr>`}).join('')}
 load();setInterval(load,10000)</script>"""
@@ -280,7 +346,8 @@ def make_handler(api: Api, edge: Edge | None = None, lan=False):
             s = api.site
             try:
                 if p[:2] == ["v1", "pcs"] and method == "GET" and len(p) == 2:
-                    return self._send(200, {"pcs": api.pcs(), "models_cached": s.prov_status, "site_range": api.pc_range})
+                    return self._send(200, {"pcs": api.pcs(), "models_cached": s.prov_status, "site_range": api.pc_range, "disk": api.disk(),
+                                            "discovered_at": api.disc["at"] or None})
                 if p[:2] == ["v1", "pcs"] and method == "POST" and len(p) == 3 and p[2] == "install-all":
                     return self._send(200, api.install(all_=True))
                 if p[:2] == ["v1", "pcs"] and method == "POST" and len(p) == 3 and p[2] == "rerun-all":
@@ -306,17 +373,19 @@ def make_handler(api: Api, edge: Edge | None = None, lan=False):
                     j = s.jobs.get(p[2])
                     return self._send(200 if j else 404, j or {"error": "unknown job"})
                 if p == ["v1", "discover"]:
-                    return self._send(200, {"hosts": api.discover()})
+                    api.discover_refresh()
+                    return self._send(200, {"hosts": api.disc["hosts"], "at": api.disc["at"]})
+                if p == ["v1", "disk"]:
+                    return self._send(200, api.disk())
+                if p == ["v1", "provision"] and method == "POST":
+                    threading.Thread(target=s.provision_once, daemon=True).start()
+                    return self._send(200, {"ok": True, "note": "provisioning re-run started; see /v1/disk"})
                 if p == ["v1", "gizmo", "credentials"] and method == "PUT":
                     api.creds.set(body["url"], body["user"], body["password"])
-                    return self._send(200, {"ok": True, "stored": "encrypted, VM only"})
+                    api.refresh_gizmo()
+                    return self._send(200, {"ok": True, "stored": "encrypted, VM only", **api.gizmo_status()})
                 if p == ["v1", "gizmo", "status"]:
-                    c = api.creds.get()
-                    try:
-                        hs = api.gizmo().hosts() if c else None
-                    except fg.GizmoError as e:
-                        return self._send(200, {"configured": bool(c), "error": str(e)})
-                    return self._send(200, {"configured": bool(c), "url": (c or {}).get("url"), "hosts": len(hs or [])})
+                    return self._send(200, api.gizmo_status())
                 if p == ["v1", "settings"]:
                     if method == "PUT":
                         bad = _check_settings(body)

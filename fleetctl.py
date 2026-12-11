@@ -132,6 +132,7 @@ def cmd_site(a) -> int:
         url = fc.hub_url(cfg, node).replace("https://", "wss://").replace("http://", "ws://") + "/fleet/tunnel"
         import ssl
         fleet_tunnel.TunnelClient(url, {"Authorization": f"Bearer {node['token']}", **fc.cf_headers(cfg)}, site.handle, site.state_frame).start()
+    api.start_discovery(600)   # TCP sweep of the PC range at start and every 10 min
     def loop():
         tick = 0
         while True:
