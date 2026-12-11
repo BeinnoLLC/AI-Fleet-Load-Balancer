@@ -23,7 +23,7 @@ ENV_KEYS = ("FLEET_CACHE_DIR", "FLEET_CACHE_MOUNT", "FLEET_API_TOKEN_READERS", "
             "FLEET_ACCESS_TEAM", "FLEET_ACCESS_AUD", "FLEET_PC_FROM", "FLEET_PC_TO")
 SETTING_KEYS = ("require_gizmo", "settle_s", "gizmo_stale_s", "gpu_check", "minutes", "ctx")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9_.:/,@+=-]{0,200}$")
-OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token")
+OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token", "gizmo_probe")
 NFS_SERVERS_DEFAULT = "192.168.1.100"
 MOUNTPOINT = re.compile(r"^/mnt/[A-Za-z0-9_.-]{1,40}$")
 EXPORT = re.compile(r"^/mnt/user/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
@@ -80,7 +80,7 @@ def validate(op: str, args: dict, nfs_servers: str = NFS_SERVERS_DEFAULT) -> dic
         if vers not in ("3", "4", "4.1", "4.2"):
             raise ValueError("vers must be 3, 4, 4.1 or 4.2")
         return {"server": srv, "export": exp, "mountpoint": mp, "vers": vers}
-    return {}   # update_now, rollback, postinstall, diagnostics, rotate_api_token take no arguments
+    return {}   # update_now, rollback, postinstall, diagnostics, rotate_api_token, gizmo_probe take no arguments
 
 
 def command_message(c: dict) -> bytes:
@@ -343,6 +343,12 @@ def op_rotate_api_token(a: dict, ctx: dict) -> dict:
     return res
 
 
+def op_gizmo_probe(a: dict, ctx: dict) -> dict:
+    """Anonymous GETs against the cafe Gizmo server from the VM's LAN; status codes, field names and counts only (no usernames)."""
+    import fleet_gizmo as fg
+    return fg.probe_anonymous(fp.load_conf().get("FLEET_GIZMO_URL") or fg.DEFAULT_URL)
+
+
 def op_diagnostics(a: dict, ctx: dict) -> dict:
     conf = fp.load_conf()
     cache = conf.get("FLEET_CACHE_DIR") or ""
@@ -409,7 +415,7 @@ def op_nfs_mount(a: dict, ctx: dict) -> dict:
 
 
 EXEC = {"set_env": op_set_env, "site_settings": op_site_settings, "restart": op_restart, "update_now": op_update_now, "rollback": op_rollback,
-        "postinstall": op_postinstall, "diagnostics": op_diagnostics, "nfs_mount": op_nfs_mount, "rotate_api_token": op_rotate_api_token}
+        "postinstall": op_postinstall, "diagnostics": op_diagnostics, "nfs_mount": op_nfs_mount, "rotate_api_token": op_rotate_api_token, "gizmo_probe": op_gizmo_probe}
 
 
 def execute(cid: str, cfg: dict | None = None) -> int:

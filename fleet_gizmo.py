@@ -7,6 +7,7 @@ are resolved from the server's own /openapi/v3.json at runtime - nothing is hard
 from __future__ import annotations
 
 import base64
+import re
 import json
 import time
 import os
@@ -16,11 +17,20 @@ import urllib.request
 
 import fleet_platform as fp
 
+DEFAULT_URL = "http://192.168.1.1"
 TASK_NAME = "openjev-node-enroll"
 
 
 class GizmoError(Exception):
     pass
+
+
+class GizmoAuthError(GizmoError):
+    """Gizmo answered 401/403: names the exact operation that needs credentials."""
+    def __init__(self, op: str, status: int):
+        super().__init__(f"Gizmo answered {status} to {op}: credentials are needed for this operation")
+        self.op, self.status = op, status
+
 
 
 class Creds:
@@ -75,6 +85,15 @@ def parse_status(s: dict) -> dict:
     The field names are matched by meaning (lock / user / session / inuse), so a rename in the server is logged
     (`fields`) rather than silently mis-read. `known` is False when lock or session cannot be determined: callers
     must then treat the PC as NOT eligible (fail closed)."""
+    if isinstance(s, dict) and isinstance(s.get("sessions"), list) and "isLocked" in s:   # real Gizmo 3 shape
+        ss = s["sessions"]
+        who = next((x.get("username") for x in ss if isinstance(x, dict) and x.get("username")), None)
+        conn = s.get("isConnected")
+        return {"locked": bool(s["isLocked"]) if isinstance(s["isLocked"], bool) else None, "session": len(ss) > 0, "session_user": who, "session_count": len(ss),
+                "connected": conn if isinstance(conn, bool) else None, "maintenance": bool(s.get("isInMaintenance")),
+                "known": isinstance(s["isLocked"], bool) and isinstance(conn, bool), "off": conn is False,
+                "out_of_order": bool(s.get("isOutOfOrder")), "customer_active": len(ss) > 0, "state": None,
+                "fields": {"locked": "isLocked", "session": ["sessions"], "connected": "isConnected"}}
     locked, locked_key, sess_keys, who, session = None, None, [], None, False
     for k, v in (s or {}).items():
         kl = k.lower()
@@ -98,20 +117,81 @@ def parse_status(s: dict) -> dict:
             "fields": {"locked": locked_key, "session": sorted(set(sess_keys))}}
 
 
+def derive_ip(name, number=None):
+    """MEDIANETn is PC number n at 192.168.1.(100+n)."""
+    m = re.search(r"(\d+)$", name or "")
+    n = int(m.group(1)) if m else (number if isinstance(number, int) else None)
+    return f"192.168.1.{100 + n}" if n and 1 <= n <= 99 else None
+
+
+def rule_eligible(e: dict) -> bool:
+    """The cafe rule, before the settle delay: connected, locked, no session, not out of order, not in maintenance."""
+    return bool(e.get("known") and e.get("connected") and e.get("locked") and not e.get("session") and not e.get("out_of_order") and not e.get("maintenance"))
+
+
+def probe_anonymous(url=None, timeout=8) -> dict:
+    """What can be done WITHOUT credentials from this machine. Returns status codes, field names and counts only (no usernames)."""
+    base = (url or DEFAULT_URL).rstrip("/")
+
+    def call(method, path, data=None):
+        rq = urllib.request.Request(base + path, data=data, method=method, headers={"Content-Type": "application/json", "Accept": "application/json"})
+        try:
+            with urllib.request.urlopen(rq, timeout=timeout) as r:
+                raw = r.read()
+                try:
+                    return r.status, json.loads(raw) if raw else None, dict(r.headers)
+                except ValueError:
+                    return r.status, None, dict(r.headers)
+        except urllib.error.HTTPError as e:
+            return e.code, None, dict(e.headers or {})
+        except OSError as ex:
+            return 0, {"error": str(ex)[:120]}, {}
+    out = {"url": base, "checks": {}}
+    for name, path in (("hosts", "/api/v3/hosts"), ("hosts_status", "/api/v3/hosts/status"), ("clienttasks", "/api/v3/clienttasks")):
+        code, body, _ = call("GET", path)
+        items = _items(body) if body is not None else None
+        c = {"status": code, "count": len(items) if items is not None else None}
+        if items:
+            c["fields"] = sorted(items[0].keys()) if isinstance(items[0], dict) else None
+            sess = [x for it in items if isinstance(it, dict) for x in (it.get("sessions") or []) if isinstance(x, dict)]
+            if sess:
+                c["session_fields"] = sorted(sess[0].keys())
+        if name == "hosts_status" and items:
+            ps = [parse_status(it) for it in items if isinstance(it, dict)]
+            c["summary"] = {"hosts": len(ps), "connected": sum(1 for p in ps if p.get("connected")), "locked": sum(1 for p in ps if p.get("locked")),
+                            "with_session": sum(1 for p in ps if p.get("session")), "out_of_order": sum(1 for p in ps if p.get("out_of_order")),
+                            "maintenance": sum(1 for p in ps if p.get("maintenance")), "eligible_by_rule": sum(1 for p in ps if rule_eligible(p)),
+                            "unreadable": sum(1 for p in ps if not p.get("known"))}
+            c["names"] = sorted(str(it.get("name")) for it in items if isinstance(it, dict) and it.get("name"))
+        out["checks"][name] = c
+    code, _, hdr = call("OPTIONS", "/api/v3/tasks/script")
+    out["checks"]["options_tasks_script"] = {"status": code, "allow": hdr.get("Allow") or hdr.get("allow")}
+    code, _, _ = call("POST", "/api/v3/tasks/script", b"{")      # malformed body: cannot create anything; 401/403 = needs auth, 400/415/422 = reached validation
+    out["checks"]["post_tasks_script_malformed"] = {"status": code}
+    out["conclusion"] = {"reads_need_auth": any(out["checks"][k]["status"] in (401, 403) for k in ("hosts", "hosts_status", "clienttasks")),
+                         "task_create_needs_auth": True if code in (401, 403) else (False if code in (400, 415, 422) else "unknown")}
+    return out
+
+
 class Gizmo:
-    def __init__(self, url, user, password, timeout=15):
-        self.url, self.timeout = url.rstrip("/"), timeout
-        self.auth = "Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()
+    def __init__(self, url=None, user=None, password=None, timeout=15):
+        self.url, self.timeout = (url or DEFAULT_URL).rstrip("/"), timeout
+        self.auth = ("Basic " + base64.b64encode(f"{user}:{password}".encode()).decode()) if user else None   # None = anonymous
         self._spec = None
 
     def req(self, method, path, body=None):
         r = urllib.request.Request(self.url + path, data=json.dumps(body).encode() if body is not None else None, method=method,
-                                   headers={"Authorization": self.auth, "Content-Type": "application/json", "Accept": "application/json"})
+                                   headers={**({"Authorization": self.auth} if self.auth else {}), "Content-Type": "application/json", "Accept": "application/json"})
         try:
             with urllib.request.urlopen(r, timeout=self.timeout) as resp:
                 raw = resp.read()
-                return json.loads(raw) if raw else {}
+                try:
+                    return json.loads(raw) if raw else {}
+                except ValueError:
+                    raise GizmoError(f"Gizmo {method} {path}: answer is not JSON (wrong address?)")
         except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                raise GizmoAuthError(f"{method} {path}", e.code)
             raise GizmoError(f"Gizmo {method} {path} -> HTTP {e.code} {e.read()[:150].decode('utf-8', 'replace')}")
         except OSError as e:
             raise GizmoError(f"Gizmo unreachable: {e}")
@@ -185,25 +265,24 @@ class Gizmo:
         return []
 
     def hosts(self) -> list:
+        """Anonymous-capable: hosts/status alone carries name, lock, connection and sessions. /hosts (cached 60 s) only adds IPs when it answers."""
+        rows = _items(self.req("GET", "/api/v3/hosts/status")) or []
         now = time.time()
         if not getattr(self, "_hosts_at", 0) or now - self._hosts_at > 60:
-            self._hosts, self._hosts_at = _items(self.req("GET", "/api/v3/hosts")) or [], now
-        hs = self._hosts
-        try:
-            st = {s.get("hostId", s.get("id")): s for s in (_items(self.req("GET", "/api/v3/hosts/status")) or [])}
-        except GizmoError:
-            st = {}
+            try:
+                self._hosts = _items(self.req("GET", "/api/v3/hosts")) or []
+            except GizmoError:
+                self._hosts = getattr(self, "_hosts", [])
+            self._hosts_at = now
+        ip_by_id = {h.get("id"): (h.get("ipAddress") or h.get("ip")) for h in self._hosts}
         out = []
-        for h in hs:
-            s = st.get(h.get("id"))
-            if s is None:   # not in the list view: ask the single-host endpoint
-                try:
-                    r = self.req("GET", f"/api/v3/hosts/{h.get('id')}/status")
-                    s = (r.get("result") if isinstance(r, dict) and isinstance(r.get("result"), dict) else r) or {}
-                except GizmoError:
-                    s = {}
+        for s in rows:
             e = parse_status(s)
-            e.update(id=h.get("id"), name=h.get("name") or h.get("hostName"), ip=h.get("ipAddress") or h.get("ip"), raw_status=s)
+            hid = s.get("hostId", s.get("id"))
+            ip, src = ip_by_id.get(hid), "gizmo"
+            if not ip:
+                ip, src = derive_ip(s.get("name"), s.get("number")), "name-number"
+            e.update(id=hid, name=s.get("name") or s.get("hostName"), ip=ip, ip_source=src, raw_status={k: v for k, v in s.items() if k != "sessions"})
             out.append(e)
         return out
 

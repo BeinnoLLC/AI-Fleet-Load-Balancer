@@ -74,6 +74,7 @@ class Api:
         self.site, self.creds, self.pc_range = site, creds, pc_range
         self.token = self._token()
         self.disc = {"at": 0, "hosts": []}
+        self.auth_needed: dict = {}
         self.enroll_script = lambda: open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet-pkg", "windows", "enroll-gizmo.ps1")).read()
 
     def _token(self):
@@ -92,13 +93,18 @@ class Api:
         return open(p).read().strip()
 
     def gizmo(self):
-        c = self.creds.get()
-        if not c:
-            raise fg.GizmoError("Gizmo credentials not set (PUT /v1/gizmo/credentials)")
-        key = (c["url"], c["user"], c["password"])
+        """Anonymous by default (reading hosts/status needs no login on this Gizmo); credentials are used only when saved."""
+        c = self.creds.get() or {}
+        url = c.get("url") or fp.load_conf().get("FLEET_GIZMO_URL") or fg.DEFAULT_URL
+        key = (url, c.get("user"), c.get("password"))
         if getattr(self, "_gz_key", None) != key:       # keep one client so the host list cache (60 s) is effective
             self._gz_key, self._gz = key, fg.Gizmo(*key)
         return self._gz
+
+    def _auth_needed(self, e):
+        self.auth_needed[e.op] = e.status
+        return {"error": str(e), "needs_credentials": True, "operation": e.op, "status": e.status,
+                "note": "enter the Gizmo operator login in the Gizmo connection form; it is only needed for this operation"}
 
     def range_ips(self):
         a, b = (int(ipaddress.ip_address(x)) for x in self.pc_range)
@@ -118,16 +124,17 @@ class Api:
         threading.Thread(target=loop, daemon=True, name="discover").start()
 
     def gizmo_status(self):
-        """Connection check for the panel form. Never returns the password."""
+        """Connection check for the panel. Never returns the password."""
         c = self.creds.get()
-        if not c:
-            return {"configured": False}
-        out = {"configured": True, "url": c["url"], "user": c["user"]}
+        g = self.gizmo()
+        out = {"configured": bool(c), "mode": "credentials" if c else "anonymous", "url": g.url, "user": (c or {}).get("user"),
+               "needs_credentials": [{"operation": k, "status": v} for k, v in self.auth_needed.items()]}
         try:
-            g = self.gizmo()
             hs = g.hosts()
             out.update(connected=True, hosts=len(hs), fields_used=(hs[0].get("fields") if hs else None), unreadable=[h["name"] for h in hs if not h.get("known")],
-                       spec_status_fields=g.status_fields())
+                       eligible_by_rule=sum(1 for h in hs if fg.rule_eligible(h)))
+        except fg.GizmoAuthError as e:
+            out.update(connected=False, error=str(e), needs_credentials=out["needs_credentials"] + [{"operation": e.op, "status": e.status}])
         except fg.GizmoError as e:
             out.update(connected=False, error=str(e))
         return out
@@ -157,13 +164,24 @@ class Api:
         return out
 
     def refresh_gizmo(self):
-        """One poll of Gizmo host status (runs every 2 s from the service loop). Unreachable/unset => PCs not eligible."""
-        if not self.creds.get():
-            return self.site.gizmo_failed("credentials not set", configured=False)
+        """One poll of Gizmo host status (every 2 s from the service loop), anonymous unless credentials are saved.
+        Unreachable / refused / unreadable => PCs not eligible (fail closed)."""
         try:
-            self.site.update_gizmo(self.gizmo().hosts())
+            hosts = self.gizmo().hosts()
+        except fg.GizmoAuthError as e:
+            self.auth_needed[e.op] = e.status
+            return self.site.gizmo_failed(str(e)[:200])
         except fg.GizmoError as e:
-            self.site.gizmo_failed(str(e)[:200])
+            return self.site.gizmo_failed(str(e)[:200])
+        dns = {fs_.slug(d["name"]): d["ip"] for d in self.disc.get("hosts", []) if d.get("name") and d.get("up")}
+        for h in hosts:   # MEDIANETn -> 192.168.1.(100+n); reverse DNS / NetBIOS from discovery wins when it disagrees
+            nm = fs_.slug(h.get("name") or "")
+            if nm in dns and dns[nm] != h.get("ip"):
+                h["mapping_warning"] = f"name says {h.get('ip')}, discovery found {nm} at {dns[nm]}: using discovery"
+                h["ip"], h["ip_source"] = dns[nm], "dns"
+            elif nm in dns:
+                h["ip_source"] = "name-number+dns-confirmed" if h.get("ip_source") == "name-number" else h.get("ip_source")
+        self.site.update_gizmo(hosts)
 
     def pcs(self):
         rows = {p["name"]: p for p in self.site.pc_list()}
@@ -175,8 +193,7 @@ class Api:
                 r = rows[n] = {"name": n, "ip": h.get("ip"), "status": "not-enrolled", "online": False, "installed": False}
                 if h.get("ip"):
                     by_ip[h["ip"]] = r
-            r["gizmo"] = {"locked": h.get("locked"), "session": h.get("session"), "user": h.get("session_user"), "known": h.get("known"),
-                          "state": h.get("state"), "off": h.get("off"), "fields": h.get("fields")}
+            r["gizmo"] = self.site._gizmo_view(n) or {}
         for ip in self.range_ips():          # every PC of the configured range is listed, even before Gizmo/enrollment knows it
             if ip not in by_ip:
                 d = disc.get(ip) or {}
@@ -218,6 +235,8 @@ class Api:
         try:
             if any(x["method"] == "gizmo" for x in res):
                 self.enable_enrollment(True)
+        except fg.GizmoAuthError as e:
+            res.append(self._auth_needed(e))
         except fg.GizmoError as e:
             res.append({"error": str(e)})
         return {"ok": True, "results": res}
@@ -232,10 +251,13 @@ class Api:
         checks = [{"check": "reachable", "ok": any(ports.values()), "detail": ports}]
         gz_ok = True
         try:
-            self.gizmo(); gz_ok = True
+            n_hosts = len(self.gizmo().hosts()); gz_ok = True
+            checks.append({"check": "gizmo-read", "ok": True, "detail": f"{n_hosts} hosts, {'with saved login' if self.creds.get() else 'anonymous'}"})
+            if self.auth_needed:
+                checks.append({"check": "gizmo-task-login", "ok": False, "detail": "Gizmo needs a login for: " + ", ".join(self.auth_needed)})
         except fg.GizmoError as e:
             gz_ok = False
-            checks.append({"check": "gizmo-credentials", "ok": False, "detail": str(e)})
+            checks.append({"check": "gizmo-read", "ok": False, "detail": str(e)})
         checks.append({"check": "enrolled", "ok": p.get("status") in ("approved", "pending"), "detail": p.get("status")})
         checks.append({"check": "agent-online", "ok": bool(p.get("online")), "detail": {"gpu": p.get("gpu"), "vram_gb": p.get("vram_gb"), "user": p.get("user"), "models": p.get("models")}})
         checks.append({"check": "eligible-now", "ok": p.get("yielded") is False, "detail": p.get("yield_reason") or ("no user activity" if p.get("yielded") is False else "unknown")})
@@ -245,7 +267,7 @@ class Api:
             advice.append("Network push (SMB/WMI/WinRM) is not available: WinRM and SSH are off, and these PCs use blank-password auto-login, which Windows refuses for network logons (LimitBlankPasswordUse). Use the Gizmo enrollment task (Install button enables it).")
         if p.get("status") == "not-enrolled":
             advice.append("The PC has not run the enrollment task yet: it runs at its next boot/login once the Gizmo task is enabled (Install).")
-        return {"name": name, "ip": ip, "checks": checks, "advice": advice, "verdict": "ready" if p.get("online") else ("waiting-for-enrollment" if gz_ok else "needs-gizmo-credentials")}
+        return {"name": name, "ip": ip, "checks": checks, "advice": advice, "verdict": "ready" if p.get("online") else ("waiting-for-enrollment" if gz_ok else "gizmo-unreachable")}
 
     def enable_enrollment(self, enabled=True):
         script = self.enroll_script().replace("__SITE_URL__", os.environ.get("FLEET_SITE_PUBLIC", "http://192.168.1.211:8097"))
@@ -263,6 +285,8 @@ class Api:
         res = {"ok": True, "install_flag": True}
         try:
             res["gizmo_task"] = self.enable_enrollment(True)
+        except fg.GizmoAuthError as e:
+            res["gizmo_task"] = self._auth_needed(e)
         except fg.GizmoError as e:
             res["gizmo_task"] = {"error": str(e), "note": "flag is set; PCs that already run the enrollment will pick it up"}
         if all_:
@@ -285,6 +309,8 @@ class Api:
         if all_:
             try:
                 self.gizmo().set_enabled(False); res["gizmo_task"] = "disabled"
+            except fg.GizmoAuthError as e:
+                res["gizmo_task"] = self._auth_needed(e)
             except fg.GizmoError as e:
                 res["gizmo_task"] = str(e)
         return res
@@ -295,7 +321,7 @@ body{font:14px system-ui;margin:16px}table{border-collapse:collapse;width:100%}t
 button{margin:0 2px}.ok{color:#080}.warn{color:#b60}.bad{color:#b00}pre{background:#f6f6f6;padding:8px;max-height:220px;overflow:auto}</style>
 <h3>Ollama nodes (medianet PCs) <button onclick=act('/v1/pcs/install-all')>Install all</button> <button onclick=act('/v1/pcs/rerun-all')>Re-run all now</button> <button onclick=act('/v1/pcs/remove-all')>Remove all</button> <button onclick=act('/v1/discover')>Discover</button> <button onclick=act('/v1/provision')>Retry downloads</button> <button onclick=load()>Refresh</button></h3>
 <div id=disk></div>
-<fieldset><legend>Gizmo connection</legend><form onsubmit="return saveGz()" autocomplete=off>
+<fieldset><legend>Gizmo connection (reading works without a login; a login is only needed to create the install task)</legend><form onsubmit="return saveGz()" autocomplete=off>
 URL <input id=gu value="http://192.168.1.1" size=24> user <input id=gn autocomplete=off size=14> password <input id=gp type=password autocomplete=new-password size=14>
 <button type=submit>Save &amp; test</button> <span id=gs></span></form></fieldset>
 <table id=t></table><pre id=out></pre><script>
@@ -305,7 +331,7 @@ async function act(p){const j=await api('POST',p,{});out.textContent=JSON.string
 async function poll(j){const ids=(j.jobs||[]).concat(j.job?[j.job]:[]);for(const id of ids){for(let i=0;i<60;i++){const r=await api('GET','/v1/jobs/'+id);out.textContent=JSON.stringify(r,null,1);if(r.status=='done'||r.status=='failed')break;await new Promise(x=>setTimeout(x,2000))}}}
 async function saveGz(){const b={url:gu.value,user:gn.value,password:gp.value};gp.value='';gs.textContent='testing...';
 const j=await api('PUT','/v1/gizmo/credentials',b);showGz(j);return false}
-function showGz(j){gs.innerHTML=!j.configured?'<span class=warn>not configured</span>':(j.connected?`<span class=ok>connected</span>, ${j.hosts} hosts; fields used: lock=${(j.fields_used||{}).locked}, session=${((j.fields_used||{}).session||[]).join('/')}${(j.unreadable||[]).length?' <b class=bad>unreadable: '+j.unreadable.join(',')+'</b>':''}`:`<span class=bad>not connected</span> ${j.error||''}`);if(j.user)gn.value=j.user;if(j.url)gu.value=j.url}
+function showGz(j){const nc=(j.needs_credentials||[]).map(x=>x.operation+' ('+x.status+')').join(', ');gs.innerHTML=(nc?'<b class=bad>Gizmo needs a login for: '+nc+'</b> ':'')+(!j.connected&&!j.error?'<span class=warn>checking</span>':(j.connected?`<span class=ok>connected (${j.mode})</span>, ${j.hosts} hosts, ${j.eligible_by_rule} free now; fields used: lock=${(j.fields_used||{}).locked}, session=${((j.fields_used||{}).session||[]).join('/')}${(j.unreadable||[]).length?' <b class=bad>unreadable: '+j.unreadable.join(',')+'</b>':''}`:`<span class=bad>not connected</span> ${j.error||''}`));if(j.user)gn.value=j.user;if(j.url)gu.value=j.url}
 api('GET','/v1/gizmo/status').then(showGz);
 async function load(){const r=await api('GET','/v1/pcs');const d=r.disk;const c=d.cache||{};disk.innerHTML=(c.configured?(c.mounted?`Cache share <b class=ok>${c.path} mounted</b>${c.writable===false?' <b class=bad>(not writable: '+(c.error||'')+')</b>':''}<br>`:`<b class=bad>cache share not mounted (${c.path}): downloads are paused</b><br>`):'')+`Cache disk free: <b class=${d.ok?'ok':'bad'}>${d.free_gb} GB</b> (needs about ${d.needed_gb} GB: assets &ge;${d.assets_min_gb}, models &ge;${d.models_min_gb}) &mdash; downloads: ${Object.entries(d.provision||{}).map(([k,v])=>k+': '+v).join('; ')||'none yet'}`;t.innerHTML='<tr><th>PC<th>IP<th>State / reason<th>Gizmo<th>GPU<th>Models<th>User<th>Last enroll / uptime<th>Actions</tr>'+r.pcs.map(p=>{const s=p.yielded?`<span class=warn>not eligible</span> ${p.yield_reason||''}`:(p.online?'<span class=ok>online</span>':`<span class=bad>${p.state_text||p.status}</span>`);
 return `<tr><td>${p.name}<td>${p.ip||''}<td>${s}<td>${p.gizmo?(p.gizmo.known?((p.gizmo.locked?'locked':'<b>unlocked</b>')+', '+(p.gizmo.session?('session '+(p.gizmo.user||'')):'no session')):'<span class=bad>unknown</span>'):'-'}<td>${p.gpu||''} ${p.vram_gb||''}<td>${(p.models||[]).join(', ')}<td>${p.user||''}<td>${p.needs_rerun?'<b class=bad>needs re-run</b> ':''}${p.last_enroll_s_ago==null?'-':Math.round(p.last_enroll_s_ago/60)+' min ago'} / ${p.uptime_s==null?'-':Math.round(p.uptime_s/60)+' min'}<td>

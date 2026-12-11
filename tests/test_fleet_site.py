@@ -218,7 +218,6 @@ class FakeGizmo(BaseHTTPRequestHandler):
         b = json.dumps(o).encode(); self.send_response(code); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
     def _body(self): return json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
     def do_GET(self):
-        if self.headers.get("Authorization", "").startswith("Basic ") is False: return self._j({}, 401)
         p = self.path
         if p == "/openapi/v3.json":
             return self._j({"components": {"schemas": {"ScriptTypes": {"enum": [0, 1, 2], "x-enum-varnames": ["Batch", "PowerShell", "VBScript"]},
@@ -229,9 +228,10 @@ class FakeGizmo(BaseHTTPRequestHandler):
         if p == "/api/v3/tasks": return self._j({"result": {"data": self.tasks}})
         if p == "/api/v3/clienttasks": return self._j({"result": self.ctasks})
         if p == "/api/v3/hosts": return self._j({"result": [{"id": 1, "name": "PC1", "ipAddress": "192.168.1.101"}, {"id": 2, "name": "PC2", "ipAddress": "192.168.1.102"}]})
-        if p == "/api/v3/hosts/status": return self._j({"result": [{"hostId": 1, "isLocked": True, "currentUserId": 0}, {"hostId": 2, "isLocked": False, "currentUserId": 77}]})
+        if p == "/api/v3/hosts/status": return self._j({"result": [{"hostId": 1, "number": 1, "name": "MEDIANET1", "isLocked": True, "isConnected": True, "isOutOfOrder": False, "isInMaintenance": False, "sessions": []}, {"hostId": 2, "number": 2, "name": "MEDIANET2", "isLocked": False, "isConnected": True, "isOutOfOrder": False, "isInMaintenance": False, "sessions": [{"userId": 5, "username": "bob", "state": 1}]}, {"hostId": 3, "number": 3, "name": "MEDIANET3", "isLocked": True, "isConnected": False, "isOutOfOrder": False, "isInMaintenance": False, "sessions": []}]})
         self._j({}, 404)
     def do_POST(self):
+        if not self.headers.get("Authorization", "").startswith("Basic "): return self._j({}, 401)   # reads are anonymous, task changes need a login
         b = self._body()
         if self.path == "/api/v3/tasks/script":
             t = {"id": len(self.tasks) + 1, **b}; self.tasks.append(t); return self._j({"result": t})
@@ -239,6 +239,7 @@ class FakeGizmo(BaseHTTPRequestHandler):
             c = {"id": len(self.ctasks) + 10, **b}; self.ctasks.append(c); return self._j({"result": c})
         self._j({}, 404)
     def do_PUT(self):
+        if not self.headers.get("Authorization", "").startswith("Basic "): return self._j({}, 401)
         b = self._body(); p = self.path
         if p.startswith("/api/v3/tasks/"):
             for t in self.tasks:
@@ -266,7 +267,36 @@ class GizmoAndCreds(unittest.TestCase):
         cands = g.exec_candidates()
         self.assertEqual([c["path"] for c in cands], ["/api/v3/hosts/{id}/execute"])
         hs = g.hosts()
-        self.assertEqual([(h["name"], h["locked"], h["session"], h["known"]) for h in hs], [("PC1", True, False, True), ("PC2", False, True, True)])
+        self.assertEqual([(h["name"], h["locked"], h["session"], h["known"], fg.rule_eligible(h), h["ip"]) for h in hs],
+                         [("MEDIANET1", True, False, True, True, "192.168.1.101"), ("MEDIANET2", False, True, True, False, "192.168.1.102"), ("MEDIANET3", True, False, True, False, "192.168.1.103")])
+        # anonymous: reads work, creating the task needs a login and the error names the operation
+        anon = fg.Gizmo(f"http://127.0.0.1:{srv.server_address[1]}")
+        self.assertEqual(len(anon.hosts()), 3)
+        with self.assertRaises(fg.GizmoAuthError) as ctx:
+            anon.ensure_enroll_task("x")
+        self.assertIn("/api/v3/tasks", ctx.exception.op); self.assertEqual(ctx.exception.status, 401)
+        pr = fg.probe_anonymous(f"http://127.0.0.1:{srv.server_address[1]}")
+        self.assertEqual(pr["checks"]["hosts_status"]["status"], 200)
+        self.assertEqual(pr["checks"]["hosts_status"]["summary"], {"hosts": 3, "connected": 2, "locked": 2, "with_session": 1, "out_of_order": 0, "maintenance": 0, "eligible_by_rule": 1, "unreadable": 0})
+        self.assertTrue(pr["conclusion"]["task_create_needs_auth"] is True)
+        self.assertNotIn("bob", json.dumps(pr))                                       # no personal data in the probe result
+        self.assertIn("sessions", pr["checks"]["hosts_status"]["fields"])
+        # whole path without credentials: poll -> site view keyed by name, IPs from MEDIANETn, panel rows merged by IP
+        import tempfile as _tf
+        dd = _tf.mkdtemp()
+        os.environ["FLEET_API_TOKEN_FILE"] = dd + "/tok"; os.environ["FLEET_GIZMO_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            ap = api.Api(fsite.Site(dd + "/s"), fg.Creds(dd + "/g", dd + "/k"), ("192.168.1.101", "192.168.1.103"))
+            ap.refresh_gizmo()
+            self.assertEqual(ap.site.gizmo["median" + "et1"]["ip"], "192.168.1.101")
+            rows = {r["name"]: r for r in ap.pcs()}
+            self.assertTrue(rows["medianet1"]["gizmo"]["locked"] and rows["medianet2"]["gizmo"]["session"])
+            self.assertEqual(ap.gizmo_status()["mode"], "anonymous"); self.assertEqual(ap.gizmo_status()["eligible_by_rule"], 1)
+            res = ap.install("medianet1")                                                     # task creation needs a login: says exactly which operation
+            self.assertTrue(res["gizmo_task"]["needs_credentials"]); self.assertIn("/api/v3/tasks", res["gizmo_task"]["operation"])
+            self.assertTrue(ap.gizmo_status()["needs_credentials"])
+        finally:
+            del os.environ["FLEET_GIZMO_URL"]; shutil.rmtree(dd, ignore_errors=True)
         srv.shutdown()
 
     def test_creds_encrypted_at_rest(self):
@@ -305,10 +335,12 @@ class LocalApi(unittest.TestCase):
         rows = a2.pcs()
         self.assertEqual(len(rows), 11); self.assertEqual(rows[0]["name"], "pc-101"); self.assertIn("not installed", rows[0]["state_text"])
         self.assertIn("free_gb", a2.disk()); self.assertEqual(a2.disk()["needed_gb"], 12)
-        self.assertEqual(a2.gizmo_status(), {"configured": False})
+        os.environ["FLEET_GIZMO_URL"] = "http://127.0.0.1:9"                              # nothing listens: no real LAN access from tests
+        st0 = a2.gizmo_status()
+        self.assertEqual((st0["configured"], st0["mode"], st0["connected"]), (False, "anonymous", False))
         a2.creds.set("http://127.0.0.1:9", "op", "s3cret-pw")
         st = a2.gizmo_status()
-        self.assertTrue(st["configured"]); self.assertFalse(st["connected"]); self.assertNotIn("s3cret-pw", json.dumps(st))
+        self.assertTrue(st["configured"]); self.assertEqual(st["mode"], "credentials"); self.assertFalse(st["connected"]); self.assertNotIn("s3cret-pw", json.dumps(st))
         sc, pj = call("PUT", "/v1/gizmo/credentials", {"url": "http://127.0.0.1:9", "user": "op", "password": "s3cret-pw"}, H)
         self.assertEqual(sc, 200); self.assertNotIn("s3cret-pw", json.dumps(pj))
         # cache share: unmounted dir => nothing downloaded and the panel says so; mounted => ollama/ + assets/ layout, free disk from the share

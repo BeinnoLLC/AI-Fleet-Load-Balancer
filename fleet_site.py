@@ -112,14 +112,16 @@ class Site:
         if not self.setting("require_gizmo", True):
             return True, ""
         if not self.gizmo_configured:
-            return False, "Gizmo not configured (PCs stay off: fail closed)"
+            return False, "Gizmo status not read yet (PCs stay off: fail closed)"
         if time.time() - self.gizmo_ok_ts > float(self.setting("gizmo_stale_s", 15)):
             return False, f"Gizmo unreachable ({self.gizmo_err or 'stale'}): fail closed"
         g = self._gz(name)
         if not g:
             return False, "not known to Gizmo"
         if g.get("off"):
-            return False, "PC off in Gizmo"
+            return False, "PC off / not connected to Gizmo"
+        if g.get("maintenance"):
+            return False, "PC in maintenance in Gizmo"
         if g.get("out_of_order"):
             return False, "PC out of order in Gizmo"
         if not g.get("known"):
@@ -266,7 +268,8 @@ class Site:
         if not g:
             return None
         return {"locked": g.get("locked"), "session": g.get("session"), "user": g.get("session_user"), "known": g.get("known"), "state": g.get("state"),
-                "off": g.get("off"), "fields": g.get("fields")}
+                "off": g.get("off"), "connected": g.get("connected"), "maintenance": g.get("maintenance"), "out_of_order": g.get("out_of_order"),
+                "sessions": g.get("session_count"), "fields": g.get("fields"), "mapped_ip": g.get("ip"), "ip_source": g.get("ip_source"), "mapping_warning": g.get("mapping_warning")}
 
     def pc_list(self) -> list:
         nodes = self.fst._read().get("nodes", {})

@@ -147,6 +147,7 @@ class RemoteTests(unittest.TestCase):
         self.assertNotIn(new, json.dumps(r)); self.assertEqual(open(self.d + "/etc/api.token.swarm").read().strip(), new)
         self.assertEqual(oct(os.stat(tf).st_mode & 0o777), "0o640"); self.assertIn(["systemctl", "restart", "openjev-fleet-site.service"], calls)
         fr.make_command(self.st._seed(), "medianet-vm", "rotate_api_token", {})
+        fr.make_command(self.st._seed(), "medianet-vm", "gizmo_probe", {})
 
 
 if __name__ == "__main__":
