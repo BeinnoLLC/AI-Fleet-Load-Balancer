@@ -160,12 +160,32 @@ def _site_nodes() -> list:
         return []
 
 
+def _release_facts() -> dict:
+    """Update facts that survive a missing/old state.json: current + previous release and when current was installed."""
+    base = fp.APP_ROOT
+    out = {}
+    try:
+        cur = os.path.join(base, "current")
+        if os.path.islink(cur):
+            out["installed_ts"] = os.lstat(cur).st_mtime
+        prev = os.path.join(base, "previous")
+        if os.path.islink(prev):
+            out["previous"] = os.path.basename(os.path.realpath(prev))
+    except OSError:
+        pass
+    return out
+
+
 def build_heartbeat(cfg: dict, node: dict) -> dict:
     rel = current_release()
     st = load_state()
+    facts = _release_facts()
+    lu = st.get("last_update")
+    if not lu and facts.get("installed_ts"):   # state.json lost/unreadable: say what we can prove from the symlinks
+        lu = {"ts": facts["installed_ts"], "result": "updated", "from": facts.get("previous"), "to": rel.get("version"), "inferred": True}
     return {"name": node.get("name"), "role": cfg.get("FLEET_ROLE", "site-controller"),
             "version": rel.get("version"), "build": rel.get("build"), "channel": rel.get("channel"),
-            "stats": fp.host_stats(), "reachable_nodes": _site_nodes(), "last_update": st.get("last_update"),
+            "stats": fp.host_stats(), "reachable_nodes": _site_nodes(), "last_update": lu, "last_check": st.get("last_check"), "previous": facts.get("previous"),
             "bad_versions": st.get("bad_versions", [])}
 
 

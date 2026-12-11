@@ -22,7 +22,21 @@
 | `PUT /v1/gizmo/credentials` `{url,user,password}` | stored encrypted (AES-256, key file 0600) on the VM only; `GET /v1/gizmo/status` |
 | `GET /v1/gizmo/exec-candidates` | operations in Gizmo's own OpenAPI that might run something on a host now |
 | `GET/PUT /v1/settings` | `yield_on_gizmo_user` (default true), `ctx` |
-Embed: `<iframe src="http://127.0.0.1:8098/ui">` (the page carries the token for same-origin calls). Swarm server-side code calls the JSON API with the token file.
+Embed: link or iframe `https://nodes.medianetcafe.com/ui` (see below). Swarm server-side code can call the loopback JSON API with the token file.
+
+## Reaching the panel from a browser (nodes.medianetcafe.com)
+The tunnel connector runs on the Unraid box, so the API can also listen on the VM LAN address. It stays off until all of these are set in `/etc/openjev/fleet.conf` on the VM (then `sudo systemctl restart openjev-fleet-site`):
+
+    FLEET_API_BIND=192.168.1.211              # LAN listener (loopback :8098 always stays)
+    FLEET_API_ALLOW_IPS=192.168.1.82          # connector IP(s), comma separated (default 192.168.1.82)
+    FLEET_API_HOSTS=nodes.medianetcafe.com    # accepted Host header(s) (default nodes.medianetcafe.com)
+    FLEET_ACCESS_TEAM=beinno.cloudflareaccess.com
+    FLEET_ACCESS_AUD=<Application Audience (AUD) tag of the nodes.medianetcafe.com Access app>
+
+Cloudflare: hostname `nodes.medianetcafe.com` -> `http://192.168.1.211:8098`, behind an Access application. A request is served only if it comes from an allowed connector IP, has an allowed Host, and its `Cf-Access-Jwt-Assertion` verifies (RS256 against `https://<team>/cdn-cgi/access/certs`, issuer, audience, exp/nbf). `/ui` then carries the API token for its own calls; API calls without the token header still get 401 (so the JWT cookie alone cannot trigger actions cross-site). Loopback callers keep using the token only.
+
+## Update status
+`/fleet/sites` shows per site `last_update` (updated / rolled_back, from, to, ts), `last_check` (last update attempt, incl. up-to-date and errors), `previous` and `bad_versions`.
 
 ## Running it now without a reboot
 - Agent alive on the PC: Update / Re-run now = signed job over our channel (no Gizmo).

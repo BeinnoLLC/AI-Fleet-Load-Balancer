@@ -126,7 +126,7 @@ def cmd_site(a) -> int:
     site = fleet_site.Site()
     fleet_site.serve_lan(site, int(cfg.get("FLEET_SITE_PORT", "8097")))
     api = fleet_siteapi.Api(site, fleet_gizmo.Creds(), (cfg.get("FLEET_PC_FROM", "192.168.1.101"), cfg.get("FLEET_PC_TO", "192.168.1.111")))
-    fleet_siteapi.serve_api(api, int(cfg.get("FLEET_API_PORT", "8098")))
+    fleet_siteapi.serve_api(api, int(cfg.get("FLEET_API_PORT", "8098")), cfg.get("FLEET_API_BIND") or None, fleet_siteapi.edge_from_conf(cfg))
     node = fc.load_node()
     if node.get("token") and fc.hub_url(cfg, node):
         url = fc.hub_url(cfg, node).replace("https://", "wss://").replace("http://", "ws://") + "/fleet/tunnel"

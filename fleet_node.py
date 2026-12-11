@@ -220,11 +220,12 @@ class FleetState:
             out.append({"name": n, "status": v["status"], "role": v.get("role"), "online": bool(seen and now - seen < ONLINE_S and v["status"] == "approved"),
                         "last_seen_s_ago": round(now - seen) if seen else None, "version": p.get("version") or v.get("version"),
                         "channel": v.get("channel"), "serve_url": v.get("serve_url"), "last_update": p.get("last_update"),
+                        "last_check": p.get("last_check"), "previous": p.get("previous"), "bad_versions": p.get("bad_versions"),
                         "stats": p.get("stats"), "reachable_nodes": p.get("reachable_nodes")})
         return out
 
     def sites_public(self) -> list:
-        return [{k: n[k] for k in ("name", "role", "online", "last_seen_s_ago", "version", "status")} | {"load": (n.get("stats") or {}).get("load"),
+        return [{k: n[k] for k in ("name", "role", "online", "last_seen_s_ago", "version", "status", "last_update", "last_check", "previous", "bad_versions")} | {"load": (n.get("stats") or {}).get("load"),
                 "uptime_s": (n.get("stats") or {}).get("uptime_s"),
                 "disk_free_gb": ((n.get("stats") or {}).get("disk", {}).get("/") or {}).get("free_gb"),
                 "mem_available_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("available"), "mem_total_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("total")} for n in self.nodes() if n["status"] == "approved"]

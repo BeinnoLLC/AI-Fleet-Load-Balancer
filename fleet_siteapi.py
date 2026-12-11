@@ -1,4 +1,10 @@
-"""Local API + /ui for the Swarm Command Center (127.0.0.1:8098, token + Host check; never exposed)."""
+"""API + /ui for the Swarm Command Center.
+
+Always on 127.0.0.1:8098 (token + Host check). Optionally also on the VM LAN address (FLEET_API_BIND) so the
+medianet tunnel connector can reach it: those requests must come from an allowed connector IP
+(FLEET_API_ALLOW_IPS), carry a valid Cloudflare Access JWT (FLEET_ACCESS_TEAM + FLEET_ACCESS_AUD) and a known
+Host (FLEET_API_HOSTS); mutating calls also need the X-Fleet-Api token, which only the authenticated /ui page carries.
+"""
 from __future__ import annotations
 
 import ipaddress
@@ -11,6 +17,7 @@ import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import fleet_access
 import fleet_gizmo as fg
 import fleet_node as fn
 import fleet_platform as fp
@@ -192,7 +199,23 @@ return `<tr><td>${p.name}<td>${p.ip||''}<td>${s}<td>${p.gpu||''} ${p.vram_gb||''
 load();setInterval(load,10000)</script>"""
 
 
-def make_handler(api: Api):
+class Edge:
+    """Who may reach the LAN-bound listener."""
+
+    def __init__(self, allow_ips, hosts, verifier):
+        self.allow_ips, self.hosts, self.verifier = set(allow_ips), {h.lower() for h in hosts}, verifier
+
+
+def edge_from_conf(cfg: dict):
+    team, aud = cfg.get("FLEET_ACCESS_TEAM", ""), cfg.get("FLEET_ACCESS_AUD", "")
+    if not cfg.get("FLEET_API_BIND") or not team or not aud:
+        return None
+    csv = lambda k, d: [x.strip() for x in cfg.get(k, d).split(",") if x.strip()]
+    return Edge(csv("FLEET_API_ALLOW_IPS", "192.168.1.82"), csv("FLEET_API_HOSTS", "nodes.medianetcafe.com"),
+                fleet_access.AccessVerifier(team, aud))
+
+
+def make_handler(api: Api, edge: Edge | None = None, lan=False):
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -204,12 +227,23 @@ def make_handler(api: Api):
             self.send_response(code); self.send_header("Content-Type", ctype); self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
 
         def _ok(self):
-            host = (self.headers.get("Host") or "").split(":")[0]
+            host = (self.headers.get("Host") or "").split(":")[0].lower()
             return host in ("127.0.0.1", "localhost") and self.client_address[0] in ("127.0.0.1", "::1")
 
+        def _remote_ok(self):
+            """LAN listener: connector IP + Access JWT + known Host. Loopback callers keep the plain path."""
+            if self.client_address[0] in ("127.0.0.1", "::1") and self._ok():
+                return True
+            if not (lan and edge):
+                return False
+            host = (self.headers.get("Host") or "").split(":")[0].lower()
+            if self.client_address[0] not in edge.allow_ips or host not in edge.hosts:
+                return False
+            return bool(edge.verifier.verify(self.headers.get("Cf-Access-Jwt-Assertion") or ""))
+
         def route(self, method):
-            if not self._ok():
-                return self._send(403, {"error": "local only"})
+            if not self._remote_ok():
+                return self._send(403, {"error": "forbidden"})
             u = urllib.parse.urlparse(self.path)
             if method == "GET" and u.path in ("/ui", "/"):
                 return self._send(200, UI.replace("__TOKEN__", api.token), "text/html; charset=utf-8")
@@ -280,7 +314,12 @@ def make_handler(api: Api):
     return H
 
 
-def serve_api(api: Api, port=8098):
+def serve_api(api: Api, port=8098, bind=None, edge: Edge | None = None):
+    """Loopback listener always; a second listener on `bind` (the VM LAN IP) only when an Access edge is configured."""
     srv = ThreadingHTTPServer(("127.0.0.1", port), make_handler(api))
     threading.Thread(target=srv.serve_forever, daemon=True, name="api").start()
+    if bind and edge and bind not in ("127.0.0.1", "localhost"):
+        lan = ThreadingHTTPServer((bind, port), make_handler(api, edge, lan=True))
+        threading.Thread(target=lan.serve_forever, daemon=True, name="api-lan").start()
+        srv.lan = lan
     return srv

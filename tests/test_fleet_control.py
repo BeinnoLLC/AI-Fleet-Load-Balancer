@@ -291,6 +291,13 @@ class E2E(unittest.TestCase):
         self.assertIn(m3["version"], fc.load_state()["bad_versions"])
         self.assertEqual(len(restarts), 2)  # restarted onto v3, then back onto v2
         self.assertEqual(fu.update(cfg, restart=lambda: None, health=lambda t: True)["result"], "up-to-date")
+        # the site reports its last update / rollback / check to the hub (visible in /fleet/sites)
+        self.assertEqual(fc.heartbeat_once(cfg, node)[0], 200)
+        site = fc.http_json("GET", self.url + "/fleet/sites", cfg=cfg)[1]["sites"][0]
+        self.assertEqual((site["last_update"]["result"], site["last_update"]["to"]), ("rolled_back", m2["version"]))
+        self.assertEqual(site["last_check"]["result"], "up-to-date")
+        self.assertIn(m3["version"], site["bad_versions"])
+        self.assertEqual(site["previous"], m1["version"])
 
         # 5. tampered manifest / bundle are refused, current untouched
         m4 = self.st.publish("site-controller", self.src, build=4000)

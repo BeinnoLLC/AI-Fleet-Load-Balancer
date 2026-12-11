@@ -26,7 +26,7 @@ import fleet_sign as fs
 CHANNELS = {
     "site-controller": [
         "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_update.py", "fleetctl.py", "VERSION",
-        "fleet_node.py", "fleet_site.py", "fleet_siteapi.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
+        "fleet_node.py", "fleet_site.py", "fleet_siteapi.py", "fleet_access.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
         "fleet_nodeagent.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
         "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service",
     ],
@@ -182,6 +182,20 @@ def rollback(reason: str = "manual", restart=default_restart) -> dict:
 
 def update(cfg: dict, force: bool = False, version: str | None = None, restart=default_restart, health=default_health,
            dry_run: bool = False) -> dict:
+    """One update pass; also records `last_check` (every attempt, incl. up-to-date and errors) in state.json."""
+    res = _update(cfg, force, version, restart, health, dry_run)
+    if not dry_run:
+        try:
+            st = fc.load_state()
+            st["last_check"] = {"ts": time.time(), "result": res.get("result"), "error": res.get("error"), "version": fc.current_release().get("version")}
+            fc.save_state(st)
+        except Exception:
+            pass
+    return res
+
+
+def _update(cfg: dict, force: bool = False, version: str | None = None, restart=default_restart, health=default_health,
+            dry_run: bool = False) -> dict:
     """One update pass. Returns {'result': 'up-to-date'|'updated'|'rolled_back'|'error'|'available', ...}."""
     node = fc.load_node()
     if not node.get("token"):

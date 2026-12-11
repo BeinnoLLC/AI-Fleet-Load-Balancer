@@ -276,6 +276,47 @@ class LocalApi(unittest.TestCase):
         self.assertEqual(call("GET", "/v1/pcs", hdr={**H, "Host": "evil.example"})[0], 403)     # DNS-rebinding guard
         srv.shutdown(); shutil.rmtree(d)
 
+    def test_lan_edge_requires_connector_ip_host_and_access_jwt(self):
+        import base64, subprocess, threading, time as _t
+        import fleet_access as fa
+        from http.server import ThreadingHTTPServer
+        d = tempfile.mkdtemp()
+        subprocess.run(["openssl", "genrsa", "-out", d + "/k.pem", "2048"], check=True, capture_output=True)
+        mod = subprocess.run(["openssl", "rsa", "-in", d + "/k.pem", "-noout", "-modulus"], check=True, capture_output=True, text=True).stdout.split("=")[1].strip()
+        b64 = lambda b: base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+        jwks = {"keys": [{"kty": "RSA", "kid": "k1", "n": b64(bytes.fromhex(mod)), "e": b64(b"\x01\x00\x01")}]}
+        def mk(aud="AUD", iss="https://beinno.cloudflareaccess.com", exp=3600, kid="k1"):
+            h = b64(json.dumps({"alg": "RS256", "kid": kid}).encode()); p = b64(json.dumps({"aud": [aud], "iss": iss, "exp": _t.time() + exp}).encode())
+            sig = subprocess.run(["openssl", "dgst", "-sha256", "-sign", d + "/k.pem"], input=f"{h}.{p}".encode(), check=True, capture_output=True).stdout
+            return f"{h}.{p}.{b64(sig)}"
+        ver = fa.AccessVerifier("beinno.cloudflareaccess.com", "AUD", lambda: jwks)
+        os.environ["FLEET_API_TOKEN_FILE"] = d + "/tok"
+        a = api.Api(fsite.Site(d + "/site"), fg.Creds(d + "/g.enc", d + "/k"), ("127.0.0.1", "127.0.0.1"))
+        def serve(allow):
+            srv = ThreadingHTTPServer(("127.0.0.1", 0), api.make_handler(a, api.Edge(allow, ["nodes.medianetcafe.com"], ver), lan=True))
+            threading.Thread(target=srv.serve_forever, daemon=True).start(); return srv
+        def get(srv, path, hdr):
+            rq = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{path}", headers=hdr)
+            try:
+                with urllib.request.urlopen(rq, timeout=10) as r: return r.status, r.read().decode()
+            except urllib.error.HTTPError as e: return e.code, e.read().decode()
+        srv = serve(["127.0.0.1"])
+        H = {"Host": "nodes.medianetcafe.com", "Cf-Access-Jwt-Assertion": mk()}
+        self.assertEqual(get(srv, "/ui", H)[0], 200)
+        self.assertIn(a.token, get(srv, "/ui", H)[1])
+        self.assertEqual(get(srv, "/v1/pcs", H)[0], 401)                       # JWT alone does not pass the token check
+        self.assertEqual(get(srv, "/v1/pcs", {**H, "X-Fleet-Api": a.token})[0], 200)
+        self.assertEqual(get(srv, "/ui", {"Host": "nodes.medianetcafe.com"})[0], 403)                       # no JWT
+        self.assertEqual(get(srv, "/ui", {**H, "Cf-Access-Jwt-Assertion": mk(aud="OTHER")})[0], 403)        # wrong audience
+        self.assertEqual(get(srv, "/ui", {**H, "Cf-Access-Jwt-Assertion": mk(exp=-600)})[0], 403)           # expired
+        self.assertEqual(get(srv, "/ui", {**H, "Cf-Access-Jwt-Assertion": mk(iss="https://evil.cloudflareaccess.com")})[0], 403)
+        self.assertEqual(get(srv, "/ui", {**H, "Cf-Access-Jwt-Assertion": H["Cf-Access-Jwt-Assertion"][:-6] + "AAAAAA"})[0], 403)  # bad signature
+        self.assertEqual(get(srv, "/ui", {**H, "Host": "evil.example"})[0], 403)
+        srv.shutdown()
+        srv = serve(["192.168.1.82"])                                           # connector IP not allowed
+        self.assertEqual(get(srv, "/ui", H)[0], 403)
+        srv.shutdown(); shutil.rmtree(d)
+
 
 if __name__ == "__main__":
     unittest.main()
