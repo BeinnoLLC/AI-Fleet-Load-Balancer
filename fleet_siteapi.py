@@ -23,7 +23,25 @@ import fleet_node as fn
 import fleet_platform as fp
 import fleet_site as fs_
 
-PORTS = {135: "rpc", 445: "smb", 5985: "winrm", 22: "ssh", 3389: "rdp"}
+PORTS = {135: "rpc", 139: "netbios", 445: "smb", 5985: "winrm", 22: "ssh", 3389: "rdp"}
+
+
+def _ping(ip: str) -> bool:
+    import subprocess
+    try:
+        return subprocess.run(["ping", "-c", "1", "-W", "1", ip], capture_output=True, timeout=4).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _neigh(ip: str) -> bool:
+    """ARP/neighbour table says the host answered recently (works when ICMP and all ports are filtered)."""
+    import subprocess
+    try:
+        out = subprocess.run(["ip", "neigh", "show", ip], capture_output=True, text=True, timeout=3).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(w in out.split() for w in ("REACHABLE", "DELAY", "PERMANENT"))
 
 
 def _tcp(ip, port, t=0.6):
@@ -117,16 +135,20 @@ class Api:
 
     def discover(self):
         ips = self.range_ips()
+        def probe(ip):
+            ports = {p: _tcp(ip, p) for p in PORTS}
+            ping = _ping(ip)           # also populates the neighbour table
+            return ip, ports, ping, _neigh(ip)
         with ThreadPoolExecutor(16) as ex:
-            res = list(ex.map(lambda ip: (ip, {p: _tcp(ip, p) for p in PORTS}), ips))
+            res = list(ex.map(probe, ips))
         known = {p["ip"]: p["name"] for p in self.site.pc_list()}
         out = []
-        for ip, ports in res:
+        for ip, ports, ping, arp in res:
             try:
                 nm = socket.gethostbyaddr(ip)[0].split(".")[0]
             except OSError:
                 nm = None
-            out.append({"ip": ip, "name": known.get(ip) or nm, "up": any(ports.values()), "ports": {PORTS[p]: v for p, v in ports.items()}, "enrolled": ip in known})
+            out.append({"ip": ip, "name": known.get(ip) or nm, "up": any(ports.values()) or ping or arp, "ping": ping, "arp": arp, "ports": {PORTS[p]: v for p, v in ports.items()}, "enrolled": ip in known})
         return out
 
     def refresh_gizmo(self):

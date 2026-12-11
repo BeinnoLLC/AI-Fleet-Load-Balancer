@@ -196,7 +196,10 @@ def mount_tunnel(app, fst, state: dict | None):
                     if gpu is not None:
                         gpu.ingest_sample(name, d.get("gpus") or [], d.get("models"),
                                           yielded={"yielded": d.get("yielded"), "yield_until": d.get("yield_until"), "yield_reason": d.get("yield_reason")})
-                    fst.heartbeat(name, {"version": d.get("version"), "stats": {"nodes": d.get("nodes")}, "reachable_nodes": d.get("nodes")})
+                    # merge into the node's real heartbeat payload: a state frame must not wipe disk/mem/last_update
+                    prev = (fst.live.get(name) or {}).get("payload") or {}
+                    fst.heartbeat(name, {**prev, "version": d.get("version") or prev.get("version"),
+                                         "stats": {**(prev.get("stats") or {}), "nodes": d.get("nodes")}, "reachable_nodes": d.get("nodes")})
                 elif t in ("head", "chunk", "end", "err") and d.get("id") in sess.pending:
                     sess.pending[d["id"]].put_nowait(d)
         except (WebSocketDisconnect, Exception):

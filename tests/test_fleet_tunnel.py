@@ -95,6 +95,17 @@ class TunnelSim(unittest.TestCase):
         self.assertIn("tok2", body)
         self.assertTrue(any(p.startswith("/api/chat") and hop for _, p, hop in self.seen), self.seen)  # hub marked it as forwarded
 
+    def test_state_frames_do_not_wipe_heartbeat_facts(self):
+        hb = {"version": "v9", "stats": {"disk": {"/": {"free_gb": 42.0}}, "mem_mb": {"available": 1234, "total": 3000}},
+              "last_update": {"result": "updated", "to": "v9"}, "reachable_nodes": []}
+        rq = urllib.request.Request(f"http://127.0.0.1:{self.port}/fleet/heartbeat", data=json.dumps(hb).encode(), method="POST",
+                                    headers={"Content-Type": "application/json", "Authorization": f"Bearer {self.tok}"})
+        urllib.request.urlopen(rq, timeout=5).read()
+        time.sleep(2.6)                                           # >= 2 state frames after the heartbeat
+        site = [x for x in json.load(urllib.request.urlopen(f"http://127.0.0.1:{self.port}/fleet/sites", timeout=5))["sites"] if x["name"] == "site-a"][0]
+        self.assertEqual(site["disk_free_gb"], 42.0); self.assertEqual(site["mem_available_mb"], 1234)
+        self.assertEqual(site["last_update"]["result"], "updated")
+
 
 if __name__ == "__main__":
     unittest.main()
