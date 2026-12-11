@@ -234,6 +234,8 @@ class FleetMonitor:
         # Upstream health: hosts that just 500'd or timed out get a short
         # cooldown so a burst of failures stops hitting the same sick host.
         self.upstream_err: dict[str, float] = {}  # url -> last failure time.time()
+        self.health = None      # fleet_lb.HealthRegistry, attached by the front
+        self.on_release = None  # called after a slot is released (wakes the admission queue)
         self.FAIL_COOLDOWN_S = float(os.environ.get("FLEET_FAIL_COOLDOWN_S", "30"))
         # Resident-fit headroom: a model file of N GB needs ~2x that in free
         # VRAM once KV cache, context and CUDA workspace are added. Without
@@ -532,6 +534,11 @@ class FleetMonitor:
                     pass  # already reaped by _reap_inflight — nothing to do
             if not lst:
                 self.inflight.pop(url, None)
+        if self.on_release is not None:
+            try:
+                self.on_release()
+            except Exception:
+                pass
 
     # ------------------------- performance history ------------------------- #
     def record_req(self, url: str, first_ms: Optional[float] = None,
@@ -613,10 +620,14 @@ class FleetMonitor:
     def note_upstream_fail(self, url: str) -> None:
         """Record an upstream failure (5xx / timeout / proxy error) for cooldown."""
         self.upstream_err[url] = time.time()
+        if self.health is not None:
+            self.health.record_failure(url, "upstream error or 5xx")
 
     def note_upstream_ok(self, url: str) -> None:
         """Clear any cooldown on a host that just completed a request fine."""
         self.upstream_err.pop(url, None)
+        if self.health is not None:
+            self.health.record_success(url)
 
     def _upstream_ok(self, url: str, now_t: float) -> bool:
         last = self.upstream_err.get(url)

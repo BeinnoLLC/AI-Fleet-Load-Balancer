@@ -33,6 +33,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse, Fil
 from pathlib import Path
 
 from gpu_monitor import FleetMonitor, read_local_gpus, DASHBOARD_HTML
+import fleet_lb
 
 # Ollama real server (the thing we front). The front owns :11434.
 UPSTREAM = os.environ.get("OLLAMA_UPSTREAM", "http://127.0.0.1:11435").rstrip("/")
@@ -313,6 +314,11 @@ def _proxy_read_timeout() -> float:
         return 120.0
 
 
+def _stream_idle_timeout() -> float:
+    """Max seconds between two chunks once the upstream has started streaming."""
+    return max(1.0, fleet_lb.setting("JEV_STREAM_IDLE_TIMEOUT"))
+
+
 async def _poll_client_disconnect(request: Request) -> None:
     """Complete only when the client has gone away.
 
@@ -405,6 +411,30 @@ def _build_app() -> FastAPI:
                                          upstream_url=UPSTREAM)
             await state["gpu"].start(state["client"])
             _start_yield_watcher()
+            gpu = state["gpu"]
+
+            def _health_changed(h, old, why):
+                events.log("health", chosen_upstream=h.url,
+                           why=f"{h.name or h.url}: {old} -> {h.state} ({why})")
+
+            health = fleet_lb.HealthRegistry(on_change=_health_changed)
+            queue = fleet_lb.AdmissionQueue(gpu.inflight_counts, lambda u: _target_cap(gpu, u),
+                                            gpu.begin_request, gpu.end_request)
+            gpu.health = health
+            gpu.on_release = queue.dispatch
+            state["health"], state["queue"] = health, queue
+
+            def _probe_targets():
+                out = []
+                for h in gpu.hosts.load():
+                    key = (h.get("url") or "").rstrip("/")
+                    if key:
+                        out.append((key, UPSTREAM if gpu._is_self(h) else key, h.get("name") or key))
+                return out
+
+            await health.probe_once(state["client"], _probe_targets())
+            health.start(state["client"], _probe_targets)
+            queue.start()
         else:
             state["gpu"] = None
 
@@ -412,6 +442,10 @@ def _build_app() -> FastAPI:
     async def _down():
         if state.get("gpu"):
             await state["gpu"].stop()
+        if state.get("health"):
+            await state["health"].stop()
+        if state.get("queue"):
+            await state["queue"].stop()
         await state["client"].aclose()
         events.close()
 
@@ -474,6 +508,34 @@ def _build_app() -> FastAPI:
                     print(f"[yield] watcher error: {exc}", flush=True)
                 await asyncio.sleep(5)
         state["yield_task"] = asyncio.ensure_future(loop())
+    def _loaded_pick(model, snap, excl):
+        """A healthy host with a free slot that already has `model` resident.
+
+        Peers before this host (weak-first), then the lowest load ratio.
+        None when no such host exists, so the normal scheduler decides.
+        """
+        health, gpu = state.get("health"), state.get("gpu")
+        if health is None or gpu is None or not model:
+            return None
+        loaded = health.loaded_on(model)
+        if not loaded:
+            return None
+        no_route = {h.get("name") for h in gpu.hosts.load() if h.get("route") is False}
+        counts = gpu.inflight_counts()
+        best = None
+        for h in snap:
+            url = (h.get("url") or "").rstrip("/")
+            if (url not in loaded or url in excl or not h.get("online") or h.get("leased")
+                    or h.get("yielded") or h.get("name") in no_route or not h.get("score")):
+                continue
+            cap = _target_cap(gpu, url)
+            used = counts.get(url, 0)
+            if cap > 0 and used >= cap:
+                continue
+            key = (1 if h.get("is_self") else 0, used / cap if cap > 0 else 0.0)
+            if best is None or key < best[0]:
+                best = (key, h["url"])
+        return best[1] if best else None
 
     def _pick_upstream(model=None, expect_tokens=None) -> str:
         """Which host's front should answer the next plain request.
@@ -505,9 +567,16 @@ def _build_app() -> FastAPI:
         snap_for_model = _hosts_with_model(model, snap)
         warm_url = _warm_host(model, snap_for_model, gpu.inflight_counts(), state["model_affinity"], time.monotonic())
         excl = set(_EXCLUDE_URLS.get())
+        health = state.get("health")
+        if health is not None:
+            excl |= health.down_urls()
         if warm_url and warm_url.rstrip("/") in excl:
             warm_url = None
-        best_url = warm_url or gpu.pick_host(
+        loaded_url = None if warm_url else _loaded_pick(model, snap, excl)
+        if loaded_url:
+            events.log("routing", chosen_upstream=loaded_url, model=model,
+                       why="model already loaded there (/api/ps) with a free slot")
+        best_url = warm_url or loaded_url or gpu.pick_host(
             exclude_self=bool(lease), model=model, exclude_urls=excl or None,
             expect_tokens=(float(expect_tokens)
                            if isinstance(expect_tokens, (int, float)) and expect_tokens > 0
@@ -850,10 +919,50 @@ def _build_app() -> FastAPI:
             return FileResponse(path, media_type="image/svg+xml")
         return Response(status_code=404)
 
+    def _fleet_view() -> dict:
+        gpu, health, queue = state.get("gpu"), state.get("health"), state.get("queue")
+        base = {"upstream": UPSTREAM, "jev_tag": JEV_TAG, "routing_policy": "fair-priority-queue-v2"}
+        if gpu is None or health is None or queue is None:
+            return {**base, "status": "ok", "routing": "disabled (local only)", "hosts": [], "queue": None}
+        counts = gpu.inflight_counts()
+        cfg = {(h.get("url") or "").rstrip("/"): h for h in gpu.hosts.load()}
+        hosts = []
+        for row in health.snapshot():
+            c = cfg.get(row["url"], {})
+            row.update(inflight=counts.get(row["url"], 0), slots=_target_cap(gpu, row["url"]),
+                       queued=queue.depth(row["url"]), route=c.get("route", True) is not False,
+                       secondary=bool(c.get("secondary")))
+            hosts.append(row)
+        up = [h for h in hosts if h["state"] != "down"]
+        status = "ok" if len(up) == len(hosts) else ("degraded" if up else "down")
+        return {**base, "status": status, "hosts_up": len(up), "hosts_total": len(hosts),
+                "hosts": hosts, "queue": queue.snapshot()}
+
     @app.get("/health")
     async def health():
-        return {"status": "ok", "upstream": UPSTREAM, "jev_tag": JEV_TAG,
-                "routing_policy": "warm-model-queue-v1"}
+        view = _fleet_view()
+        q = view.get("queue") or {}
+        body = {k: view[k] for k in ("status", "upstream", "jev_tag", "routing_policy")}
+        body.update(hosts={h["name"] or h["url"]: {"state": h["state"], "inflight": h["inflight"],
+                                                   "slots": h["slots"], "queued": h["queued"]}
+                           for h in view.get("hosts") or []},
+                    queue_depth=q.get("depth", 0))
+        return JSONResponse(body, status_code=503 if view["status"] == "down" else 200)
+
+    @app.get("/status")
+    async def fleet_status():
+        view = _fleet_view()
+        view["config"] = {**fleet_lb.effective_settings(),
+                          "JEV_QUEUE_MAX_WAIT": _proxy_queue_wait(),
+                          "JEV_V1_MAX_WAIT": os.environ.get("JEV_V1_MAX_WAIT", "20"),
+                          "JEV_BUSY_RETRY_AFTER": _proxy_busy_retry_after(),
+                          "JEV_PROXY_READ_TIMEOUT (first byte)": _proxy_read_timeout(),
+                          "FLEET_MAX_REQ_SECONDS": float(os.environ.get("FLEET_MAX_REQ_SECONDS", "120"))}
+        return view
+
+    @app.get("/metrics")
+    async def fleet_metrics():
+        return await fleet_status()
 
     @app.get("/gpu/status")
     async def gpu_status():
@@ -1756,23 +1865,43 @@ def _build_app() -> FastAPI:
             # timeout, retries, and the queue never drains (observed: 26k-token
             # prefills stacked 4 deep on one 16 GB GPU => 350-430 s replies).
             cap = _target_cap(gpu, queue_target)
-            if cap > 0:
-                wait_s = _proxy_queue_wait(request)
-                deadline = time.monotonic() + wait_s
-                while gpu.inflight_counts().get(queue_target, 0) >= cap:
-                    if time.monotonic() >= deadline:
-                        events.log("routing", chosen_upstream="shed", model=model,
-                                   client=(request.client.host if request.client else None),
-                                   why=(f"{queue_target} at capacity {cap} for {wait_s:.0f}s "
-                                        f"— shedding instead of queueing past the client's timeout"))
-                        ra = _proxy_busy_retry_after()
-                        return JSONResponse(
-                            {"error": (f"fleet busy: {cap} request(s) already running on "
-                                       f"this host; retry shortly"),
-                             "retry_after": ra},
-                            status_code=503, headers={"Retry-After": str(ra)})
-                    await asyncio.sleep(0.25)
-            slot_token = gpu.begin_request(queue_target)
+            queue = state.get("queue")
+            wait_s = _proxy_queue_wait(request)
+            prio = fleet_lb.classify_priority(request.headers, path)
+            who = fleet_lb.client_key(request.headers, request.client.host if request.client else None)
+            acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s))
+            gone = asyncio.ensure_future(_poll_client_disconnect(request))
+            try:
+                await asyncio.wait({acq, gone}, return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                acq.cancel()
+                gone.cancel()
+                raise
+            if not acq.done():
+                acq.cancel()
+                try:
+                    await acq
+                except BaseException:
+                    pass
+                events.log("error", path=path, model=model, stream=stream, client=who,
+                           chosen_upstream=target, status=499,
+                           why="client disconnected while queued for a slot",
+                           duration_ms=round((time.monotonic() - t0) * 1000, 1))
+                return Response(status_code=499)
+            gone.cancel()
+            try:
+                slot_token = acq.result()
+            except (fleet_lb.QueueFull, fleet_lb.QueueTimeout) as qexc:
+                full = isinstance(qexc, fleet_lb.QueueFull)
+                ra = queue.retry_after(queue_target, _proxy_busy_retry_after())
+                why = (f"queue full ({qexc})" if full else
+                       f"{queue_target} at capacity {cap} for {wait_s:.0f}s (queue wait limit)")
+                events.log("routing", chosen_upstream="shed", model=model, client=who,
+                           why=f"{why}; {queue.depth()} still queued; Retry-After {ra}s")
+                return JSONResponse(
+                    {"error": f"fleet busy: {why}; retry in {ra}s",
+                     "retry_after": ra, "queue_depth": queue.depth()},
+                    status_code=503, headers={"Retry-After": str(ra)})
         else:
             slot_token = None
         status = None
@@ -1849,7 +1978,8 @@ def _build_app() -> FastAPI:
                         try:
                             done, _ = await asyncio.wait(
                                 {chunk_task, watch_task},
-                                timeout=_proxy_read_timeout(),
+                                timeout=(_proxy_read_timeout() if first_ts is None
+                                         else _stream_idle_timeout()),
                                 return_when=asyncio.FIRST_COMPLETED)
                         except BaseException:
                             chunk_task.cancel()
@@ -1866,10 +1996,14 @@ def _build_app() -> FastAPI:
                             # Upstream has not produced a byte within the read
                             # timeout: stop holding an admission slot for it.
                             chunk_task.cancel()
+                            limit = _proxy_read_timeout() if first_ts is None else _stream_idle_timeout()
+                            phase = "first byte" if first_ts is None else "next chunk (idle stream)"
+                            err_why = (f"upstream {phase} timeout after {limit:g}s - "
+                                       f"abandoning stream, host flagged as wedged")
                             if routed and gpu is not None:
                                 gpu.note_upstream_fail(queue_target)
-                            err_why = (f"upstream read timeout after "
-                                       f"{_proxy_read_timeout():g}s - abandoning stream")
+                                if state.get("health") is not None:
+                                    state["health"].record_failure(queue_target, err_why, hard=True)
                             break
                         try:
                             chunk = chunk_task.result()
@@ -1944,6 +2078,10 @@ def _build_app() -> FastAPI:
             if routed and gpu is not None:
                 gpu.end_request(queue_target, slot_token)
                 gpu.note_upstream_fail(queue_target)
+                if state.get("health") is not None:
+                    state["health"].record_failure(
+                        queue_target, f"no response headers ({type(_tex).__name__})",
+                        hard=not isinstance(_tex, httpx.ConnectTimeout))
             if (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                 state["model_affinity"].pop(model, None)
             if (routed and target != UPSTREAM and isinstance(_tex, httpx.ConnectTimeout)
@@ -2107,7 +2245,8 @@ if __name__ == "__main__":
     host = os.environ.get("JEV_HOST", "0.0.0.0")
     servers = [uvicorn.Config(app, host=host,
                               port=int(os.environ.get("JEV_PORT", "11434")),
-                              log_level="warning")]
+                              log_level="warning",
+                              timeout_graceful_shutdown=int(os.environ.get("JEV_SHUTDOWN_GRACE_S", "5")))]
 
     # Optional second HTTPS listener for push agents (fleet-agent.py).
     # Enable with JEV_TLS_PORT (e.g. 11443). Cert/key default to a self-signed
