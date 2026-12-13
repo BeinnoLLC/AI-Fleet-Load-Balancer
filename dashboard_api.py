@@ -14,6 +14,7 @@ that proxies inference never waits on the dashboard.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
 import subprocess
@@ -23,7 +24,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 STATS_TTL = 15.0      # s — model/fleet aggregates over 24 h
-FEED_TTL = 4.0        # s — filtered events list
+FEED_TTL = 1.0        # s — filtered events list
 PS_TTL = 8.0          # s — per-host /api/ps detail
 WATCHDOG_TTL = 120.0  # s — journalctl count
 WATCHDOG_TAG = "ollama-front-watchdog"
@@ -32,6 +33,7 @@ _CTX_SUFFIX = re.compile(r"-ctx\d+k$")
 
 # Feed categories -> SQL predicate (always combined with a ts lower bound).
 FEED_CATS = {
+    "test": "(+kind='test')",
     "yield": "(+kind='routing' AND chosen_upstream='yield')",
     "failover": "(+kind='routing' AND chosen_upstream='failover')",
     "circuit": "(+kind='health')",
@@ -39,8 +41,9 @@ FEED_CATS = {
     "error": "(+kind='error')",
     "lease": "(+kind='gpu_lease')",
     "request": "(+kind='request')",
+    "route": "(+kind='route')",
 }
-DEFAULT_FEED = ("yield", "failover", "circuit", "shed", "error", "lease")
+DEFAULT_FEED = ("test", "yield", "failover", "circuit", "shed", "error", "lease", "route")
 
 
 def model_key(name: Optional[str]) -> Optional[str]:
@@ -80,6 +83,44 @@ def _feed_category(kind: str, up: Optional[str], why: str) -> str:
     if kind == "gpu_lease":
         return "lease"
     return kind
+
+
+def route_event(events, request_id, model, state, *, device=None, gpu_index=None,
+                queued_at=None, started_at=None, finished_at=None, latency_ms=None,
+                wait_ms=None, fallback_from=None):
+    """Only callers at actual routing lifecycle boundaries emit these records."""
+    now = time.time()
+    if not isinstance(gpu_index, (int, str)) or isinstance(gpu_index, bool):
+        gpu_index = None
+    finished_at = finished_at or (now if state in ('finished', 'error') else None)
+    if wait_ms is None and queued_at is not None and started_at is not None:
+        wait_ms = round(max(0, started_at - queued_at) * 1000, 1)
+    if latency_ms is None and started_at is not None and finished_at is not None:
+        latency_ms = round(max(0, finished_at - started_at) * 1000, 1)
+    data = dict(request_id=request_id, model=model, state=state, device=device,
+                gpu_index=gpu_index, queued_at=queued_at or now if state == 'queued' else queued_at,
+                started_at=started_at, finished_at=finished_at,
+                latency_ms=latency_ms, wait_ms=wait_ms, fallback_from=fallback_from)
+    events.log('route', model=model, why=json.dumps(data), duration_ms=latency_ms)
+
+
+def route_fields(eid, ts, kind, why, status, duration):
+    try:
+        trace = json.loads(why or '{}')
+        if not isinstance(trace, dict):
+            trace = {}
+    except (ValueError, TypeError):
+        trace = {}
+    actual = trace.get('actual') or {}
+    return dict(request_id=trace.get('request_id', str(eid)),
+                state=trace.get('state') if kind == 'route' else ('finished' if status and 200 <= status < 400 else 'error') if kind in ('request', 'test', 'error') else None,
+                device=trace.get('device') or actual.get('device'),
+                gpu_index=trace.get('gpu_index', actual.get('gpu')),
+                queued_at=trace.get('queued_at'),
+                started_at=trace.get('started_at'),
+                finished_at=trace.get('finished_at', ts if kind in ('request', 'test', 'error') else None),
+                latency_ms=trace.get('latency_ms', duration), wait_ms=trace.get('wait_ms'),
+                fallback_from=trace.get('fallback_from'))
 
 
 class DashboardData:
@@ -297,6 +338,61 @@ class DashboardData:
                 "models": model_rows, "hosts": host_rows, "matrix_24h": matrix_rows}
 
     # ------------------------------------------------------------ feed
+    def gpu_outcomes(self, devices, hosts, name_of):
+        now = time.time()
+        signature = tuple((d["id"], tuple(g.get("index") for g in d["gpus"])) for d in devices)
+        key = ("gpu_outcomes", signature)
+        hit = self._feed.get(key)
+        if hit and now - hit[0] < STATS_TTL:
+            return hit[1]
+        counts = {(d["id"], g["index"]): [0, 0] for d in devices for g in d["gpus"] if g.get("index") is not None}
+        by_host = {}
+        for d in devices:
+            if d.get("controller") or d["kind"] == "controller":
+                continue
+            h = next((h for h in hosts if h.get("name") == d["host_label"]), {})
+            indices = [g["index"] for g in d["gpus"] if g.get("index") is not None]
+            index = h.get("gpu_index")
+            if index is None and len(indices) == 1:
+                index = indices[0]
+            if (d["id"], index) in counts:
+                by_host[d["host_label"]] = (d["id"], index)
+        try:
+            c = self._conn()
+            try:
+                rows = c.execute("SELECT kind, chosen_upstream, status, why, path FROM events WHERE ts>=? "
+                                 "AND +kind IN ('request','error','test')", (now - 86400,)).fetchall()
+            finally:
+                c.close()
+        except sqlite3.Error:
+            rows = []
+        for kind, upstream, status, why, path in rows:
+            if kind != "test" and path not in ("/api/generate", "/api/chat", "/api/embed", "/api/embeddings", "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses"):
+                continue
+            target = None
+            if kind == "test":
+                try:
+                    actual = json.loads(why or "{}").get("actual") or {}
+                    if actual.get("confirmed") is True:
+                        target = (actual.get("device"), actual.get("gpu"))
+                        if not isinstance(target[1], (int, str, type(None))):
+                            target = None
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            elif upstream:
+                target = by_host.get(name_of(upstream))
+            if target not in counts or (status is None and kind != "error"):
+                continue
+            counts[target][0] += 1
+            counts[target][1] += int(kind != "error" and status is not None and 200 <= status < 300)
+        out = {identity: {} for identity, _ in counts}
+        for (identity, index), (samples, successes) in counts.items():
+            out[identity][str(index)] = {"samples": samples, "successes": successes,
+                "success_rate": round(100 * successes / samples, 1) if samples else None,
+                "window": "24h", "since": now - 86400, "until": now}
+        self._feed[key] = (now, out)
+        return out
+
     def feed(self, cats: list[str], hours: float, limit: int, q: str,
              name_of: Callable[[Optional[str]], str]) -> dict:
         cats = [c for c in cats if c in FEED_CATS] or list(DEFAULT_FEED)
@@ -330,12 +426,104 @@ class DashboardData:
             evs.append({"id": eid, "ts": ts, "kind": kind, "cat": _feed_category(kind, up, why or ""),
                         "model": model, "host": name_of(up) if up and "://" in up else None,
                         "upstream": up, "why": why, "status": status, "duration_ms": dur,
-                        "client": client, "path": path})
+                        "client": client, "path": path,
+                        **route_fields(eid, ts, kind, why, status, dur)})
         out = {"events": evs, "cats": cats, "hours": hours}
         if len(self._feed) > 64:
             self._feed.clear()
         self._feed[key] = (now, out)
         return out
+
+    def routing_live(self, slots_total=None) -> dict:
+        """Latest real transition per request, with a short completed trail."""
+        now = time.time()
+        try:
+            c = self._conn()
+            try:
+                rows = c.execute(
+                    "SELECT id,ts,model,why,duration_ms FROM events "
+                    "WHERE ts>=? AND kind='route' ORDER BY id DESC LIMIT 4000",
+                    (now - 3600,)).fetchall()
+            finally:
+                c.close()
+        except Exception as exc:
+            return {"queued": [], "active": [], "recent": [], "slots_total": slots_total,
+                    "transitions": [],
+                    "error": f"{type(exc).__name__}: {exc}"}
+        latest = {}
+        transitions = []
+        for eid, ts, model, why, duration in rows:
+            item = {"id": eid, "ts": ts, "kind": "route", "model": model,
+                    **route_fields(eid, ts, "route", why, None, duration)}
+            if len(transitions) < 400:
+                transitions.append(item)
+            if item["request_id"] not in latest:
+                latest[item["request_id"]] = item
+        ordered = list(latest.values())
+        queued = sorted((e for e in ordered if e["state"] == "queued"),
+                        key=lambda e: e.get("queued_at") or e["ts"])
+        active = sorted((e for e in ordered if e["state"] in ("routed", "started")),
+                        key=lambda e: e.get("queued_at") or e["ts"])
+        recent = [e for e in ordered if e["state"] in ("finished", "error")][:80]
+        return {"queued": queued, "active": active, "recent": recent,
+                "transitions": transitions, "slots_total": slots_total}
+
+    def events_history(self, *, page=1, limit=50, event_type="", severity="",
+                       device="", gpu="", model="", q="", since=None, until=None) -> dict:
+        """Paginated SQLite history. Filters are applied before LIMIT."""
+        page = max(1, int(page))
+        limit = max(1, min(int(limit), 500))
+        conditions = ["kind!='gpu_ingest'"]
+        args = []
+        if event_type:
+            kinds = {"ops": ("health", "routing", "gpu_lease"),
+                     "routing": ("route", "routing", "request"),
+                     "test": ("test",), "error": ("error",),
+                     "fallback": ("route",)}.get(event_type)
+            if kinds:
+                conditions.append("kind IN (" + ",".join("?" for _ in kinds) + ")")
+                args.extend(kinds)
+            if event_type == "fallback":
+                conditions.append("json_valid(why) AND json_extract(why,'$.fallback_from') IS NOT NULL")
+        if severity:
+            conditions.append({"error": "(kind='error' OR status>=400)",
+                               "warning": "(kind='routing' OR kind='gpu_lease')",
+                               "info": "(status IS NULL OR status<400)"}.get(severity, "1=1"))
+        if device:
+            conditions.append("(chosen_upstream=? OR (json_valid(why) AND (json_extract(why,'$.device')=? OR json_extract(why,'$.actual.device')=? OR json_extract(why,'$.selected.device')=?)))")
+            args.extend([device] * 4)
+        if gpu != "":
+            conditions.append("json_valid(why) AND (CAST(json_extract(why,'$.gpu_index') AS TEXT)=? OR CAST(json_extract(why,'$.actual.gpu') AS TEXT)=?)")
+            args.extend([str(gpu)] * 2)
+        if model:
+            conditions.append("model=?")
+            args.append(model)
+        if q:
+            conditions.append("(model LIKE ? OR why LIKE ? OR chosen_upstream LIKE ? OR path LIKE ?)")
+            args.extend([f"%{q[:100]}%"] * 4)
+        if since is not None:
+            conditions.append("ts>=?")
+            args.append(float(since))
+        if until is not None:
+            conditions.append("ts<=?")
+            args.append(float(until))
+        where = " WHERE " + " AND ".join(conditions)
+        c = self._conn()
+        try:
+            count = c.execute("SELECT COUNT(*) FROM events" + where, args).fetchone()[0]
+            rows = c.execute("SELECT id,ts,kind,model,chosen_upstream,why,status,duration_ms,client,path "
+                             "FROM events" + where + " ORDER BY ts DESC,id DESC LIMIT ? OFFSET ?",
+                             [*args, limit, (page - 1) * limit]).fetchall()
+        finally:
+            c.close()
+        events = [{"id": eid, "ts": ts, "kind": kind,
+                   "cat": _feed_category(kind, up, why or ""), "model": model,
+                   "upstream": up, "why": why, "status": status,
+                   "duration_ms": dur, "client": client, "path": path,
+                   **route_fields(eid, ts, kind, why, status, dur)}
+                  for eid, ts, kind, model, up, why, status, dur, client, path in rows]
+        return {"events": events, "total": count, "page": page, "limit": limit,
+                "pages": (count + limit - 1) // limit}
 
     # ------------------------------------------------------------ watchdog
     def _watchdog_restarts(self) -> Optional[int]:
@@ -396,9 +584,9 @@ def perf_summary(perf: dict, url: str) -> dict:
 
 # ---------------------------------------------------------------------------- nodes
 TUNNEL_SUFFIX = ".tunnel.fleet"
-_SAFE_PC_KEYS = ("name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
+_SAFE_PC_KEYS = ("node_id", "heartbeat_at", "inventory_at", "gizmo_at", "installer_ok", "model_inventory", "name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
                  "gpus", "models", "loaded", "agent", "version", "last_seen_s_ago", "user", "customer_active",
-                 "gizmo", "gizmo_user", "installed", "ollama_ok", "slots", "inflight")
+                 "gizmo", "gizmo_user", "installed", "ollama_ok", "slots", "inflight", "cpu_pct", "ram_used_mb", "ram_total_mb")
 
 
 def _host_of(url: Optional[str]) -> Optional[str]:
@@ -415,7 +603,6 @@ def _pc_row(p: dict, site: str) -> dict:
         r["gpu"] = gpus[0].get("name") if isinstance(gpus[0], dict) else str(gpus[0])
     models = p.get("models") or []
     r["models"] = [m.get("name") if isinstance(m, dict) else str(m) for m in models][:60]
-    r.pop("gpus", None)
     r.setdefault("name", "?")
     r["site"] = site
     r["kind"] = "pc"

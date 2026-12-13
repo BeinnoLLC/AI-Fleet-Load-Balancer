@@ -134,10 +134,34 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 | `JEV_OLLAMA_CONCURRENCY` | `4` | Questions answered in parallel |
 | `JEV_OLLAMA_TIMEOUT` | `180` | First-token read timeout (s) |
 | `JEV_OLLAMA_TOP_LOGPROBS` | `20` | Candidate tokens read per question |
+| `JEV_PROXY_CONCURRENCY` | VRAM-derived (2–4) | Max concurrent proxied inferences (0 disables admission control) |
+| `JEV_QUEUE_MAX_WAIT` | `20` | Max seconds a request may wait for a free proxy slot before shedding (0 = shed immediately) |
+| `JEV_BUSY_RETRY_AFTER` | Dynamic queue wait | `Retry-After` seconds advertised when shedding due to full concurrency |
+| `JEV_LEASE_RETRY_AFTER` | `60` | `Retry-After` seconds advertised when GPU is reserved for a render lease |
 
 Advertised model names (all answer via `JEV_OLLAMA_MODEL`): `openjev-latest`,
 `openjev-0.1`, `jev-latest`, `jev-preview`. `jev-latest` is the SDK's default, so
 a bare `TypeSafeClient()` works.
+
+## Request Headers & Fast-Fail Recipes
+
+### `X-Client-Max-Wait` Request Header
+Clients can override or bound the maximum time they are willing to wait in the admission queue for a free proxy slot by passing the `X-Client-Max-Wait` header (in seconds).
+- **Semantics**: Effective wait = `min(header value, JEV_QUEUE_MAX_WAIT)`.
+- If the header is absent, invalid, or negative, the server falls back to `JEV_QUEUE_MAX_WAIT`.
+
+### Fast-Fail Under 15 Seconds Recipe
+To ensure your client fails fast if the proxy is heavily loaded or congested (e.g. failing within 15 seconds instead of waiting the default 20 seconds), pass `X-Client-Max-Wait: 15` with your request:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'X-Client-Max-Wait: 15' \
+  -d '{
+    "model": "qwen2.5:7b",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
 
 ## Run as a service
 
@@ -166,3 +190,87 @@ rubrics. On a 16 GB card this box runs `qwen2.5:7b` comfortably; `gemma3:4b` /
   trusted LAN. Do not expose it publicly without putting auth in front.
 - Calibration quality is the underlying model's, not DiffusionGemma's; treat the
   numbers as model beliefs, and sanity-check on your own data.
+
+### Device diagnostics: presets and batches
+
+`GET /gpu/test/presets` lists deterministic prompts (including Arabic, JSON,
+function-call selection, and a roughly 2k-token warehouse journal). Send a stable
+`device` id and installed `model` to `POST /gpu/test`, with either `preset` or
+`prompt`. The Tests table lists every installed device/model pair, including
+offline devices. **Test all** runs different physical hosts in parallel, with one in-flight row
+per host and a global cap of four. **Stop** clears every pending browser queue;
+already-started requests finish and are saved. There is no routing fallback.
+
+`POST /gpu/test/batch` accepts `model`, optional `devices`, `preset` or `presets`
+(or a custom `prompt`), `manual`, `timeout_s` (5–300; default 120), and
+`concurrency` (1–4; default **4**). It accepts up to 512 rows and has a five-minute
+whole-batch deadline. Missing installations return `model_not_installed` without
+inference. Every executed test uses the single-test event logger. TTFT is measured
+from the first streamed response/thinking content; unsupported paths return null.
+
+`actual.confirmation` distinguishes `worker-reported`, `registered-endpoint`, and
+`none`. Site PCs require their enrolled worker id reported independently by the
+node agent. Home fronts currently expose a hostname in `/gpu/status`, not a stable
+enrolled identity: local tests may succeed via their registered endpoint, but
+`actual.confirmed` stays false. Both paths reject missing or different executed
+model names with `model_mismatch`. Inventory digests are separate from actual
+worker digests, which stay null when not reported.
+
+Staging skips fleet startup and binds loopback. Dashboard telemetry reads from
+production have short deadlines; if production is unavailable, staging returns
+HTTP 200 with `telemetry_available: false` and empty inventory rather than blocking
+readiness. These are unavailable data, never synthetic telemetry.
+
+Overview and Nodes share five-second GPU/VRAM usage bars. Missing CPU/RAM values
+show “not collected”. To populate them, home `/gpu/status` reporters and PC agent
+heartbeats must collect and emit `cpu_pct`, `ram_used_mb`, and `ram_total_mb`; these
+fields are passed through the device inventory when supplied.
+
+
+### Pass G storage and staging
+
+Production uses `JEV_EVENT_DB` (default
+`/home/hazemhagrass/workspace/openjev-ollama/events.db`). Staging uses
+`FLEET_STAGING_EVENT_DB` (default `/tmp/openjev-staging-events.db`); the app refuses
+its production DB path. WAL is enabled. Forward-only `schema_version` migrations
+are idempotent. Originals are never pruned; the monitor's short in-memory/JSON
+window is only a compatibility cache. Poll/push observations, dashboard inventory
+snapshots, discoveries and test records are appended to SQLite.
+
+Tables (JSON suffixes contain the full original nested structures):
+
+- `schema_version`: `version`, `applied_at`.
+- `test_runs`: `id`, `observed_at`, `device_id`, `gpu`, `model`, `preset`, `prompt`,
+  `prompt_hash`, `actual_device`, `actual_host`, `actual_gpu`, `confirmed`,
+  `confirmation`, `actual_model`, `digest`, `ttft_ms`, `latency_ms`, `tokens`,
+  `prompt_tokens`, `tokens_per_s`, `answer_snippet`, `error_code`, `error_message`,
+  `manual`, `batch_id`, `result_json`, `actual_digest`, `selected_controller`,
+  `actual_controller`. `digest` is inventory/selection metadata; `actual_digest`
+  is NULL unless the answering worker reported it.
+- `inventory_snapshots`: `id`, `observed_at`, `device_id`, `states_json`,
+  `gpus_json`, `models_json`, `device_json`.
+- `health_samples`: `id`, `observed_at`, `device_id`, `gpu_index`, `util`,
+  `vram_used_mb`, `vram_total_mb`, `temp_c`, `cpu_pct`, `ram_used_mb`,
+  `ram_total_mb`, `states_json`.
+- `telemetry_snapshots`: `id`, `observed_at`, `endpoint`, `payload_json`.
+- Existing `events` remains compatible and supplies routing/request history.
+
+`GET /gpu/test/results` reads the latest saved result for each device/model row.
+Device details and histories read saved tests and health samples. CPU/RAM and GPU
+temperature remain NULL where agents did not collect them; no zeros or inferred
+measurements are substituted. Legacy production JSON may lack model digests,
+CPU/RAM or worker identities; staging preserves those unknowns.
+
+`FLEET_STAGING_SOURCE` defaults to `http://127.0.0.1:11434`. Staging reads only
+`/gpu/nodes`, `/gpu/overview`, `/gpu/models`, `/gpu/history`, `/gpu/stats/models`,
+and `/gpu/feed`, with two-second deadlines. It maps inventory through the same
+`device_tests.inventory` function as production. Home inference goes only to the
+registered front URL at `/gpu/diagnostic/generate`, bypassing virtual-model aliases.
+Set the same secret `FLEET_DIAGNOSTIC_TOKEN` on the testing hub/staging process
+and each home front; missing or invalid credentials fail closed. Only JSON
+`manual: true` exempts these authenticated requests from user-activity policy.
+Stop cancels queued tests; running tests retain their host locks until completion.
+Inventory digests remain in `digest`; `actual.digest` is populated only from inference.
+Site-PC tests return `tunnel_error` without inference.
+
+Start staging (with the shared token already set in your shell): `FLEET_DIAGNOSTIC_TOKEN="${FLEET_DIAGNOSTIC_TOKEN:?Set the shared diagnostic token}" FLEET_STAGING=1 FLEET_STAGING_SOURCE=http://127.0.0.1:11434 FRONT_PORT=11436 .venv/bin/python ollama_front.py`.

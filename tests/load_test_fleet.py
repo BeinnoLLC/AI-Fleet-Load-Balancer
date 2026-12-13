@@ -27,10 +27,13 @@ DELAY = float(os.environ.get("LOAD_DELAY_S", "0.6"))
 tmp = tempfile.mkdtemp(prefix="fleetlb-")
 hosts = os.path.join(tmp, "fleet_hosts.json")
 with open(hosts, "w") as fh:
-    json.dump([{"name": "self", "url": f"http://127.0.0.1:{FRONT}", "slots": SLOTS},
+    # Desktop activity must not yield this synthetic backend during the burst.
+    json.dump([{"name": "self", "url": f"http://127.0.0.1:{FRONT}", "slots": SLOTS,
+                "user_yield": {"enabled": False}},
                {"name": "deadpeer", "url": "http://192.0.2.1:11435", "slots": 2}], fh)
 os.environ.update(OLLAMA_UPSTREAM=f"http://127.0.0.1:{MOCK}", ENABLE_GPU_ROUTE="1",
                   FLEET_HOSTS_FILE=hosts, JEV_EVENT_DB=os.path.join(tmp, "events.db"),
+                  GPU_LEASE_FILE=os.path.join(tmp, "lease.json"),
                   JEV_QUEUE_MAX_WAIT="30", JEV_V1_MAX_WAIT="30", FLEET_PROBE_INTERVAL_S="0.5",
                   FLEET_PROBE_TIMEOUT_S="0.5", GPU_POLL_INTERVAL="1", FLEET_QUEUE_MAX="12",
                   FLEET_QUEUE_MAX_PER_CLIENT="12", JEV_PORT=str(FRONT), FLEET_LB_CONFIG=os.path.join(tmp, "none.json"))
@@ -149,8 +152,9 @@ async def main():
         st = (await c.get(f"{base}/status")).json()
         me = next(x for x in st["hosts"] if x["name"] == "self")
         out["wedge"] = {"released_after_s": wedge_s, "self_state": me["state"],
+                        "reached_backend": "hang" in live["order"],
                         "opened_by_timeout": me["opened_by_timeout"], "inflight": me["inflight"]}
-        ok &= wedge_s < 5 and me["state"] == "down" and me["inflight"] == 0
+        ok &= "hang" in live["order"] and wedge_s < 5 and me["state"] == "down" and me["inflight"] == 0
         os.environ["JEV_PROXY_READ_TIMEOUT"] = "300"
 
         r = await c.post(f"{base}/api/chat", headers={"x-test-id": "ra"},

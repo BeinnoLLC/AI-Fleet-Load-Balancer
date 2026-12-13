@@ -1,7 +1,7 @@
 """Fleet dashboard page served at /gpu and /gpu/dashboard (self-contained, no build step).
 
 Data: /gpu/overview (hosts, queue, cached stats), /gpu/history (10 min GPU series),
-/gpu/feed (filtered ops events), /gpu/models + /gpu/test (catalog + smoke test).
+/gpu/feed (filtered ops events), /gpu/models + /gpu/devices + /gpu/test (catalog and pinned diagnostics).
 /gpu/nodes (servers and their workers), /gpu/stats/models (router success per model x host).
 
 Nodes tab: a SERVER is a machine (the hub, a GPU host, a site controller); a WORKER is one
@@ -12,56 +12,75 @@ owns when its machine reports several.
 
 Rendering never replaces DOM wholesale: setHTML() morphs keyed nodes in place and relative times
 are <span data-ago/data-until> text that a 1 s ticker rewrites, so polling causes no flicker.
-Only external asset: Chart.js from jsdelivr (already used by the previous page);
-every sparkline is inline SVG so the page still works if the CDN is unreachable.
+Charts and routing are local SVG; no external assets are requested.
 """
 
+MODEL_BADGE_HUES = {"qwen3:0.6b": 199, "gemma3:1b": 38, "qwen3:1.7b": 172,
+                    "llama3.2:3b": 262, "glm-4.7-flash": 346, "qwen3.5:9b": 152, "qwen2.5:7b": 24}
+
+
+def model_badge_hue(name):
+    name = str(name).removesuffix(":latest").removesuffix("-ctx64k").removesuffix(":latest")
+    value = 0
+    for char in name:
+        value = (value * 31 + ord(char)) & 0xffffffff
+    return MODEL_BADGE_HUES.get(name, [199, 38, 172, 262, 346, 152, 24, 210, 300, 95][value % 10])
+
+
 DASHBOARD_HTML = r"""<!doctype html>
-<html lang="en"><head><meta charset="utf-8">
+<html lang="en" data-theme="dark" class="dark"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <meta name="color-scheme" content="dark light">
 <title>Ollama Fleet</title>
-<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<!-- Fleet icon: concept 1a (isometric GPU die); copy this folder's files to /icons/ -->
+<link rel="icon" href="/icons/favicon.ico" sizes="16x16 32x32 48x48">
+<link rel="icon" type="image/svg+xml" href="/icons/icon-small.svg">
+<link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="16x16" href="/icons/favicon-16.png">
+<link rel="apple-touch-icon" sizes="180x180" href="/icons/apple-touch-icon.png">
+<link rel="manifest" href="/manifest.webmanifest">
+<meta name="theme-color" content="#0b1112">
+
 <style>
 :root{
-  --bg:#090c12;--bg2:#0e131c;--card:#121824;--card2:#161d2b;--line:#222b3b;--line2:#2c3748;
-  --fg:#e7edf5;--fg2:#b8c2d0;--mut:#7f8a9b;--dim:#566173;
-  --blue:#5aa9ff;--green:#3ecf7a;--red:#ff5d5d;--amber:#f0b429;--purple:#b48cff;--cyan:#3dd6d0;--pink:#f778ba;
-  --glow:0 0 0 1px rgba(255,255,255,.02),0 8px 28px rgba(0,0,0,.35);
-  --track:#1d2535;--grad:linear-gradient(160deg,rgba(90,169,255,.07),rgba(180,140,255,.03) 45%,transparent 70%);
-  --r:16px;
+  --background:#f7faf9;--foreground:#14221e;--card:#fff;--card-foreground:#14221e;
+  --muted:#edf3f0;--muted-foreground:#556b62;--border:#d7e1dd;
+  --primary:#496900;--success:#087b59;--warning:#8a600c;--destructive:#be2945;--ring:#496900;--radius:10px;
+  --blue:#1766b0;--pink:#b52f85;--cyan:#087b76;--purple:#7740b4;--coral:#ad422c;
+  --secondary:var(--muted);--accent:var(--primary);--input:var(--border);--popover:var(--card);
+  --bg:var(--background);--bg2:var(--background);--fg:var(--foreground);--fg2:var(--foreground);--mut:var(--muted-foreground);--dim:var(--muted-foreground);
+  --card2:var(--muted);--line:var(--border);--line2:#7b8c86;--green:var(--success);--amber:var(--warning);--red:var(--destructive);
+  --glow:none;--grad:none;--r:var(--radius);--track:var(--muted);--hover:color-mix(in srgb,var(--muted) 65%,transparent);--on-action:#fff;
 }
-@media (prefers-color-scheme: light){
-  :root{--bg:#f4f6fa;--bg2:#eef1f6;--card:#ffffff;--card2:#f7f9fc;--line:#e2e7ef;--line2:#d3dae5;
-  --fg:#111827;--fg2:#374151;--mut:#6b7280;--dim:#9aa3b2;
-  --blue:#2563eb;--green:#16a34a;--red:#dc2626;--amber:#b7791f;--purple:#7c3aed;--cyan:#0e9f9a;--pink:#db2777;
-  --glow:0 1px 2px rgba(16,24,40,.05),0 6px 20px rgba(16,24,40,.06);--track:#e8ecf3;
-  --grad:linear-gradient(160deg,rgba(37,99,235,.05),rgba(124,58,237,.03) 45%,transparent 70%)}
+:root.dark{
+  --background:#0b1112;--foreground:#f3f6f6;--card:#101718;--card-foreground:#f3f6f6;
+  --muted:#182325;--muted-foreground:#a0aeaf;--border:#253032;--ring:#c9f500;--primary:#c9f500;
+  --success:#28d5a0;--warning:#eac36a;--destructive:#ff647c;--line2:#536163;--on-action:#182100;
+  --blue:#58b4ff;--pink:#f17bc7;--cyan:#43d9cb;--purple:#bc94ff;--coral:#ff896d;
 }
 *{box-sizing:border-box}
 html{-webkit-text-size-adjust:100%}
-body{margin:0;font:14px/1.45 Inter,ui-sans-serif,-apple-system,"Segoe UI",system-ui,sans-serif;color:var(--fg);
-  background:radial-gradient(1100px 520px at 85% -12%,rgba(90,169,255,.10),transparent 60%),
-             radial-gradient(900px 480px at -10% 0%,rgba(180,140,255,.07),transparent 55%),var(--bg);
-  background-attachment:fixed;min-height:100vh;padding:env(safe-area-inset-top) 0 2rem}
+body{margin:0;font:14px/1.5 "Plus Jakarta Sans",ui-sans-serif,system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;color:var(--fg);
+  background:var(--bg);
+  min-height:100vh;padding:env(safe-area-inset-top) 0 2rem}
 .num,.mono{font-variant-numeric:tabular-nums}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+.mono{font-family:"Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace}
 .wrap{max-width:1360px;margin:0 auto;padding:1.25rem 1.5rem}
 /* ---------- header ---------- */
-header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(12px);-webkit-backdrop-filter:saturate(1.4) blur(12px);
-  background:color-mix(in srgb,var(--bg) 78%,transparent);border-bottom:1px solid var(--line)}
-.hdr{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;max-width:1360px;margin:0 auto;padding:.8rem 1.5rem}
-.brand{display:flex;align-items:center;gap:.65rem;min-width:0}
-.logo{width:34px;height:34px;border-radius:10px;display:grid;place-items:center;flex:none;
-  background:linear-gradient(135deg,var(--blue),var(--purple));box-shadow:0 6px 18px rgba(90,169,255,.35)}
-.logo svg{width:19px;height:19px;color:#fff}
-.brand h1{font-size:1.06rem;margin:0;font-weight:700;letter-spacing:-.01em;white-space:nowrap}
-.brand .sub{font-size:.74rem;color:var(--mut);white-space:nowrap}
+header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.1) blur(10px);-webkit-backdrop-filter:saturate(1.1) blur(10px);
+  background:color-mix(in srgb,var(--bg) 88%,transparent);border-bottom:1px solid var(--line)}
+.hdr{display:flex;align-items:center;gap:1rem;flex-wrap:wrap;max-width:1360px;margin:0 auto;padding:.75rem 1.5rem}
+.brand{display:flex;align-items:center;gap:.7rem;min-width:0}
+.logo{width:32px;height:32px;border-radius:9px;display:grid;place-items:center;flex:none;
+  background:var(--accent)}
+.logo svg{width:18px;height:18px;color:var(--bg)}
+.brand h1{font-size:1rem;margin:0;font-weight:700;letter-spacing:-.01em;white-space:nowrap}
+.brand .sub{font-size:.72rem;color:var(--mut);white-space:nowrap}
 .hdr-right{margin-left:auto;display:flex;align-items:center;gap:.6rem;flex-wrap:wrap}
-.tabs{display:flex;gap:2px;background:var(--card);border:1px solid var(--line);border-radius:11px;padding:3px}
-.tab{appearance:none;border:0;background:none;color:var(--mut);font:600 .82rem/1 inherit;padding:.5rem .85rem;border-radius:8px;cursor:pointer}
-.tab:hover{color:var(--fg)}
-.tab.active{background:var(--card2);color:var(--fg);box-shadow:inset 0 0 0 1px var(--line2)}
+.tabs{display:flex;gap:2px;background:transparent;border:1px solid var(--line);border-radius:10px;padding:3px}
+.tab{appearance:none;border:0;background:none;color:var(--mut);font:600 .8rem/1 inherit;padding:.48rem .8rem;border-radius:7px;cursor:pointer;transition:color .15s,background .15s}
+.tab:hover{color:var(--fg);background:color-mix(in srgb,var(--card2) 70%,transparent)}
+.tab.active{background:color-mix(in srgb,var(--accent) 8%,var(--card));color:var(--accent);box-shadow:inset 0 -2px var(--accent)}
 .live{display:inline-flex;align-items:center;gap:.4rem;font-size:.74rem;color:var(--mut);white-space:nowrap}
 .live i{width:7px;height:7px;border-radius:50%;background:var(--green);flex:none}
 .live.stale i{background:var(--amber)}
@@ -82,8 +101,8 @@ header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(12px)
 .p-dim{color:var(--mut);background:color-mix(in srgb,var(--mut) 12%,transparent);border-color:color-mix(in srgb,var(--mut) 20%,transparent)}
 .tag{display:inline-block;font-size:.66rem;font-weight:600;padding:.1rem .45rem;border-radius:6px;color:var(--fg2);background:var(--card2);border:1px solid var(--line);white-space:nowrap}
 /* ---------- cards ---------- */
-.card{background:var(--grad),var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--glow);padding:1rem 1.1rem;min-width:0}
-.card h2{margin:0 0 .8rem;font-size:.72rem;font-weight:700;color:var(--mut);text-transform:uppercase;letter-spacing:.09em;display:flex;align-items:center;gap:.5rem}
+.card{background:var(--card);border:1px solid var(--line);border-radius:var(--r);box-shadow:var(--glow);padding:1rem 1.1rem;min-width:0}
+.card h2{margin:0 0 .85rem;font-size:.72rem;font-weight:700;color:var(--mut);text-transform:uppercase;letter-spacing:.08em;display:flex;align-items:center;gap:.5rem}
 .card h2 .r{margin-left:auto;text-transform:none;letter-spacing:0;font-weight:500}
 .section-title{font-size:.78rem;font-weight:700;color:var(--mut);text-transform:uppercase;letter-spacing:.09em;margin:1.6rem 0 .7rem;display:flex;align-items:center;gap:.6rem}
 .section-title:first-child{margin-top:.2rem}
@@ -91,12 +110,12 @@ header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(12px)
 /* ---------- KPI ---------- */
 .kpis{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:.8rem}
 @media (max-width:1000px){.kpis{grid-template-columns:repeat(3,minmax(0,1fr))}}
-.kpi{position:relative;overflow:hidden;padding:.85rem 1rem .75rem}
-.kpi .k{font-size:.7rem;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.07em}
-.kpi .v{font-size:1.65rem;font-weight:750;letter-spacing:-.02em;margin-top:.15rem;line-height:1.15}
-.kpi .v small{font-size:.8rem;font-weight:600;color:var(--mut);margin-left:.2rem}
-.kpi .s{font-size:.72rem;color:var(--mut);margin-top:.1rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kpi svg.spark{display:block;width:calc(100% + 2rem);height:34px;margin:.45rem -1rem -.75rem;opacity:.9;pointer-events:none}
+.kpi{position:relative;overflow:hidden;padding:.9rem 1rem .8rem;background:var(--card)}
+.kpi .k{font-size:.69rem;color:var(--mut);font-weight:600;text-transform:uppercase;letter-spacing:.06em}
+.kpi .v{font-size:1.75rem;font-weight:700;letter-spacing:-.02em;margin-top:.2rem;line-height:1.1}
+.kpi .v small{font-size:.78rem;font-weight:600;color:var(--mut);margin-left:.2rem}
+.kpi .s{font-size:.72rem;color:var(--mut);margin-top:.2rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kpi svg.spark{display:block;width:calc(100% + 2rem);height:34px;margin:.5rem -1rem -.8rem;opacity:.85;pointer-events:none}
 .kpi .nospark{height:34px;margin-bottom:-.75rem}
 .good{color:var(--green)}.warn{color:var(--amber)}.bad{color:var(--red)}.info{color:var(--blue)}.muted{color:var(--mut)}
 /* ---------- hosts ---------- */
@@ -123,9 +142,9 @@ header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(12px)
 .meter .vv{font-weight:650;min-width:92px;text-align:right}
 .bar{height:8px;border-radius:99px;background:var(--track);overflow:hidden;position:relative}
 .bar>i{position:absolute;left:0;top:0;bottom:0;border-radius:99px}
-.f-mem{background:linear-gradient(90deg,var(--blue),var(--purple))}
-.f-util{background:linear-gradient(90deg,var(--cyan),var(--green))}
-.f-hot{background:linear-gradient(90deg,var(--amber),var(--red))}
+.f-mem{background:var(--muted-foreground)}
+.f-util{background:var(--muted-foreground)}
+.f-hot{background:var(--muted-foreground)}
 .gpu svg.spark{width:100%;height:30px;display:block;margin-top:.35rem}
 .stats3{display:grid;grid-template-columns:repeat(4,1fr);gap:.4rem}
 .st{background:var(--card2);border:1px solid var(--line);border-radius:10px;padding:.45rem .55rem;min-width:0}
@@ -134,8 +153,8 @@ header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(12px)
 .st .v small{font-size:.68rem;color:var(--mut);font-weight:600}
 .slots{display:flex;gap:4px;margin-top:.3rem}
 .slots i{flex:1;height:6px;border-radius:3px;background:var(--track)}
-.slots i.on{background:linear-gradient(90deg,var(--blue),var(--cyan))}
-.slots i.full{background:linear-gradient(90deg,var(--amber),var(--red))}
+.slots i.on{background:var(--muted-foreground)}
+.slots i.full{background:var(--muted-foreground)}
 .qchips{display:flex;gap:.3rem;flex-wrap:wrap;align-items:center;font-size:.72rem;color:var(--mut)}
 .lm{display:flex;flex-direction:column;gap:.35rem}
 .lmr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:.15rem .6rem;padding:.45rem .55rem;border-radius:10px;background:var(--card2);border:1px solid var(--line)}
@@ -191,9 +210,6 @@ header{position:sticky;top:0;z-index:20;backdrop-filter:saturate(1.4) blur(12px)
 .evscroll>.tbl-wrap{position:absolute;inset:0;overflow:auto;margin:0}
 @media (max-width:640px){.gpanels{grid-template-columns:1fr}.gpanels>.gp{grid-column:auto!important}.evscroll{min-height:0;height:340px;flex:none}}
 /* ---------- list views ---------- */
-.seg{display:inline-flex;gap:2px;background:var(--card);border:1px solid var(--line);border-radius:9px;padding:2px;margin-left:.6rem;text-transform:none;letter-spacing:0}
-.seg button{appearance:none;border:0;background:none;color:var(--mut);font:600 .72rem/1 inherit;padding:.35rem .6rem;border-radius:7px;cursor:pointer}
-.seg button.on{background:var(--card2);color:var(--fg);box-shadow:inset 0 0 0 1px var(--line2)}
 .gbottom.single{grid-template-columns:1fr}
 .gbottom.single .evscroll{min-height:0;height:360px;flex:none}
 #hlistwrap .fv{margin-bottom:.6rem}
@@ -302,18 +318,18 @@ th .sub{display:block;font-size:.6rem;font-weight:600;letter-spacing:.04em;color
 .sr.n{color:var(--mut);background:color-mix(in srgb,var(--mut) 10%,transparent)}
 .wk{font-weight:650}
 #mt td{white-space:nowrap}
-#mt td.p-model{white-space:normal;min-width:160px}
+#mt td.c-model{white-space:normal;min-width:160px;overflow-wrap:anywhere}
 .ml{display:none}
-@media (max-width:760px){
+@media (max-width:800px){
   .servers{grid-template-columns:1fr}
   .workers{grid-template-columns:1fr;padding-left:.5rem}
   #mt thead{display:none}
   #mt,#mt tbody{display:block;width:100%}
-  #mt tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"model model" "worker state" "sr n" "rpm err" "ttft tok" "lat lat" "ok fail";gap:.3rem .8rem;padding:.7rem .5rem;border-bottom:1px solid var(--line)}
-  #mt td{display:block;border:0;padding:0;text-align:left!important;min-width:0!important;white-space:normal}
+  #mt tr{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-template-areas:"model model" "worker worker" "state state" "sr n" "rpm err" "ttft tok" "lat lat" "ok fail";gap:.3rem .8rem;padding:.7rem .5rem;border-bottom:1px solid var(--line)}
+  #mt td{display:block;border:0;padding:0;text-align:left!important;min-width:0!important;max-width:100%;white-space:normal;overflow-wrap:anywhere}
   #mt td.empty{grid-column:1/-1}
   #mt td.hide-sm{display:none}
-  #mt .c-model{grid-area:model;font-size:.92rem}#mt .c-worker{grid-area:worker}#mt .c-state{grid-area:state;text-align:right!important}
+  #mt .c-model{grid-area:model;font-size:.92rem}#mt .c-worker{grid-area:worker}#mt .c-state{grid-area:state;text-align:left!important}
   #mt .c-sr{grid-area:sr}#mt .c-n{grid-area:n}#mt .c-rpm{grid-area:rpm}#mt .c-err{grid-area:err}
   #mt .c-ttft{grid-area:ttft}#mt .c-tok{grid-area:tok}#mt .c-lat{grid-area:lat}#mt .c-ok{grid-area:ok}#mt .c-fail{grid-area:fail}
   #mt .ml{display:inline;color:var(--mut);font-size:.7rem;font-weight:600}
@@ -361,6 +377,167 @@ details.cat[open] summary::before{content:"▾ "}
   .hide-sm{display:none}
   .why{min-width:220px}
 }
+.test-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:1rem}
+.test-grid label{display:flex;flex-direction:column;gap:.4rem;min-width:0}
+.test-grid .wide{grid-column:1/-1}
+.test-grid select,.test-grid textarea,.test-grid input{width:100%;min-width:0;max-width:100%;background:var(--card2);color:var(--fg);border:1px solid var(--line2);border-radius:7px;padding:.65rem}
+#t-result,#device-detail pre{white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-width:100%;font-family:inherit}
+.state-legend,#t-states{display:flex;flex-wrap:wrap;gap:.5rem;margin:.7rem 0}
+.state-ico{border:1px solid var(--line2);border-radius:6px;padding:.25rem .5rem;font-size:.8rem}
+#t-result[data-state="error"]{border-color:var(--red)}
+#t-result[data-state="ok"]{border-color:var(--green)}
+#t-result[data-state="running"]:before{content:"";display:inline-block;width:1em;height:1em;border:2px solid var(--mut);border-top-color:var(--blue);border-radius:50%;animation:spin 1s linear infinite;margin-right:.5em}
+@keyframes spin{to{transform:rotate(360deg)}}
+main,section,.card,.toolbar{min-width:0;max-width:100%}
+.tabs{flex-wrap:wrap}.tbl-wrap{max-width:100%;overflow-x:auto}
+@media(max-width:600px){.test-grid{grid-template-columns:minmax(0,1fr)}header{flex-wrap:wrap}nav.tabs{max-width:100%}.toolbar>*{min-width:0;max-width:100%}}
+
+.hosts,.servers{grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))}
+.device-card{display:flex;flex-direction:column;gap:.7rem;overflow-wrap:anywhere}
+.device-heading{display:flex;flex-wrap:wrap;gap:.3rem .8rem;align-items:baseline}
+.device-heading b{font-size:1.05rem}.device-heading .muted{font-size:.75rem}
+a{color:var(--blue)}
+.device-states,.gpu-readings{display:flex;flex-wrap:wrap;gap:.5rem}
+.device-models,.gpu-readings,.gpu-success{font-size:.76rem}
+.state-legend{grid-column:1/-1;font-size:.75rem;overflow-wrap:anywhere}
+.state-ico{display:inline-grid;place-items:center;width:2rem;height:2rem;padding:0;border:1px solid currentColor;background:color-mix(in srgb,currentColor 9%,var(--card));font-weight:700}
+.brand{flex-wrap:wrap}.hdr-right{min-width:0;max-width:100%}.tabs{min-width:0;max-width:100%}
+.section-title,.card h2{flex-wrap:wrap}.g2{min-width:0}
+#et,#et tbody,#miniev table,#miniev tbody{display:block;width:100%}
+#et thead{display:none}
+#et tr,#miniev tr{display:flex;flex-wrap:wrap;gap:.4rem .8rem;padding:.65rem;border-bottom:1px solid var(--line);min-width:0}
+#et td,#miniev td{display:block;min-width:0;max-width:100%;border:0;padding:0;white-space:normal!important;overflow-wrap:anywhere}
+#et .why,#miniev .why{flex:1 1 100%;min-width:0;max-width:100%;white-space:normal}
+#et .hide-sm{display:block}
+.evscroll>.tbl-wrap{position:static}.evscroll{max-height:360px;overflow-y:auto;min-height:0}
+@media(max-width:600px){.hdr,.wrap{padding-left:1rem;padding-right:1rem}.brand .sub{white-space:normal}.brand #fleetpill{min-width:0}.hdr-right{margin-left:0}.tab{padding:.45rem .55rem}.g2{grid-template-columns:minmax(0,1fr)}.qstats{grid-template-columns:minmax(0,1fr)}.card h2 .r{margin-left:0}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+.detail-grid,.detail-identity{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:1rem;margin:1rem 0}
+#device-detail{min-width:0;overflow-wrap:anywhere}
+.detail-grid>*{min-width:0}.detail-chart{padding:1rem}.detail-chart h3{margin:0 0 .4rem}
+.detail-identity dd{margin:.3rem 0}.detail-identity dt,.detail-event time{color:var(--mut);font-size:.8rem}
+.detail-nav{display:flex;align-items:center;flex-wrap:wrap;gap:1rem;margin:1rem 0}
+.detail-plot{display:block;width:100%;height:auto;color:var(--mut)}.detail-plot text{fill:currentColor;font-size:10px}
+.detail-empty{min-height:150px;display:grid;place-items:center;color:var(--mut)}
+.detail-event{display:grid;gap:.3rem;border-bottom:1px solid var(--line);padding:.8rem 0}.detail-event p{margin:0;white-space:pre-wrap}
+.detail-models{max-height:320px;overflow:auto}.detail-models article{padding:.5rem 0;border-bottom:1px solid var(--line)}
+.kpi .v{color:var(--fg);font-size:1.6rem;font-weight:600}.delta{font-size:.72rem;margin:.35rem 0}
+.legend i,.fvleg i,.wdot{border-radius:50%}.toolbar label{display:flex;align-items:center;gap:.4rem;min-width:0;max-width:100%;color:var(--mut);font-size:.78rem}
+.toolbar select{min-width:0;max-width:100%}.toolbar input{min-width:0}.chipbtn.on{color:var(--accent);border-color:var(--accent)}
+#overview-charts{grid-template-columns:repeat(3,minmax(0,1fr))}#overview-charts .card{padding:.8rem}
+#traffic-plot .card,#minute-plot .card{padding:0;border:0;box-shadow:none;background:none}
+#traffic-plot svg{width:100%;display:block}#overview-charts h3{overflow-wrap:anywhere}#overview-charts .detail-plot text,#minute-plot .detail-plot text{font-size:16px}.plot-note{font-size:.74rem;color:var(--mut);margin:.5rem 0}
+@media(max-width:800px){#overview-charts{grid-template-columns:minmax(0,1fr)}.toolbar label{flex:1 1 140px}.toolbar label select{width:100%}}
+
+.usage-bar{position:relative;isolation:isolate;overflow:hidden;border:1px solid var(--line);border-radius:4px;margin:5px 0;padding:3px 6px;font-size:12px;min-width:0;background:var(--bg)}
+.usage-bar span{position:relative;z-index:1}.usage-bar i{position:absolute;inset:0;z-index:0;opacity:.28;background:var(--green)}.usage-bar[data-level="warn"] i{background:var(--amber)}.usage-bar[data-level="crit"] i{background:var(--red)}.usage-bar[data-level="none"]{border-style:dashed}
+#t-table{width:100%;table-layout:fixed}#t-table td,#t-table th{white-space:normal;overflow-wrap:anywhere;padding:9px}#t-table .t-row{cursor:pointer}#t-table pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%;font-size:12px}#t-prompt{width:100%;box-sizing:border-box;margin:8px 0}#tab-tests .toolbar{flex-wrap:wrap}#tab-tests select{max-width:100%}
+@media(max-width:600px){#t-table,#t-table tbody,#t-table tr,#t-table td{display:block;width:100%;box-sizing:border-box}#t-table thead{display:none}#t-table tr.t-row{border:1px solid var(--line);border-radius:8px;margin:10px 0;padding:8px}#t-table td{padding:4px}#t-table td[data-label]::before{content:attr(data-label) ': ';font-weight:600}#t-table tr.hide{display:none}}
+
+.theme-sun{display:none}[data-theme="dark"] .theme-sun{display:block}[data-theme="dark"] .theme-moon{display:none}
+.view-toggle[aria-pressed="true"] .view-list,.view-toggle[aria-pressed="false"] .view-grid{display:none}
+.view-toggle{display:inline-flex;align-items:center;justify-content:center;margin-left:.6rem;padding:.5rem}
+.models-chip{padding:4px 8px;border:1px solid var(--line);border-radius:6px;font-size:.75rem}
+#hosts.list-view,#servers.list-view,#overview-charts.list-view,#d-charts.list-view,#d-gpus.list-view{grid-template-columns:minmax(0,1fr)}
+@media(max-width:500px){#hosts,#servers{grid-template-columns:minmax(0,1fr)!important}.device-card{padding:1rem}.gpu-success{overflow-wrap:anywhere}main,.section,.device-card,.gpu{min-width:0;max-width:100%;box-sizing:border-box}}
+
+.device-card{border-radius:8px;padding:1rem;background:var(--card);box-shadow:none}
+#t-modal{width:min(620px,calc(100vw - 32px));box-sizing:border-box;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:12px;padding:24px;max-height:85vh;overflow:auto}
+#t-modal::backdrop{background:#0006}#t-modal progress{width:100%;accent-color:var(--accent)}
+.t-lane{padding:12px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}.t-lane p{margin:6px 0;color:var(--mut)}
+.t-spinner{display:inline-block;width:12px;height:12px;border:2px solid var(--line);border-top-color:var(--accent);border-radius:50%;animation:spin 1s linear infinite}
+#t-pill{position:fixed;right:16px;bottom:16px;z-index:100;background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:24px;padding:12px 20px;max-width:calc(100vw - 32px)}
+
+@media(max-width:600px){#ht,#nt{table-layout:fixed;width:100%}.lt td{overflow-wrap:anywhere}.lt .ell{white-space:normal;overflow-wrap:anywhere}.sgrp{flex-wrap:wrap}.server,.worker,.host{min-width:0}.stats3{grid-template-columns:repeat(2,minmax(0,1fr))}.tbl-wrap{overflow-x:clip}}
+/* Shared table and card treatment across Overview, Nodes, Tests and details. */
+a{text-decoration:none}a:hover{text-decoration:underline}
+.btn{background:var(--accent);color:var(--on-action);font-weight:600;border-radius:6px}
+.view-toggle,#theme-toggle{background:var(--card);color:var(--mut);border:1px solid var(--line)}
+.tab.active{color:var(--accent);background:var(--card2);box-shadow:none}
+.card,.gpu,.worker,.gp,.st,.banner{border-radius:var(--r);box-shadow:none}
+.host.st-bad,.host.st-warn,.worker.ws-user,.worker.ws-circuit,.worker.ws-busy{border-color:var(--line)}
+.tbl-wrap{margin:0;overflow:visible;border:1px solid var(--line);border-radius:var(--r);background:var(--card)}
+table{table-layout:fixed}th{position:static;background:var(--card2);font-weight:500;letter-spacing:.06em}
+th:first-child{border-top-left-radius:var(--r)}th:last-child{border-top-right-radius:var(--r)}
+td,th,table.lt td,table.lt th{padding:.75rem .65rem;overflow-wrap:anywhere;white-space:normal}
+table.lt tr.wrow td{height:auto;padding-top:.75rem;padding-bottom:.75rem}
+tbody tr:hover td{background:var(--hover)}
+#hlistwrap,#ntwrap{padding:0;border:0;background:none}#fleetvram2{padding:.75rem}
+#ht .c-name,#nt .c-name{width:auto;max-width:none}.lt .c-st{width:auto}.lt .ell{white-space:normal;overflow-wrap:anywhere}
+#ht th:first-child,#nt th:first-child{width:17%}#ht th:nth-child(2),#nt th:nth-child(2){width:12%}
+#ht th:nth-child(5),#nt th:nth-child(5){width:16%}#ht th:nth-child(10),#nt th:nth-child(6){width:13%}
+#ht th:nth-child(4),#ht th:nth-child(6),#ht .c-vsp,#ht .c-usp{display:none}
+.lt tr.ws-user td:first-child,.lt tr.ws-circuit td:first-child,.lt tr.ws-busy td:first-child{box-shadow:none}
+.ib{display:flex;flex-wrap:wrap;min-width:0}.ib .bar{flex:1 1 100%;height:3px}.lt svg.spark{max-width:100%}
+.f-mem,.f-util{background:var(--accent)}.f-hot{background:var(--amber)}
+.models-chip,.gpu-chip,.vram-chip,.sr{display:inline-block;max-width:100%;padding:.15rem .5rem;border:1px solid var(--line);border-radius:999px;font-size:.72rem;font-weight:500;line-height:1.5;white-space:normal;overflow-wrap:anywhere;background:var(--card2);color:var(--fg2)}
+.models-chip:hover{border-color:var(--accent);color:var(--accent)}.gpu-chip a{color:inherit}
+.gpu-success{display:block;font-size:.68rem;margin-top:.4rem}.gpu-success .muted{display:block;margin-top:.2rem}
+.last-tested{display:block;font-size:.7rem;margin-top:.4rem}
+.status-dot{display:inline-block;flex:none;width:7px;height:7px;border-radius:50%;background:var(--mut)}
+.status-dot.available{background:var(--green)}.status-dot.user,.status-dot.busy{background:var(--amber)}.status-dot.offline,.status-dot.circuit{background:var(--red)}
+.state-ico{width:18px;height:18px;font-size:10px;border:0;border-radius:4px}.device-states{gap:4px;margin-top:.35rem}
+.state-legend{font-size:.68rem;color:var(--mut);gap:.6rem}.device-card .gpu{background:transparent;padding:.6rem 0;border:0;border-top:1px solid var(--line);border-radius:0}
+.device-footer{display:flex;align-items:center;justify-content:space-between;gap:.5rem;color:var(--mut);font-size:.75rem}
+.usage-bar{border:0;border-radius:0;background:none;padding:0 0 7px;margin:.35rem 0;font-size:.7rem;color:var(--mut)}
+.usage-bar::after{content:"";position:absolute;bottom:0;left:0;right:0;height:3px;background:var(--track);z-index:-1;border-radius:999px}
+.usage-bar i{top:auto;bottom:0;height:3px;opacity:1;border-radius:999px;background:var(--accent)}
+#d-gpus{display:block}#d-gpus .gpu-table{display:none}#d-gpus.list-view .gpu-table{display:block}#d-gpus.list-view .gpu-cards{display:none}
+.detail-models{overflow-y:auto;overflow-x:clip}.detail-identity{border:1px solid var(--line);border-radius:var(--r);padding:1rem;background:var(--card)}
+@media(max-width:1000px){
+  table.lt,table.lt tbody{display:block;width:100%}table.lt thead{display:none}
+  table.lt tr.wrow{display:block;margin:0!important;padding:.75rem;border-left:0!important;border-bottom:1px solid var(--line)}
+  table.lt tr.wrow td,table.lt tr.wrow td.hide-sm,table.lt tr.wrow .c-mod,table.lt tr.wrow .c-act,table.lt tr.wrow .c-seen{display:grid!important;grid-template-columns:minmax(0,7rem) minmax(0,1fr);gap:.6rem;width:100%;height:auto;max-width:none;padding:.35rem 0;border:0;text-align:left;white-space:normal;grid-area:auto}
+  table.lt tr.wrow td::before{content:attr(data-label);color:var(--mut);font-size:.7rem;font-weight:500}
+  table.lt tr.wrow td>*{min-width:0;max-width:100%;grid-column:2}table.lt tr.wrow td::before{grid-column:1;grid-row:1}
+  table.lt tr.wrow .c-vsp,table.lt tr.wrow .c-usp{display:none!important}
+  table.lt tr.srow,table.lt tr.srow td{display:block}table.lt .ml{display:none}
+  table.lt .c-st .sub{display:block}.sgrp .smeta,.sgrp .sl{display:flex}.sgrp .cnt{width:100%;margin:0}
+}
+@media(max-width:600px){
+  .tbl-wrap{overflow:visible}table,tbody{display:block;width:100%}thead{display:none}
+  tr{display:block;border-bottom:1px solid var(--line);padding:.65rem}tr:last-child{border-bottom:0}
+  td{display:block;width:100%;border:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
+  td[data-label]::before{content:attr(data-label) ': ';font-size:.7rem;color:var(--mut)}
+  #t-table tr.t-row{margin:0;border:0;border-bottom:1px solid var(--line);border-radius:0}
+  #t-table td[data-label],#d-gpus td[data-label],.detail-models td[data-label]{display:grid;grid-template-columns:minmax(0,7rem) minmax(0,1fr);gap:.5rem;text-align:left}
+  #t-table td[data-label]::before,#d-gpus td[data-label]::before,.detail-models td[data-label]::before{content:attr(data-label);font-weight:500}
+  #t-table td>* ,#d-gpus td>*{min-width:0;max-width:100%}.detail-models{max-height:none}
+  .why{min-width:0}.pill{white-space:normal}.sgrp>*{min-width:0;max-width:100%}.workers{padding-left:0;border-left:0}
+}
+/* OpenRouter typography and restrained surfaces. */
+.wrap,.hdr{max-width:1280px}.wrap{padding-top:28px}.hdr{min-height:56px;padding-top:0;padding-bottom:0;gap:24px}.hdr-right{flex:1}.tabs{order:-1;margin-right:auto;border:0;padding:0;border-radius:0;height:56px;align-items:stretch}.tab{border-radius:0;font-weight:500}.tab.active{background:none;color:var(--foreground);box-shadow:inset 0 -2px var(--primary)}
+header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#fleetpill{display:none}.brand h1{font-size:20px;font-weight:600;letter-spacing:-.025em}.section-title,.card h2,h3{font-size:14px;font-weight:600;letter-spacing:0;text-transform:none;color:var(--foreground)}.section-title{margin-top:28px}.kpi .k{font-size:12px;font-weight:400;text-transform:none;letter-spacing:0}.kpi .v{font-size:24px;font-weight:600}.kpi .nospark{display:none}.kpis{margin-bottom:28px}
+:focus-visible{outline:2px solid var(--ring);outline-offset:2px}td,.kpi,.rt-counts{font-variant-numeric:tabular-nums}th{font-size:12px;font-weight:500;color:var(--muted-foreground);letter-spacing:0;background:var(--card)}td{font-size:14px;font-weight:400}table{border-collapse:collapse}td,th,table.lt td,table.lt th{padding:12px 14px}small,.sub,.last-tested{font-size:12px!important;color:var(--muted-foreground)}
+.btn{background:transparent;border:1px solid var(--border);color:var(--foreground);font-weight:500}.btn:hover{background:var(--muted)}#t-run-all,.t-test{border-color:var(--primary)}#t-run-all:hover,.t-test:hover{background:color-mix(in srgb,var(--primary) 12%,transparent)}
+.pill,.tag,.sr,.models-chip,.gpu-chip,.vram-chip{color:var(--foreground);background:transparent;border-color:var(--border);border-radius:6px;font-weight:400}.pill{padding:0;border:0;letter-spacing:0;font-size:12px}.pill::before{width:8px;height:8px;background:var(--muted-foreground)}.p-ok::before{background:var(--success)}.p-warn::before{background:var(--warning)}.p-bad::before{background:var(--destructive)}.status-dot{width:8px;height:8px}.status-dot.offline{background:var(--muted-foreground)}.good,.warn,.bad,.info,.sr.g,.sr.a,.sr.r{color:var(--foreground)}.state-ico{color:var(--muted-foreground)}.usage-bar i,.usage-bar[data-level] i,.f-mem,.f-util,.f-hot{background:var(--muted-foreground)}.spark path[fill]:not([fill="none"]){fill:none}.spark polyline,.spark path{stroke:var(--muted-foreground)}
+.model-badge{box-sizing:border-box;white-space:normal;display:inline-block;font:500 11px/1.6 "Geist Mono",ui-monospace,SFMono-Regular,Menlo,monospace;padding:1px 8px;border-radius:6px;max-width:100%;overflow-wrap:anywhere;background:hsl(var(--h) 70% 45% / .10);color:hsl(var(--h) 70% 28%);border:1px solid hsl(var(--h) 60% 45% / .35)}.dark .model-badge{background:hsl(var(--h) 60% 60% / .13);color:hsl(var(--h) 75% 78%);border-color:hsl(var(--h) 60% 60% / .35)}
+#t-modal::backdrop{background:rgba(0,0,0,.6)}progress{accent-color:var(--primary)}#t-modal progress{accent-color:var(--primary)}.t-lane progress{display:block;height:4px;border:0}.t-spinner{border-top-color:var(--muted-foreground)}
+.row-actions{position:sticky;right:0;width:40px!important;padding:6px!important;text-align:right;background:var(--card);z-index:1}.row-menu{width:28px;height:28px;padding:4px;border:0;border-radius:6px;color:var(--muted-foreground);background:transparent;opacity:.55;cursor:pointer}.row-menu:hover,tr:hover .row-menu,.row-menu:focus-visible{opacity:1;background:var(--muted)}.row-menu svg{width:18px;height:18px}.row-popover{position:fixed;z-index:200;min-width:180px;max-width:calc(100vw - 16px);max-height:calc(100vh - 16px);overflow:auto;padding:4px;background:var(--card);border:1px solid var(--border);border-radius:8px;box-shadow:0 4px 16px rgba(0,0,0,.35)}.row-popover [role=menuitem]{display:block;width:100%;padding:8px 12px;font:400 13px/1.4 inherit;text-align:left;background:none;border:0;border-radius:4px;color:var(--foreground);text-decoration:none;cursor:pointer}.row-popover [role=menuitem]:hover,.row-popover [role=menuitem]:focus{background:var(--muted)}
+#live-routing{margin-bottom:28px;padding:20px}.rt-heading{display:flex;align-items:center;justify-content:space-between;gap:12px}.rt-heading h2{margin:0;font-size:14px}.rt-heading p{font-size:12px;color:var(--muted-foreground);margin:4px 0}.rt-stage{width:100%;display:block;overflow:visible;margin:12px 0}.rt-stage .rt-node{fill:var(--card);stroke:var(--border);stroke-width:1}.rt-stage .rt-edge{fill:none;stroke:var(--border);stroke-width:1}.rt-stage text{fill:var(--foreground);font:12px "Plus Jakarta Sans",system-ui,sans-serif}.rt-stage .rt-label{fill:var(--muted-foreground);font-size:10px}.rt-counts{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;border-top:1px solid var(--border);padding-top:16px}.rt-counts span{font-size:12px;color:var(--muted-foreground);display:block}.rt-counts strong{font-size:20px;font-weight:600}.rt-offline{opacity:.4}#rt-idle{font-size:12px;color:var(--muted-foreground)}
+@media(pointer:coarse){.row-menu{opacity:1}}
+@media(max-width:800px){.hdr{gap:8px;flex-wrap:wrap;padding-top:10px}.hdr-right{flex-wrap:wrap}.tabs{width:100%;height:42px;order:3}.brand h1{font-size:20px}.live{margin-left:auto}#livetxt{width:auto}.tab{flex:1;padding:8px}.hdr-right{gap:8px}.wrap{padding:16px}.row-menu{opacity:1}}
+@media(max-width:640px){.rt-counts{grid-template-columns:repeat(2,minmax(0,1fr))}#live-routing{padding:14px}td.row-actions,table.lt tr.wrow td.row-actions{display:flex!important;justify-content:flex-end;width:100%!important}.row-actions::before{display:none!important}.rt-heading{align-items:flex-start}}
+
+.wrap,.hdr{max-width:1440px}.wrap{padding:30px 32px}.hdr{min-height:68px;padding:0 32px}
+.brand h1{font-size:18px}.logo{display:grid;width:30px;height:30px;background:var(--primary)}.logo svg{color:var(--on-action)}
+.tab.active{color:var(--primary);background:color-mix(in srgb,var(--primary) 7%,transparent);box-shadow:inset 0 -2px var(--primary)}
+.fleet-heading{display:flex;align-items:flex-end;justify-content:space-between;gap:20px;margin-bottom:24px}.fleet-heading h2{font-size:30px;letter-spacing:-.04em;margin:4px 0;font-weight:650}.fleet-heading p{margin:0;color:var(--mut);font-size:14px}.eyebrow{font-size:11px;letter-spacing:.13em;text-transform:uppercase;color:var(--mut);font-weight:650}.heading-tag{display:inline-flex;align-items:center;gap:8px;border:1px solid var(--line);border-radius:999px;padding:7px 12px;color:var(--mut);font-size:12px;white-space:nowrap}
+.kpis{gap:12px;margin:18px 0 28px}.kpi{min-height:130px;padding:18px 20px;position:relative}.kpi .k{font-size:12px;color:var(--mut)}.kpi .v{font-size:30px;line-height:1.25;letter-spacing:-.035em;margin:8px 0}.kpi .s{font-size:12px;white-space:normal;overflow:visible}.kpi .spark{height:24px!important;opacity:.65;margin-top:12px!important}.kpi:first-child{border-color:color-mix(in srgb,var(--primary) 40%,var(--line))}.kpi:first-child .v{color:var(--primary)}
+.card{padding:20px}.section-title{font-size:16px;margin:30px 0 14px}.card h2{font-size:15px;margin-bottom:16px}.toolbar{gap:12px}.toolbar label{font-size:12px;color:var(--mut)}.in{border-radius:7px;background:var(--card);color:var(--fg);min-height:36px}#o-range{margin-left:8px}.range-toolbar{justify-content:space-between;border-bottom:1px solid var(--line);padding-bottom:12px}
+#live-routing{padding:22px;margin:0 0 28px;background:radial-gradient(ellipse at 50% 0%,color-mix(in srgb,var(--primary) 4%,transparent),transparent 65%),var(--card)}.rt-heading h2{font-size:16px}.rt-heading p{font-size:12px}.rt-viewport{max-height:360px;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--line2) transparent}.rt-stage .rt-node{fill:var(--card2);stroke:var(--line2)}.rt-stage .rt-edge{stroke:var(--line2);stroke-dasharray:3 5;opacity:.6}.rt-counts strong{font-size:24px;letter-spacing:-.035em}.rt-counts>div{padding:4px 0}.rt-counts>div+div{border-left:1px solid var(--line);padding-left:20px}.rt-counts span{margin-bottom:8px}#rt-idle{padding:8px 0;border-top:1px solid var(--line)}
+.btn{border-radius:7px;transition:background .18s,border-color .18s,transform .18s}.btn:hover{border-color:var(--line2)}.btn:active{transform:translateY(1px)}#t-run-all{background:var(--primary);color:var(--on-action)}#t-run-all:hover{background:var(--primary);filter:brightness(1.08)}.row-menu{width:36px;height:36px;opacity:.8}.row-popover{padding:6px}.row-popover [role=menuitem]{min-height:36px}.card,.device-card{transition:border-color .2s}.device-card:hover{border-color:var(--line2)}
+.good,.sr.g{color:var(--success)}.warn,.sr.a{color:var(--warning)}.bad,.sr.r{color:var(--destructive)}.info{color:var(--blue)}.usage-bar i,.f-mem{background:var(--cyan)}.f-util{background:var(--success)}.f-hot,.usage-bar[data-level="high"] i{background:var(--warning)}.bar>i,.usage-bar i{transition:width .4s ease}.slots i.on{background:var(--cyan)}.slots i.full{background:var(--warning)}.spark path{stroke:var(--cyan)}
+.detail-chart h3{font-size:14px;margin:0}.detail-chart{min-width:0;padding:18px}.chart-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;color:var(--mut);font-size:12px;margin:8px 0 12px}.chart-value{font-size:24px;font-weight:600;color:var(--fg);letter-spacing:-.03em}.chart-value small{font-size:12px!important;font-weight:400}.detail-plot{display:block;width:100%;height:auto;min-height:170px;overflow:visible}.detail-plot text{font-size:11px;fill:var(--mut)}.chart-grid{stroke:var(--line);stroke-dasharray:3 5;stroke-width:1}.chart-line{stroke:var(--cyan);stroke-width:2;vector-effect:non-scaling-stroke}.chart-point{fill:var(--cyan);stroke:var(--card);stroke-width:1.5;vector-effect:non-scaling-stroke}.detail-empty{min-height:180px;display:grid;place-content:center;gap:8px;text-align:center;background:repeating-linear-gradient(0deg,transparent,transparent 44px,var(--line) 45px,transparent 46px);border:1px dashed var(--line);border-radius:8px;color:var(--mut);font-size:13px}.detail-empty::before{content:'—';font-size:28px;color:var(--dim)}.chart-foot{display:flex;justify-content:space-between;gap:8px;color:var(--mut);font-size:11px;margin-top:8px}.plot-note{font-size:12px;line-height:1.6;color:var(--mut)}#minute-plot .card{padding:16px 0 0;border:0;background:none}#overview-charts{grid-template-columns:repeat(3,minmax(0,1fr));margin:16px 0 28px}.gpu-section{margin-top:28px}.g2{gap:16px}
+@keyframes fleet-enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:translateY(0)}}
+@media(prefers-reduced-motion:no-preference){main>section:not(.hide){animation:fleet-enter .28s ease-out}.kpi{animation:fleet-enter .35s ease-out both}.kpi:nth-child(2){animation-delay:35ms}.kpi:nth-child(3){animation-delay:70ms}.kpi:nth-child(4){animation-delay:105ms}.row-popover:not([hidden]){animation:fleet-enter .14s ease-out}}
+@media(max-width:1000px){#overview-charts{grid-template-columns:1fr}.wrap{padding:24px}.hdr{padding-left:24px;padding-right:24px}.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:640px){.gpu-toolbar{display:grid;grid-template-columns:1fr}.gpu-toolbar label{display:grid;grid-template-columns:80px minmax(0,1fr);align-items:center}.gpu-toolbar select{width:100%;min-width:0}.wrap{padding:20px 16px}.hdr{padding:12px 16px 0}.hdr-right{flex-basis:100%}.tabs{width:100%;height:44px;overflow-x:auto;flex-wrap:nowrap}.tab{flex-shrink:0}.tab{min-height:44px}.fleet-heading{align-items:flex-start;flex-direction:column;gap:12px}.fleet-heading h2{font-size:26px}.fleet-heading p{font-size:13px}.heading-tag{display:none}.card{padding:16px}.kpi{padding:14px;min-height:120px}.kpi .v{font-size:26px}.kpi .s{font-size:11px}.kpis{gap:10px}.range-toolbar{align-items:flex-start}.range-toolbar>span{font-size:11px}.rt-viewport{max-height:320px}.rt-counts{gap:16px}.rt-counts>div+div{padding-left:0;border:0}.rt-counts strong{font-size:22px}.rt-counts span{font-size:11px}#live-routing{padding:16px}.rt-heading{align-items:flex-start}.rt-heading h2{font-size:15px}.rt-heading p{max-width:190px}.btn,.row-menu,.row-popover [role=menuitem]{min-height:44px}.row-menu{width:44px}.detail-plot{min-height:150px}.detail-chart{padding:14px}.chart-foot{flex-wrap:wrap}.toolbar .in{font-size:16px}.legend{gap:10px}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important;scroll-behavior:auto!important}}
+@media(forced-colors:active){.tab.active{border-bottom:2px solid Highlight}.chart-line,.chart-point{stroke:CanvasText}.card,.btn{border:1px solid CanvasText}}
+
+.work-board{margin:0 0 20px;padding:22px;border:1px solid var(--line);border-radius:12px;background:var(--card)}.work-heading{display:flex;justify-content:space-between;align-items:center;gap:16px}.work-heading h2{font-size:16px;margin:0}.work-heading p{font-size:12px;color:var(--mut);margin:6px 0}.work-count{font-size:12px;color:var(--primary);white-space:nowrap}.work-lanes{display:grid;gap:14px;margin-top:18px;max-height:620px;overflow:auto;padding:2px;scrollbar-width:thin}.work-lane{border:1px solid var(--line);border-radius:10px;overflow:hidden}.work-lane>header{display:flex;justify-content:space-between;gap:12px;padding:12px 16px;background:var(--card2);font-size:13px}.work-columns{display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line)}.work-column{background:var(--card);padding:14px;min-width:0}.work-column>h3{font-size:11px;text-transform:uppercase;letter-spacing:.1em;color:var(--mut);margin:0 0 12px}.work-item{border:1px solid var(--line);border-left:3px solid var(--warning);border-radius:7px;margin:8px 0;background:var(--bg);font-size:12px}.work-item[data-status=running]{border-left-color:var(--success)}.work-item>summary{padding:12px;cursor:pointer;min-height:44px;overflow-wrap:anywhere;display:flex;align-items:center;justify-content:space-between;gap:8px}.work-item>summary::after{content:'＋';color:var(--mut)}.work-item[open]>summary::after{content:'−'}.work-item>summary:focus-visible{outline-offset:-3px}.work-detail{padding:0 12px 12px;display:none;overflow-wrap:anywhere}.work-detail dl{display:grid;grid-template-columns:100px minmax(0,1fr);gap:8px;margin:0}.work-detail dt{color:var(--mut)}.work-detail dd{margin:0}.work-item[open]>.work-detail{display:block}.work-empty{padding:18px;color:var(--mut);font-size:13px;border:1px dashed var(--line);border-radius:8px}.work-note{font-size:12px;color:var(--mut);line-height:1.5}.work-muted{color:var(--mut);font-size:12px}.work-age{font-variant-numeric:tabular-nums;color:var(--mut);white-space:nowrap}@media(hover:hover){.work-item:hover>.work-detail{display:block}}@media(max-width:640px){.work-board{padding:16px}.work-heading{align-items:flex-start;flex-direction:column;gap:4px}.work-columns{grid-template-columns:1fr}.work-lanes{max-height:700px}.work-lane>header{flex-wrap:wrap}.work-detail dl{grid-template-columns:80px minmax(0,1fr)}}
+.test-outcome{display:flex;flex-direction:column;gap:5px}.test-state{font-size:12px}.test-state-ok{color:var(--success)}.test-state-error{color:var(--error)}.test-state-skipped,.test-state-idle{color:var(--muted-fg)}.test-reason{font-size:12px;line-height:1.5}.test-outcome time{font-size:10px}.test-result-detail{padding:16px}.test-result-detail h4{margin:0 0 8px}.test-result-detail>p{margin:0 0 16px}.test-result-detail summary{cursor:pointer;color:var(--muted-fg)}.test-embedding{margin:16px 0}.test-embedding dl{display:grid;grid-template-columns:minmax(0,180px) 1fr;gap:8px}.test-embedding dd{margin:0;font-variant-numeric:tabular-nums}
+@media(max-width:800px){#tab-models .toolbar>*{max-width:100%;min-width:0;box-sizing:border-box}#tab-models .card>h2{display:flex;flex-wrap:wrap;gap:12px}#tab-models .legend{float:none;flex-wrap:wrap}#mt .pill{white-space:normal;overflow-wrap:anywhere}#mt .last-tested{display:block;margin-top:6px}}
 </style></head>
 <body>
 <header><div class="hdr">
@@ -370,48 +547,71 @@ details.cat[open] summary::before{content:"▾ "}
     <span id="fleetpill" class="pill p-dim"><span id="fleetpilltxt">…</span></span>
   </div>
   <div class="hdr-right">
+    <button id="theme-toggle" class="btn" aria-label="Toggle theme" title="Toggle theme"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><g class="theme-sun" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 1v3m0 16v3M1 12h3m16 0h3M4 4l2 2m12 12 2 2M4 20l2-2M18 6l2-2"/></g><path class="theme-moon" fill="currentColor" d="M20 16A9 9 0 0 1 8 4a9 9 0 1 0 12 12"/></svg></button>
+    <button id="ev-drawer-toggle" class="ds-icon-button" aria-label="Open events drawer" aria-controls="ev-drawer" aria-expanded="false" title="Events">♧<span id="ev-unread"></span></button>
     <nav class="tabs" role="tablist">
       <button class="tab active" data-tab="overview">Overview</button>
+      <button class="tab" data-tab="live">Live</button>
       <button class="tab" data-tab="nodes">Nodes</button>
       <button class="tab" data-tab="models">Models</button>
+      <button class="tab" data-tab="tests">Tests</button>
       <button class="tab" data-tab="events">Events</button>
     </nav>
     <span class="live" id="live"><i></i><span id="livetxt">connecting…</span></span>
   </div>
 </div></header>
+<div id="ev-backdrop" hidden></div><aside id="ev-drawer" inert aria-hidden="true" aria-label="Recent events" role="dialog" aria-modal="false"><div class="ev-drawer-head"><h2>Events</h2><a id="ev-full" class="ds-icon-button" href="#events" aria-label="Open full Events page" title="Open full page">↗</a><button id="ev-close" class="ds-icon-button" aria-label="Close events drawer">×</button></div><div class="ev-filterbar" id="ev-drawer-filters"><button class="ds-chip" data-ev-filter="all" aria-pressed="true">All</button><button class="ds-chip" data-ev-filter="errors" aria-pressed="false">Errors</button><button class="ds-chip" data-ev-filter="routing" aria-pressed="false">Routing</button><button class="ds-chip" data-ev-filter="tests" aria-pressed="false">Tests</button></div><div id="ev-drawer-list" class="ev-drawer-body"></div></aside>
 
+<dialog id="t-modal" aria-labelledby="t-modal-title"><h2 id="t-modal-title">Test progress</h2><div id="t-modal-progress"></div><p id="t-modal-count" aria-live="polite"></p><div id="t-lanes"></div><div class="toolbar"><button class="btn" id="t-modal-stop">Stop</button><button class="btn" id="t-modal-min">Minimize</button></div></dialog><button id="t-pill" class="hide" aria-label="Restore test progress"></button>
 <main class="wrap">
 <!-- ================= OVERVIEW ================= -->
 <section id="tab-overview">
+  <div class="fleet-heading"><div><div class="eyebrow">Fleet command center</div><h2>Every device. One fleet.</h2><p>Availability, model activity and performance across your connected machines.</p></div><span class="heading-tag">Measured activity · local time</span></div>
+
+
+  <div class="toolbar range-toolbar"><label>Traffic range <select id="o-range" class="in"><option value="1">Last hour</option><option value="6">Last 6 hours</option><option value="24" selected>Last 24 hours</option></select></label><span class="muted">Recorded fleet activity · 30-minute buckets</span></div>
   <div class="kpis" id="kpis"></div>
 
-  <div class="section-title">Workers <span class="r muted" id="hostsnote"></span><span class="seg" data-view="overview"><button data-v="list">List</button><button data-v="cards">Cards</button></span></div>
-  <div class="card" id="hlistwrap"><div id="fleetvram2" class="fv"></div>
-    <div class="tbl-wrap"><table id="ht" class="lt"><thead><tr>
-      <th>Worker</th><th>State</th><th>VRAM</th><th class="hide-sm">VRAM · 10 m</th><th class="r">Util</th><th class="hide-sm">Util · 10 m</th>
-      <th class="r hide-sm">Temp</th><th class="r hide-sm">Slots</th><th class="r hide-sm">TTFT p50</th><th>Loaded models</th><th class="r hide-sm">15 m req</th>
-    </tr></thead><tbody></tbody></table></div></div>
-  <div class="hosts" id="hosts"></div>
 
+  <div class="card workers-summary"><h2>Workers · VRAM summary</h2><div id="fleetvram2" class="fv"></div></div>
   <div class="section-title">Traffic</div>
   <div class="g2">
-    <div class="card"><h2>Requests · last 24 h <span class="r legend"><span><i style="background:var(--blue)"></i>ok</span><span><i style="background:var(--red)"></i>errors</span><span><i style="background:var(--purple)"></i>shed</span></span></h2>
-      <div class="chart"><canvas id="c-traffic"></canvas></div></div>
+    <div class="card"><h2>Request outcomes <span class="r legend"><span><i style="background:var(--blue)"></i>Successful</span><span><i style="background:var(--pink)"></i>Errors</span><span><i style="background:var(--purple)"></i>Shed</span></span></h2>
+      <canvas id="c-traffic" hidden></canvas><div id="traffic-plot"></div></div>
     <div class="card"><h2>Admission queue <span class="r" id="qpill"></span></h2>
       <div class="qstats" id="qstats"></div>
-      <div style="margin-top:.8rem" class="chart sm"><canvas id="c-minute"></canvas></div>
+      <canvas id="c-minute" hidden></canvas><div id="minute-plot"></div>
     </div>
   </div>
+  <div class="section-title gpu-section">GPU telemetry</div><div class="toolbar gpu-toolbar"><label>GPU series <select id="o-gpu" class="in"><option value="">No recorded GPUs</option></select></label><label>GPU window <select id="o-gpu-range" class="in"><option value="2">Last 2 minutes</option><option value="10" selected>Last 10 minutes</option></select></label><span class="muted">Short-retention samples · gaps are not interpolated</span></div>
+  <button class="view-toggle btn hide" data-view-target="charts" aria-label="Toggle grid/list view" title="Toggle grid/list view" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="view-grid" fill="none" stroke="currentColor" stroke-width="2" d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z"/><path class="view-list" fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18M3 12h18M3 19h18"/></svg></button>
+  <div id="overview-charts" class="detail-grid"></div>
+  <div class="section-title">Workers <span class="r muted" id="hostsnote"></span><button class="view-toggle btn" data-view-target="overview" aria-label="Toggle grid/list view" title="Toggle grid/list view" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="view-grid" fill="none" stroke="currentColor" stroke-width="2" d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z"/><path class="view-list" fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18M3 12h18M3 19h18"/></svg></button></div>
+  <div class="card" id="hlistwrap">
+    <div class="tbl-wrap"><table id="ht" class="lt"><thead><tr>
+      <th>Worker</th><th>State</th><th>VRAM</th><th class="hide-sm">VRAM · 10 m</th><th class="r">Usage / success</th><th class="hide-sm">Util · 10 m</th>
+      <th class="r hide-sm">Temp</th><th class="r hide-sm">Slots</th><th class="r hide-sm">TTFT p50</th><th>Models</th><th class="r hide-sm">15 m req</th>
+    </tr></thead><tbody></tbody></table></div></div>
+  <div class="state-legend">G Gizmo · I installer · H heartbeat · ▶ inference · U user · gray unknown</div><div class="hosts" id="hosts"></div>
+
   <div class="g2 gbottom" id="gbottom" style="margin-top:.9rem">
     <div class="card" id="gpucard"><h2>GPU workers · last 10 min <span class="r muted">VRAM used vs total · util line below</span></h2>
       <div id="fleetvram" class="fv"></div>
       <div id="gpanels" class="gpanels"></div></div>
-    <div class="card evcard"><h2>Recent ops events <span class="r"><a href="#" id="toevents" class="muted" style="text-decoration:none">all →</a></span></h2>
-      <div class="evscroll"><div id="miniev" class="tbl-wrap"><table><tbody></tbody></table></div></div></div>
   </div>
 </section>
 
 <!-- ================= NODES ================= -->
+<section id="tab-live" class="hide"><div class="fleet-heading"><div><div class="eyebrow">Live operations</div><h2>Follow the work.</h2><p>Measured routing activity and reported queue items across the fleet.</p></div></div>  <section class="work-board" aria-labelledby="work-title"><div class="work-heading"><div><h2 id="work-title">Live workload queue</h2><p>Every reported request · grouped by assigned GPU</p></div><span id="work-count" class="work-count">Waiting for queue inventory</span></div><p id="work-note" class="work-note">Open or hover over an item for details. All reported items remain accessible in the scrollable board.</p><div id="work-lanes" class="work-lanes" tabindex="0" role="region" aria-label="All reported queued and running requests"><div class="work-empty">Queue inventory unavailable. Aggregate routing counters below do not identify individual requests.</div></div></section>
+
+  <section id="live-routing" class="card" aria-label="Live routing">
+    <div class="rt-heading"><div><h2>Live routing</h2><p>From admission to completion · real fleet activity</p></div><button id="rt-pause" class="btn" aria-pressed="false">Ⅱ Pause</button></div>
+    <div class="rt-counts"><div><span>Queued</span><strong id="rt-queued">0</strong></div><div><span>Active / GPU slots</span><strong id="rt-active">0 / not collected</strong></div><div><span>Completed this session</span><strong id="rt-completed">0</strong></div><div><span>Requests / s · last 30s</span><strong id="rt-rate">0.00</strong></div><div><span>Average wait</span><strong id="rt-wait">—</strong></div></div>
+    <div class="rt-visual"><div class="rt-queue"><small>QUEUE · arrival order</small><strong id="rt-queue-title">Queued 0</strong><div id="rt-queue-list" class="rt-queue-list" aria-label="Waiting requests"></div></div><div class="rt-viewport" tabindex="0" role="region" aria-label="Fleet routing graph"><svg id="rt-svg" class="rt-stage" viewBox="0 0 1120 260" role="img" aria-label="Request queue, router, devices, GPUs and completion"><defs><filter id="rt-halo"><feGaussianBlur stdDeviation="3"/></filter></defs><g id="rt-edges"></g><g id="rt-nodes"></g><g id="rt-particles"></g></svg></div></div>
+    <div id="rt-legend" class="rt-legend" aria-label="Models in flight"></div><p id="rt-idle">idle — no requests yet</p>
+  </section>
+
+</section>
 <section id="tab-nodes" class="hide">
   <div class="kpis" id="nkpis"></div>
   <div class="toolbar" style="margin-top:.9rem">
@@ -419,21 +619,21 @@ details.cat[open] summary::before{content:"▾ "}
     <select class="in" id="nstate"><option value="">All states</option><option value="available">Available</option><option value="busy">In use</option><option value="user">User active</option><option value="circuit">Circuit open</option><option value="offline">Offline</option><option value="pending">Pending</option></select>
     <input class="in" id="nq" placeholder="Search name, IP, GPU, model…" style="flex:1;max-width:320px">
     <span class="muted" style="font-size:.74rem" id="nnote"></span>
-    <span class="seg" data-view="nodes" style="margin-left:auto"><button data-v="list">List</button><button data-v="cards">Cards</button></span>
+    <button class="view-toggle btn" data-view-target="nodes" aria-label="Toggle grid/list view" title="Toggle grid/list view" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="view-grid" fill="none" stroke="currentColor" stroke-width="2" d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z"/><path class="view-list" fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18M3 12h18M3 19h18"/></svg></button>
   </div>
   <div class="card" id="ntwrap"><div class="tbl-wrap"><table id="nt" class="lt"><thead><tr>
     <th class="sortable" data-k="name">Name</th><th class="sortable" data-k="state">Status</th><th class="hide-sm">GPU</th>
-    <th class="sortable" data-k="vram">VRAM</th><th class="sortable r" data-k="util">Util</th><th class="sortable hide-sm" data-k="models">Models</th>
+    <th class="sortable" data-k="vram">VRAM</th><th class="sortable r" data-k="util">Usage / success</th><th class="sortable hide-sm" data-k="models">Models</th>
     <th>Activity</th><th class="sortable r" data-k="seen">Last seen</th><th class="hide-sm">Address</th>
   </tr></thead><tbody></tbody></table></div></div>
-  <div class="servers" id="servers"></div>
+  <div class="state-legend">G Gizmo · I installer · H heartbeat · ▶ inference · U user · gray unknown</div><div class="servers" id="servers"></div>
 </section>
 
 <!-- ================= MODELS ================= -->
 <section id="tab-models" class="hide">
   <div class="toolbar">
     <input class="in" id="msearch" placeholder="Search model, worker, failure…" style="flex:1;min-width:160px;max-width:300px">
-    <select class="in" id="fm"><option value="">All models</option></select>
+    <select class="in" id="fm" aria-label="Filter model"><option value="">All models</option></select><span id="model-filter-badge"></span>
     <select class="in" id="fw"><option value="">All workers</option></select>
     <select class="in" id="fs"><option value="">All servers</option></select>
     <select class="in" id="fsite"><option value="">All sites</option></select>
@@ -462,43 +662,100 @@ details.cat[open] summary::before{content:"▾ "}
     <div class="muted" style="font-size:.7rem;margin-top:.5rem" id="mxnote"></div>
   </div>
   <details class="cat card" style="margin-top:.9rem" id="catalog">
-    <summary>Model catalog &amp; smoke test</summary>
+    <summary>Model catalog</summary>
     <div class="toolbar" style="margin-top:.8rem">
       <input class="in" id="csearch" placeholder="Search catalog…" style="flex:1;max-width:260px">
       <select class="in" id="chost"><option value="">All machines</option></select>
-      <input class="in" id="cprompt" value="Reply with exactly: OK" style="flex:2;min-width:180px">
     </div>
     <div class="tbl-wrap"><table id="ct"><thead><tr><th>Machine</th><th>Model</th><th class="hide-sm">Details</th><th class="r">Size</th><th></th></tr></thead><tbody></tbody></table></div>
   </details>
 </section>
 
+<section id="tab-tests" class="hide">
+  <h2>Tests</h2>
+  <div class="toolbar">
+    <label>Prompt <select id="t-preset" class="in"><option value="ping">Quick ping</option></select></label>
+    <label>Controller <select id="t-controller-filter" class="in"><option value="*">All devices</option></select></label>
+    <button id="t-run-all" class="btn">Test all</button><button id="t-stop" class="btn" disabled>Stop</button>
+    <span id="t-progress" role="status" aria-live="polite">0 of 0</span><span id="t-single-status" class="muted" role="status" aria-live="polite"></span>
+  </div>
+  <textarea id="t-prompt" class="hide" rows="3" aria-label="Custom prompt" placeholder="Custom prompt"></textarea>
+  <div class="tbl-wrap"><table id="t-table"><thead><tr><th>PC / device</th><th>GPU</th><th>Model</th><th>Result</th><th>Latency</th><th>Generation speed</th><th class="row-actions" aria-label="Actions"></th></tr></thead><tbody></tbody></table></div>
+</section>
+<section id="device-detail" class="hide card" style="padding:1rem"></section>
 <!-- ================= EVENTS ================= -->
 <section id="tab-events" class="hide">
+  <h2>Events</h2><p class="muted">Recorded fleet activity</p>
   <div class="toolbar" id="evcats"></div>
   <div class="toolbar">
-    <select class="in" id="evhours"><option value="1">last hour</option><option value="6">last 6 h</option><option value="24" selected>last 24 h</option><option value="168">last 7 days</option></select>
+    <select class="in" id="evhours"><option value="0">All time</option><option value="1">Last hour</option><option value="24" selected>Past 24 hours</option><option value="168">Past 7 days</option><option value="720">Past 30 days</option><option value="custom">Custom</option></select><input id="evsince" type="datetime-local" class="in hide" aria-label="From"><input id="evuntil" type="datetime-local" class="in hide" aria-label="Until">
+    <select class="in" id="evseverity" aria-label="Severity"><option value="">All severities</option><option value="error">Error</option><option value="warning">Warning</option><option value="info">Info</option></select>
+    <select class="in" id="evtype" aria-label="Event type"><option value="">All types</option><option value="ops">Ops</option><option value="routing">Routing</option><option value="test">Test</option><option value="error">Error</option><option value="fallback">Fallback</option></select>
+    <label>Device <select class="in" id="evdevice"><option value="">All devices</option></select></label>
+    <label>GPU <select class="in" id="evgpu"><option value="">All GPUs</option></select></label>
+    <label>Model <select class="in" id="evmodel"><option value="">All models</option></select></label>
     <input class="in" id="evq" placeholder="Search model, host, reason…" style="flex:1;max-width:340px">
+    <button id="ev-clear" class="ds-btn-secondary">Clear all</button><button id="ev-export" class="ds-btn-secondary">Export CSV</button>
     <span class="muted" style="font-size:.74rem" id="evnote"></span>
   </div>
+  <button id="ev-new" class="ds-chip hide" aria-live="polite"></button>
   <div class="card"><div class="tbl-wrap"><table id="et"><thead><tr>
-    <th>Time</th><th>Event</th><th>Host</th><th class="hide-sm">Model</th><th>Detail</th><th class="r hide-sm">Status</th>
+    <th>Time</th><th>Type</th><th>Severity</th><th>Device</th><th>GPU</th><th>Model</th><th>Message</th><th>Latency / status</th><th class="row-actions">Actions</th>
   </tr></thead><tbody></tbody></table></div></div>
+  <div class="toolbar"><button id="ev-prev" class="ds-btn-secondary">Previous</button><span id="ev-page" class="muted"></span><button id="ev-next" class="ds-btn-secondary">Next</button></div>
 </section>
 <div class="foot">read-only view · overview refreshes every 5 s (paused while hidden) · <a href="/status">/status</a> · <a href="/health">/health</a> · <a href="/gpu/fleet">/gpu/fleet</a> · <a href="/gpu/overview">/gpu/overview</a></div>
 </main>
 
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+
 <script>
 'use strict';
 const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const MODEL_BADGE_HUES={"qwen3:0.6b":199,"gemma3:1b":38,"qwen3:1.7b":172,"llama3.2:3b":262,"glm-4.7-flash":346,"qwen3.5:9b":152,"qwen2.5:7b":24};
+function modelHue(name){const n=String(name).replace(/:latest$/,'').replace(/-ctx64k$/,'').replace(/:latest$/,'');let h=0;for(const c of n)h=(Math.imul(h,31)+c.codePointAt(0))>>>0;return MODEL_BADGE_HUES[n]??[199,38,172,262,346,152,24,210,300,95][h%10]}
+function modelBadge(name){return `<span class="model-badge" data-model="${esc(name)}" style="--h:${modelHue(name)}">${esc(name)}</span>`}
+/* One shared action popover; row payloads preserve existing action attributes. */
+function prepareRows(html){
+  const t=document.createElement('template');t.innerHTML=html;
+  for(const row of t.content.querySelectorAll('tr')){
+    if(row.querySelector('.row-menu')||row.classList.contains('t-detail')||row.querySelector('th'))continue;
+    const items=[],name=row.dataset.device||row.querySelector('.sn')?.textContent.trim()||row.querySelector('td')?.textContent.trim()||'row';
+    for(const item of row.querySelectorAll('a:not(.models-chip),button:not(.status-trigger),.device-states .state-ico[title]')){
+      if(item.matches('.state-ico')){items.push(`<button role="menuitem" data-action="status" title="${esc(item.title)}">${esc(item.textContent)} · ${esc(item.title)}</button>`);item.remove();continue}
+      const clone=item.cloneNode(true);clone.setAttribute('role','menuitem');if(clone.matches('.caret'))clone.textContent=clone.getAttribute('aria-expanded')==='true'?'Collapse server group':'Expand server group';
+      if(clone.matches('.t-test')){clone.dataset.device=row.dataset.device;clone.dataset.modelRow=row.dataset.modelRow;clone.dataset.action='test'}
+      if(clone.tagName==='A'){clone.dataset.action='details';clone.textContent=clone.getAttribute('href').startsWith('#gpu/')?'GPU details · '+clone.textContent:'Device details · '+clone.textContent}
+      items.push(clone.outerHTML);
+      if(item.tagName==='A'){const text=document.createElement('span');text.textContent=item.textContent;item.replaceWith(text)}else item.remove();
+    }
+    if(row.classList.contains('t-row'))items.push(`<button role="menuitem" data-action="result" data-device="${esc(row.dataset.device)}" data-model-row="${esc(row.dataset.modelRow)}">View result details</button>`);
+    if(row.dataset.eventId){const id=esc(row.dataset.eventId);items.push(`<button role="menuitem" data-action="event-details" data-event-id="${id}">View details</button>`,`<button role="menuitem" data-action="event-copy" data-event-id="${id}">Copy event</button>`,`<button role="menuitem" data-action="event-device" data-event-id="${id}">Filter by device</button>`,`<button role="menuitem" data-action="event-model" data-event-id="${id}">Filter by model</button>`)}
+    if(!items.length)items.push('<button role="menuitem" data-action="copy-row">Copy row</button>');
+    if(!items.some(item=>item.includes('data-action="test"'))&&row.querySelector('.models-chip'))items.push('<a href="#tests" role="menuitem" data-action="tests">Run a test…</a>');
+    let cell=row.lastElementChild;
+    if(cell.textContent.trim()||cell.children.length){cell=document.createElement('td');row.append(cell)}
+    cell.className='row-actions';cell.dataset.label='Actions';
+    cell.innerHTML=`<button class="row-menu" aria-label="Actions for ${esc(name)}" aria-haspopup="menu" aria-expanded="false" data-items="${esc(JSON.stringify(items))}"><svg viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><circle cx="10" cy="4" r="1.5"/><circle cx="10" cy="10" r="1.5"/><circle cx="10" cy="16" r="1.5"/></svg></button>`;
+  }
+  return t.innerHTML;
+}
+const rowPopover=document.createElement('div');rowPopover.className='row-popover';rowPopover.role='menu';rowPopover.hidden=true;document.body.append(rowPopover);let menuAnchor=null;
+function closeRowMenu(focus=false){rowPopover.hidden=true;if(menuAnchor){menuAnchor.setAttribute('aria-expanded','false');if(focus)menuAnchor.focus()}menuAnchor=null}
+function openRowMenu(button){closeRowMenu();menuAnchor=button;button.setAttribute('aria-expanded','true');rowPopover.innerHTML=JSON.parse(button.dataset.items).join('');rowPopover.hidden=false;const r=button.getBoundingClientRect(),m=rowPopover.getBoundingClientRect();rowPopover.style.left=Math.max(8,Math.min(innerWidth-m.width-8,r.right-m.width))+'px';rowPopover.style.top=Math.max(8,r.bottom+m.height>innerHeight-8?r.top-m.height:r.bottom+4)+'px';rowPopover.querySelector('[role=menuitem]')?.focus()}
+document.addEventListener('click',e=>{const b=e.target.closest('.row-menu');if(b){e.stopPropagation();openRowMenu(b);return}if(!rowPopover.contains(e.target))closeRowMenu()},true);
+document.addEventListener('keydown',e=>{const b=e.target.closest('.row-menu');if(b&&['Enter',' ','ArrowDown'].includes(e.key)){e.preventDefault();openRowMenu(b)}});
+rowPopover.addEventListener('keydown',e=>{const items=[...rowPopover.querySelectorAll('[role=menuitem]')],i=items.indexOf(document.activeElement);let n=null;if(e.key==='ArrowDown')n=(i+1)%items.length;if(e.key==='ArrowUp')n=(i-1+items.length)%items.length;if(e.key==='Home')n=0;if(e.key==='End')n=items.length-1;if(n!==null){e.preventDefault();items[n].focus()}if(e.key==='Escape'){e.preventDefault();closeRowMenu(true)}if(e.key==='Tab')closeRowMenu();if(e.key===' '){e.preventDefault();document.activeElement.click()}});
+rowPopover.addEventListener('click',e=>{const item=e.target.closest('[role=menuitem]');if(!item)return;if(item.matches('.caret')){const key=item.dataset.s;COLL.has(key)?COLL.delete(key):COLL.add(key);try{localStorage.setItem('fleet.collapsed',JSON.stringify([...COLL]))}catch(_){}renderNodes()}if(item.dataset.action==='copy-row')navigator.clipboard?.writeText(menuAnchor?.closest('tr')?.innerText||'');if(item.dataset.action==='result'){const row=[...document.querySelectorAll('#t-table .t-row')].find(r=>r.dataset.device===item.dataset.device&&r.dataset.modelRow===item.dataset.modelRow);row?.click()}if(item.dataset.action==='test'){const d=DEV.devices.find(d=>d.id===item.dataset.device),m=d?.models?.find(m=>m.name===item.dataset.modelRow);if(d&&m)runTestRows([{d,m}],true)}if(item.dataset.action?.startsWith('event-')){const ev=EVROWS.find(x=>String(x.id)===item.dataset.eventId);if(ev){if(item.dataset.action==='event-details')showEventDetails(ev);if(item.dataset.action==='event-copy')navigator.clipboard?.writeText(JSON.stringify(ev));if(item.dataset.action==='event-device'){show('events');$('#evdevice').value=eventIdentity(ev).device||'';loadEvents()}if(item.dataset.action==='event-model'){show('events');$('#evmodel').value=ev.model||'';loadEvents()}}}closeRowMenu(true)});
+addEventListener('scroll',()=>closeRowMenu(),true);addEventListener('resize',()=>closeRowMenu());
+
 const css=v=>getComputedStyle(document.documentElement).getPropertyValue(v).trim();
-const PAL=()=>[css('--blue'),css('--purple'),css('--cyan'),css('--amber'),css('--pink'),css('--green')];
+const PAL=()=>[css('--cyan'),css('--blue'),css('--purple'),css('--pink'),css('--coral')];
 const fmtN=n=>n==null?'—':(n>=10000?(n/1000).toFixed(1)+'k':String(Math.round(n)));
 const fmtMs=ms=>ms==null?'—':(ms<1000?Math.round(ms)+' ms':(ms<60000?(ms/1000).toFixed(ms<10000?1:0)+' s':(ms/60000).toFixed(1)+' m'));
 const fmtGB=g=>g==null?'—':(g>=10?g.toFixed(0):g.toFixed(1));
 const fmtPct=p=>p==null?'—':(p>=10||p===0?p.toFixed(0):p.toFixed(1))+'%';
-const gpuName=n=>String(n||'GPU').replace(/^NVIDIA (GeForce )?/,'');
+const gpuName=n=>shortGpuName(n);
 function dur(s){s=Math.max(0,Math.round(s));if(s<60)return s+'s';const m=Math.floor(s/60);if(m<60)return m+'m '+String(s%60).padStart(2,'0')+'s';const h=Math.floor(m/60);if(h<48)return h+'h '+String(m%60).padStart(2,'0')+'m';return Math.floor(h/24)+'d'}
 function ago(ts){if(!ts)return '—';return dur(Date.now()/1000-ts)+' ago'}
 function hhmm(ts){const d=new Date(ts*1000);return d.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})}
@@ -519,7 +776,8 @@ function liveTick(root){
 const TPL=document.createElement('template');
 function setHTML(el,html){
   if(!el||el._h===html)return;
-  el._h=html;TPL.innerHTML=html;morphKids(el,TPL.content);liveTick(el);
+  el._h=html;TPL.innerHTML=prepareRows(html);morphKids(el,TPL.content);liveTick(el);
+  if(el.tagName==='TBODY'&&el.querySelector('.row-menu')){const head=el.closest('table')?.querySelector('thead tr');if(head&&!head.querySelector('.row-actions')){const th=document.createElement('th');th.className='row-actions';th.textContent='';th.setAttribute('aria-label','Actions');head.append(th)}}
 }
 function morphKids(p,np){
   const nk=[...np.childNodes];
@@ -560,7 +818,7 @@ function spark(vals,color,opts){
   const step=vals.length>1?w/(vals.length-1):w;
   const d=vals.map((v,i)=>(i?'L':'M')+(i*step).toFixed(1)+' '+(h-2-((v||0)/max)*(h-4)).toFixed(1)).join(' ');
   const id='g'+(color+w+'x'+h).replace(/[^a-z0-9]/gi,'');  // deterministic: stable HTML between polls
-  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><defs><linearGradient id="${id}" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".35"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs><path d="${d} L${w} ${h} L0 ${h} Z" fill="url(#${id})"/><path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
+  return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none"><path d="${d}" fill="none" stroke="var(--muted-foreground)" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
 }
 function bin(arr,n){
   if(arr.length<=n)return arr.slice();const out=[],k=arr.length/n;
@@ -596,6 +854,13 @@ function serverOfHost(name){
   if(!OV)return name;const hs=OV.hosts||[];const h=hs.find(x=>x.name===name);if(!h)return name;
   const g=groupServers(hs).find(s=>s.hosts.includes(h));return g?g.name:name;
 }
+function measuredUtil(h){const values=(workerGpus(h).length?workerGpus(h):enrolledDevice(h)?.gpus||[]).map(g=>g.utilization_pct??g.gpu_util_pct).filter(Number.isFinite);return values.length?Math.max(...values):null}
+function compareUtil(a,b,nameA,nameB,tieA='',tieB=''){
+  if(a===null&&b!==null)return 1;if(b===null&&a!==null)return -1;
+  return (a!==null&&b!==null?b-a:0)||String(nameA||'').localeCompare(String(nameB||''),undefined,{numeric:true})||String(tieA).localeCompare(String(tieB),undefined,{numeric:true});
+}
+function serverUtil(server){const values=server.workers.map(measuredUtil).filter(Number.isFinite);return values.length?Math.max(...values):null}
+function compareWorkers(a,b){return compareUtil(measuredUtil(a),measuredUtil(b),a.name,b.name,a.gpu_index??a.device_id??'',b.gpu_index??b.device_id??'')}
 function workerGpus(h){
   const g=h.gpus||[];
   if(h.gpu_index!=null&&g.length>1){const f=g.filter(x=>x.index===h.gpu_index);return f.length?f:g}
@@ -608,7 +873,8 @@ function workerState(h){ // {key,cls,txt}
     if(h.online===false)return {key:'offline',cls:'p-dim',txt:'OFFLINE'};
     if(h.yielded||h.customer_active)return {key:'user',cls:'p-warn',txt:'USER ACTIVE'};
     if((h.inflight||0)>0)return {key:'busy',cls:'p-info',txt:'IN USE'};
-    return {key:'available',cls:'p-ok',txt:'AVAILABLE'};
+    const ready=enrolledDevice(h)?.states?.inference_ready??h.inference_ready;
+    return {key:'available',cls:ready===true?'p-ok':'p-dim',txt:ready===true?'INFERENCE READY':ready===false?'IDLE · NOT READY':'IDLE · READINESS UNKNOWN'};
   }
   if(!h.online&&h.state!=='down')return {key:'offline',cls:'p-dim',txt:'OFFLINE'};
   if(h.state==='down')return {key:'circuit',cls:'p-bad',txt:'CIRCUIT OPEN'};
@@ -617,7 +883,8 @@ function workerState(h){ // {key,cls,txt}
   if(h.route===false)return {key:'offline',cls:'p-dim',txt:'NO ROUTE'};
   if((h.inflight||0)>=(h.slots||1))return {key:'busy',cls:'p-info',txt:'SATURATED'};
   if((h.inflight||0)>0)return {key:'busy',cls:'p-info',txt:'IN USE'};
-  return {key:'available',cls:'p-ok',txt:'AVAILABLE'};
+  const ready=enrolledDevice(h)?.states?.inference_ready??h.inference_ready;
+    return {key:'available',cls:ready===true?'p-ok':'p-dim',txt:ready===true?'INFERENCE READY':ready===false?'IDLE · NOT READY':'IDLE · READINESS UNKNOWN'};
 }
 function hostState(h){const s=workerState(h);return {cls:s.cls,txt:s.key==='available'?'UP':s.txt,card:s.key==='circuit'?'st-bad':(s.key==='user'?'st-warn':(s.key==='offline'?'st-off':''))}}
 
@@ -629,11 +896,13 @@ function renderKPIs(d){
   const infl=hosts.reduce((a,h)=>a+(h.inflight||0),0),slots=hosts.reduce((a,h)=>a+(h.slots||0),0);
   const q=d.queue||{},w=q.wait_s_last_500||{};
   const B=css('--blue'),R=css('--red'),P=css('--purple'),C=css('--cyan');
-  const errTrend=(tr.requests||[]).map((n,i)=>n?100*(tr.errors[i]||0)/n:0);
+  const window=trafficWindow(d,Number($('#o-range').value));
+  const sum=key=>window.rows.length&&window.rows.every(r=>Number.isFinite(r[key]))?window.rows.reduce((v,r)=>v+r[key],0):null;
+  const requests=sum('requests'),errors=sum('errors');
   setHTML($('#kpis'),[
-    kpi('Requests today',fmtN(f.requests_today),`${fmtN(f.requests_24h)} in 24 h · ${fmtN(f.requests_60m)} last hour`,spark(tr.requests||[],B)),
-    kpi('Throughput',(f.rpm_15m??0).toFixed(1)+'<small>req/min</small>',`${fmtN(f.requests_15m)} requests in 15 min`,spark(pm.requests||[],C)),
-    kpi('Error rate · 15 m',fmtPct(f.err_pct_15m),`24 h: ${fmtPct(f.err_pct_24h)} · ${fmtN(f.errors_today)} errors today`,spark(errTrend,R,{max:100}),errCls(f.err_pct_15m)),
+    kpi('Requests · '+$('#o-range').value+'h',fmtN(requests),'Completed outcomes'+periodDelta(window.rows,window.previous,'requests'),requests==null?'':spark(window.rows.map(r=>r.requests),B)),
+    kpi('Success rate',requests>0&&errors!=null?fmtPct(100*(requests-errors)/requests):'—','Successful / completed requests',spark(window.rows.filter(r=>r.requests>0&&Number.isFinite(r.errors)).map(r=>100*(r.requests-r.errors)/r.requests),C,{max:100})),
+    kpi('Errors · '+$('#o-range').value+'h',fmtN(errors),'Recorded errors'+periodDelta(window.rows,window.previous,'errors'),errors==null?'':spark(window.rows.map(r=>r.errors),R)),
     kpi('Slots busy',`${infl}<small>/ ${slots}</small>`,`queue ${q.depth||0} · ${q.clients_waiting||0} client(s) waiting`,'',infl>=slots&&slots?'warn':''),
     kpi('Queue wait p95',w.p95!=null?fmtMs(w.p95*1000):'—',`p50 ${w.p50!=null?fmtMs(w.p50*1000):'—'} · ${w.samples||0} samples`,''),
     kpi('Shed today',fmtN(td.sheds),`${fmtN(td.refused||0)} refused · 503 busy`,spark(tr.sheds||[],P),td.sheds?'':'good'),
@@ -644,79 +913,41 @@ function renderKPIs(d){
 
 /* ---------- overview host cards ---------- */
 function gpuBlock(h,g){
-  const used=g.memory_used_mb/1024,tot=g.memory_total_mb/1024,mp=tot?100*used/tot:0,u=g.utilization_pct||0;
+  const used=Number.isFinite(g.memory_used_mb)?g.memory_used_mb/1024:null,tot=Number.isFinite(g.memory_total_mb)?g.memory_total_mb/1024:null,mp=tot&&used!=null?100*used/tot:0,u=Number.isFinite(g.utilization_pct)?g.utilization_pct:null;
   const t=g.temperature_c,tc=t>=85?'bad':(t>=75?'warn':'');
   const pw=g.power_w!=null?`<span>${Math.round(g.power_w)} W${g.power_limit_w?'/'+Math.round(g.power_limit_w):''}</span>`:'';
   const s=HIST[`${h.name}·GPU${g.index}`];
   const sp=s&&s.u&&s.u.length>3?spark(bin(s.u,60),css('--cyan'),{w:300,h:30,max:100}):'';
-  return `<div class="gpu" data-k="g${g.index}"><div class="gt"><span class="gn" title="${esc(g.name)}">${esc(gpuName(g.name))}</span><span class="tag">GPU${g.index}</span>
+  return `<div class="gpu" data-k="g${g.index}"><div class="gt"><span class="gn">${gpuLabel(g.name)}</span><span class="tag">GPU${g.index??' —'}</span>
     <span class="x"><span class="${tc}">${t!=null?Math.round(t)+'°C':''}</span>${pw}</span></div>
-    <div class="meter"><span class="l">VRAM</span><div class="bar"><i class="${mp>95?'f-hot':'f-mem'}" style="width:${mp.toFixed(1)}%"></i></div><span class="vv num">${used.toFixed(1)} / ${tot.toFixed(0)} GB</span></div>
-    <div class="meter"><span class="l">Util</span><div class="bar"><i class="f-util" style="width:${u}%"></i></div><span class="vv num">${Math.round(u)}%</span></div>${sp}</div>`;
+    <div class="meter"><span class="l">VRAM</span><div class="bar"><i class="${mp>95?'f-hot':'f-mem'}" style="width:${mp.toFixed(1)}%"></i></div><span class="vv num">${used==null?'not collected':used.toFixed(1)} / ${tot==null?'unknown':tot.toFixed(0)} GB</span></div>
+    <div class="meter"><span class="l">Util</span><div class="bar"><i class="f-util" style="width:${u??0}%"></i></div><span class="vv num">${u==null?'not collected':Math.round(u)+'%'}</span></div>${usageBar('gpu_util',u)}${hostSuccess(h,g)}${sp}</div>`;
 }
-function loadedBlock(h){
-  const L=h.loaded;
-  if(L==null)return `<div class="empty">/api/ps unavailable</div>`;
-  if(!L.length)return `<div class="empty">No models resident — next request cold-loads</div>`;
-  return `<div class="lm">`+L.map(m=>{
-    const gp=m.gpu_pct==null?100:m.gpu_pct,spill=gp<99.5;
-    const exp=m.expires_at?Date.parse(m.expires_at)/1000:null;
-    return `<div class="lmr ${spill?'spill':''}" data-k="${esc(m.name)}"><span class="n" title="${esc(m.name)}">${esc(m.name)}</span>
-      <span class="m num">${fmtGB(m.size_gb)} GB${m.context_length?' · '+Math.round(m.context_length/1024)+'k ctx':''}</span>
-      <div class="split"><span class="${spill?'bad':'good'}" style="font-weight:700;min-width:64px">${spill?'CPU '+(100-gp).toFixed(0)+'%':'100% GPU'}</span>
-      <div class="bar"><i class="gpuf" style="width:${gp}%"></i>${spill?`<i class="cpuf" style="width:${100-gp}%"></i>`:''}</div>
-      ${exp?UNTIL(exp,'unload in '):'<span>pinned</span>'}</div></div>`}).join('')+`</div>`;
+function loadedBlock(h){return modelChip(h)}
+function hostCard(h,hs,srv){return deviceCard(cardDevice(h,srv))}
+function cardDevice(h,site){
+  return enrolledDevice(h)||{id:h.device_id||h.node_id||'server:'+h.name,name:h.name,site:site||h.site||'home',kind:h.kind||'server',
+    states:{heartbeat_online:h.online,inference_ready:h.inference_ready??null,user_active:h.yielded||h.customer_active},
+    gpus:workerGpus(h).map(g=>({...g,gpu_util_pct:g.utilization_pct,vram_used_mb:g.memory_used_mb,vram_total_mb:g.memory_total_mb,gpu_temp_c:g.temperature_c})),models:h.models||[]};
 }
-function hostCard(h,hs,srv){
-  const S=hostState(h),p=h.perf||{},q=h.queue||{},bp=q.by_priority||{};
-  const now=OV?OV.ts:Date.now()/1000;
-  const tags=[];
-  if(srv&&srv!==h.name)tags.push(`<span class="pill nodot p-dim">on ${esc(srv)}</span>`);
-  if(h.is_self)tags.push('<span class="pill nodot p-info">this front</span>');
-  if(h.secondary)tags.push('<span class="pill nodot p-dim">secondary</span>');
-  if(h.mode==='push')tags.push('<span class="pill nodot p-vio">push</span>');
-  if(h.max_model_gb)tags.push(`<span class="pill nodot p-dim">≤ ${h.max_model_gb} GB models</span>`);
-  if(h.leased)tags.push('<span class="pill nodot p-warn">leased</span>');
-  let banner='';
-  if(h.yielded)banner=`<div class="banner warn"><b>User active — yielded</b> · back in <b>${UNTIL(h.yield_until)}</b>${h.yield_reason?'<br>'+esc(h.yield_reason):''}</div>`;
-  else if(h.state==='down')banner=`<div class="banner bad"><b>Circuit open</b>${h.retry_in_s!=null?` · trial in <b>${UNTIL(now+h.retry_in_s)}</b>`:''}${h.opened_by_timeout?' · opened by timeout':''}<br>${esc(h.last_error||'')}</div>`;
-  else if(h.state==='half_open')banner=`<div class="banner warn"><b>Half-open</b> — next request is a trial · ${esc(h.last_error||'')}</div>`;
-  else if(!h.online)banner=`<div class="banner bad"><b>Not reporting</b> — last sample ${h.last_seen_s_ago!=null?AGO(now-h.last_seen_s_ago):'never'}</div>`;
-  const gpus=workerGpus(h).map(g=>gpuBlock(h,g)).join('')||'<div class="empty">no GPU sample</div>';
-  const slots=h.slots||0,inf=h.inflight||0;
-  const sl=Array.from({length:Math.max(slots,inf)},(_,i)=>`<i class="${i<inf?(inf>=slots?'full':'on'):''}"></i>`).join('');
-  const pri=['interactive','normal','background'].map(k=>bp[k]?`<span class="pill nodot ${k==='interactive'?'p-info':k==='normal'?'p-dim':'p-vio'}">${k} ${bp[k]}</span>`:'').join('');
-  const er=hs&&hs.err_pct_15m;
-  return `<div class="card host ${S.card}" data-k="h:${esc(h.name)}">
-    <div class="hh"><div style="min-width:0"><div class="nm">${esc(h.name)}</div><div class="ad mono">${esc(String(h.url||'').replace(/^https?:\/\//,''))}</div><div class="tags">${tags.join('')}</div></div>
-      <div class="right"><span class="pill ${S.cls}">${S.txt}</span><span class="muted" style="font-size:.68rem">since ${esc(String(h.state_since||'').slice(11,16))}</span></div></div>
-    ${banner}
-    <div class="gpus">${gpus}</div>
-    <div class="stats3">
-      <div class="st"><div class="k">Slots</div><div class="v num">${inf}<small> / ${slots}</small></div><div class="slots">${sl}</div></div>
-      <div class="st"><div class="k">Queued</div><div class="v num">${q.depth||0}${q.oldest_wait_s?`<small> · ${Math.round(q.oldest_wait_s)}s</small>`:''}</div></div>
-      <div class="st"><div class="k">TTFT p50</div><div class="v num">${fmtMs(p.ttft_p50_ms)}</div></div>
-      <div class="st"><div class="k">tok/s p50</div><div class="v num">${p.tok_s_p50!=null?p.tok_s_p50.toFixed(0):'—'}</div></div>
-    </div>
-    ${pri?`<div class="qchips">waiting: ${pri}</div>`:''}
-    <div>${loadedBlock(h)}</div>
-    <div class="hfoot"><span>15 m <b class="num">${hs?hs.n15:0}</b> req · <b class="${errCls(er)} num">${fmtPct(er)}</b> err</span>
-      <span>24 h <b class="num">${hs?fmtN(hs.n24):0}</b> · <b class="${errCls(hs&&hs.err_pct_24h)} num">${fmtPct(hs&&hs.err_pct_24h)}</b></span>
-      <span>TTFT p95 <b class="num">${fmtMs(p.ttft_p95_ms)}</b></span>
-      <span>probe <b class="num">${h.probe_ms!=null?Math.round(h.probe_ms)+' ms':'—'}</b></span>
-      <span>${h.models_count||0} models</span>
-      ${h.last_error&&h.state==='up'?`<span title="${esc(h.last_error)}" style="max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">last error: ${esc(h.last_error)}</span>`:''}</div>
-  </div>`;
+function overviewHosts(){
+  const hs=[...(OV?.hosts||[])].filter(h=>!isTunnel(h));
+  for(const d of DEV.devices.filter(d=>d.site!=='home'))hs.push({name:d.name,device_id:d.id,kind:d.kind,online:d.states.heartbeat_online,customer_active:d.states.user_active,models:d.models,models_count:d.models.length,gpus:d.gpus.map(g=>({...g,memory_used_mb:g.vram_used_mb,memory_total_mb:g.vram_total_mb,utilization_pct:g.gpu_util_pct,temperature_c:g.gpu_temp_c})),url:'',site:d.site});
+  return hs.sort(compareWorkers);
 }
-function renderHosts(d){
-  if(VIEW.overview==='list'){renderHostList();const lr0=d.stats&&d.stats.last_route;setHTML($('#hostsnote'),lr0?`last routed: ${esc(lr0.model||'')} → ${esc(lr0.host)} · ${AGO(lr0.ts)}`:'');return}
-  const hs=(d.stats&&d.stats.hosts)||{};
-  const hosts=(d.hosts||[]).filter(h=>!(isTunnel(h)&&!(h.gpus||[]).length)).sort((a,b)=>(!!b.is_self-!!a.is_self)||(isTunnel(a)-isTunnel(b))||String(a.name).localeCompare(b.name));
-  const srv={};groupServers(d.hosts||[]).forEach(s=>s.hosts.forEach(h=>srv[h.name]=s.name));
-  setHTML($('#hosts'),hosts.map(h=>hostCard(h,hs[h.name],srv[h.name])).join(''));
-  const lr=d.stats&&d.stats.last_route;
-  setHTML($('#hostsnote'),lr?`last routed: ${esc(lr.model||'')} → ${esc(lr.host)} · ${AGO(lr.ts)}`:'');
+function renderHosts(d=OV){
+  if(!d)return;
+  setHTML($('#fleetvram2'),fleetVramHTML(gpuPanels()));
+  if(VIEW.overview==='list'){renderHostList();return}
+  const hs=d.stats?.hosts||{};
+  setHTML($('#hosts'),overviewHosts().map(h=>hostCard(h,hs[h.name],h.site)).join(''));
+  setText($('#hostsnote'),overviewHosts().length+' hosts');
 }
+function enrolledDevice(h){return DEV.devices.find(d=>d.id===h.device_id||d.id===h.node_id||d.name===h.name)}
+function modelChip(h){const d=enrolledDevice(h);return `<a class="models-chip" href="#device/${encodeURIComponent(d?.id||'server:'+h.name)}">${d?.models?.length??h.models_count??h.models?.length??0} models</a>`}
+function hostAdditions(h){const d=enrolledDevice(h);return d?`<div class="device-states">${stateIcons(d)}</div><span class="sub">Heartbeat: ${d.states?.heartbeat_online===true?'online':d.states?.heartbeat_online===false?'offline':'unknown'} · inference: ${d.states?.inference_ready===true?'ready':d.states?.inference_ready===false?'not ready':'unknown'}</span>`:''}
+function hostSuccess(h,g){const d=enrolledDevice(h),gpu=d?.gpus.find(x=>x.index===g?.index);return successCell(gpu||{})}
+function hostTested(h){return lastTested(enrolledDevice(h)||{})}
 
 /* ---------- queue + charts ---------- */
 function renderQueue(d){
@@ -740,133 +971,166 @@ function chartBase(){
             y:{beginAtZero:true,grid:{color:line},ticks:{color:mut,font:{size:10},precision:0},border:{display:false}}}};
 }
 const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-function renderTraffic(d){
-  if(!window.Chart)return;
-  const tr=(d.stats||{}).trend_30m_24h;if(!tr)return;
-  const n=tr.requests.length,now=Math.floor(Date.now()/1800e3)*1800e3;
-  const labels=tr.requests.map((_,i)=>new Date(now-(n-1-i)*1800e3).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',hour12:false}));
-  const ok=tr.requests.map((v,i)=>v-(tr.errors[i]||0));
-  const data=[ok,tr.errors,tr.sheds];
-  if(!charts.traffic){const o=chartBase();o.scales.x.stacked=true;o.scales.y.stacked=true;
-    const ds=[{label:'ok',backgroundColor:css('--blue'),stack:'r'},{label:'errors',backgroundColor:css('--red'),stack:'r'},{label:'shed (503 busy)',backgroundColor:css('--purple')+'99',stack:'s'}]
-      .map((x,i)=>({...x,data:data[i],borderRadius:3,maxBarThickness:14}));
-    charts.traffic=new Chart($('#c-traffic'),{type:'bar',data:{labels,datasets:ds},options:o})}
-  else if(!same(charts.traffic.data.labels,labels)||!same(charts.traffic.data.datasets.map(x=>x.data),data)){
-    charts.traffic.data.labels=labels;charts.traffic.data.datasets.forEach((x,i)=>x.data=data[i]);charts.traffic.update('none')}
-  const pm=(d.stats||{}).per_minute_60m;if(!pm)return;
-  const ml=pm.requests.map((_,i)=>i===59?'now':((59-i)%15===0?`-${59-i}m`:''));
-  const md=[pm.requests,pm.errors];
-  if(!charts.minute){const o=chartBase();o.scales.x.ticks.autoSkip=false;
-    charts.minute=new Chart($('#c-minute'),{type:'line',data:{labels:ml,datasets:[
-      {label:'requests/min',data:md[0],borderColor:css('--cyan'),backgroundColor:css('--cyan')+'22',fill:true,tension:.35,pointRadius:0,borderWidth:1.8},
-      {label:'errors/min',data:md[1],borderColor:css('--red'),backgroundColor:'transparent',tension:.35,pointRadius:0,borderWidth:1.4,borderDash:[4,3]}]},options:o})}
-  else if(!same(charts.minute.data.datasets.map(x=>x.data),md)){charts.minute.data.datasets.forEach((x,i)=>x.data=md[i]);charts.minute.update('none')}
+function trafficWindow(d,hours){
+  const tr=d.stats?.trend_30m_24h||{},end=(d.stats?.generated_at??d.ts??Date.now()/1000)*1000,n=hours*2;
+  const rows=(tr.requests||[]).map((v,i)=>({t:end-((tr.requests.length-i)*1800e3),requests:v,errors:tr.errors?.[i],sheds:tr.sheds?.[i]}));
+  return {rows:rows.slice(-n),previous:rows.length>=2*n?rows.slice(-2*n,-n):[],end};
 }
+function periodDelta(rows,previous,key){
+  if(!rows.length||rows.length!==previous.length||![...rows,...previous].every(r=>Number.isFinite(r[key])))return '';
+  const sum=a=>a.reduce((v,r)=>v+r[key],0),before=sum(previous),after=sum(rows);
+  if(!before)return '';
+  const change=100*(after-before)/before;
+  return `<div class="delta ${change>=0?'good':'bad'}">${change>=0?'↑':'↓'} ${Math.abs(change).toFixed(1)}% vs previous period</div>`;
+}
+function renderTraffic(d){
+  const hours=Number($('#o-range').value),w=trafficWindow(d,hours),rows=w.rows;
+  const h={range:hours+'h',since:new Date(w.end-hours*3600e3).toISOString(),until:new Date(w.end).toISOString(),bucket_s:1800};
+  const valid=rows.filter(r=>[r.requests,r.errors,r.sheds].every(Number.isFinite));
+  let plot='<div class="detail-empty">No data in this time range</div>';
+  if(valid.length){
+    const max=Math.max(1,...valid.map(r=>r.requests+r.sheds)),bw=480/Math.max(1,rows.length);
+    plot=`<svg class="detail-plot" viewBox="0 0 560 180" role="img" aria-label="Stacked request outcomes, count per 30 minutes">
+      <path d="M48 20V140H530" fill="none" stroke="var(--line)"/><text x="4" y="24">${max}</text><text x="4" y="140">0</text>
+      ${rows.map((r,i)=>{if(!valid.includes(r))return '';let y=140;return [r.requests-r.errors,r.errors,r.sheds].map((v,j)=>{const height=v/max*112;y-=height;return `<rect x="${48+i*bw}" y="${y}" width="${Math.max(1,bw-2)}" height="${height}" fill="var(${['--blue','--pink','--purple'][j]})"><title>${esc(new Date(r.t).toLocaleString())} · ${['Successful','Errors','Shed'][j]}: ${v} count</title></rect>`}).join('')}).join('')}
+      <text x="48" y="166">${esc(new Date(h.since).toLocaleString())}</text><text x="530" y="166" text-anchor="end">${esc(new Date(h.until).toLocaleString())}</text></svg>`;
+  }
+  setHTML($('#traffic-plot'),plot+'<p class="plot-note">Count / 30 min · '+hours+'h · shed requests shown separately from completed outcomes</p>');
+  const points=rows.filter(r=>r.requests>0&&Number.isFinite(r.errors)).map(r=>[new Date(r.t).toISOString(),100*(r.requests-r.errors)/r.requests]);
+  setHTML($('#minute-plot'),detailChart('success_rate',{unit:'%',collected:rows.length>0,points},h)+'<p class="plot-note">Successful / completed requests · empty buckets have no success rate</p>');
+  renderOverviewGpu();
+}
+function overviewSamples(series,field,start,end,mul){
+  const times=series.t||[],values=series[field]||[],offset=times.length-values.length;
+  return values.map((v,i)=>[times[i+offset],v]).filter(([t,v])=>Number.isFinite(t)&&Number.isFinite(v)&&(series.measured===true||v!==0)&&t>=start&&t<=end).map(([t,v])=>[new Date(t).toISOString(),v*mul]);
+}
+function renderOverviewGpu(){
+  const sel=$('#o-gpu'),old=sel.value,keys=Object.keys(HIST);
+  setHTML(sel,keys.map(k=>`<option value="${esc(k)}">${esc(k)}</option>`).join('')||'<option value="">No recorded GPUs</option>');
+  if(keys.includes(old))sel.value=old;
+  const series=HIST[sel.value]||{},end=OV?.ts*1000||Date.now(),minutes=Number($('#o-gpu-range').value);
+  const h={range:minutes+' min',since:new Date(end-minutes*60000).toISOString(),until:new Date(end).toISOString()};
+  setHTML($('#overview-charts'),[['gpu_util_pct','u','%',1],['vram_used_mb','v','MB',1024],['gpu_temp_c','c','°C',1]].map(([key,field,unit,mul])=>{
+    const points=overviewSamples(series,field,end-minutes*60000,end,mul);
+    return detailChart(key,{unit,collected:overviewSamples(series,field,-Infinity,Infinity,mul).length>0,points},h,sel.value);
+  }).join(''));
+}
+$('#o-range').onchange=()=>{if(OV){renderKPIs(OV);renderTraffic(OV)}};
+$('#o-gpu').onchange=renderOverviewGpu;$('#o-gpu-range').onchange=renderOverviewGpu;
 /* ---------- GPU workers: small multiples (one panel per worker GPU) ---------- */
 const WCOL={};  // worker key -> colour, assigned once so it stays the same across every chart
 function wColor(k){if(!WCOL[k]){const p=PAL();WCOL[k]=p[Object.keys(WCOL).length%p.length]}return WCOL[k]}
 function gpuPanels(){
   const out=[];
-  (OV&&OV.hosts||[]).slice().sort((a,b)=>(!!b.is_self-!!a.is_self)||(isTunnel(a)-isTunnel(b))||String(a.name).localeCompare(b.name)).forEach(h=>{
+  overviewHosts().slice().sort((a,b)=>(!!b.is_self-!!a.is_self)||(isTunnel(a)-isTunnel(b))||String(a.name).localeCompare(b.name)).forEach(h=>{
     const gs=workerGpus(h);
-    if(!gs.length&&!isTunnel(h))out.push({key:h.name+'·none',h,g:null});
+    if(!gs.length)out.push({key:h.name+'·none',h,g:null});
     gs.forEach(g=>out.push({key:`${h.name}·GPU${g.index}`,h,g}));
   });
   out.forEach(p=>wColor(p.key));
-  return out;
+  return out.sort((a,b)=>compareUtil(Number.isFinite(a.g?.utilization_pct)?a.g.utilization_pct:null,Number.isFinite(b.g?.utilization_pct)?b.g.utilization_pct:null,a.h.name,b.h.name,a.g?.index??'',b.g?.index??''));
 }
 const WIN=600e3;
 function fleetVramHTML(ps){
-  let used=0,tot=0;ps.forEach(p=>{if(p.g){used+=p.g.memory_used_mb/1024;tot+=p.g.memory_total_mb/1024}});
-  return `<div class="fvh"><span class="k">Fleet VRAM</span><span class="num"><b>${used.toFixed(1)}</b> / ${tot.toFixed(0)} GB · ${tot?Math.round(100*used/tot):0}%</span></div>
-    <div class="fvbar">${ps.filter(p=>p.g).map(p=>`<i data-k="${esc(p.key)}" title="${esc(p.h.name)} GPU${p.g.index}: ${(p.g.memory_used_mb/1024).toFixed(1)} / ${(p.g.memory_total_mb/1024).toFixed(0)} GB" style="width:${tot?(100*p.g.memory_used_mb/1024/tot).toFixed(2):0}%;background:${WCOL[p.key]}"></i>`).join('')}</div>
-    <div class="fvleg">${ps.filter(p=>p.g).map(p=>`<span data-k="${esc(p.key)}"><i style="background:${WCOL[p.key]}"></i>${esc(p.h.name)} <b class="num">${(p.g.memory_used_mb/1024).toFixed(1)}</b>/${(p.g.memory_total_mb/1024).toFixed(0)}</span>`).join('')}</div>`;
+  const measured=ps.filter(p=>Number.isFinite(p.g?.memory_used_mb)&&Number.isFinite(p.g?.memory_total_mb));
+  const used=measured.reduce((n,p)=>n+p.g.memory_used_mb/1024,0),tot=measured.reduce((n,p)=>n+p.g.memory_total_mb/1024,0);
+  const coverage=measured.length+' / '+ps.length+' GPU samples reported';
+  return `<div class="fvh"><span class="k">Measured VRAM · ${coverage}</span><span class="num">${measured.length?'<b>'+used.toFixed(1)+'</b> / '+tot.toFixed(0)+' GB':'Telemetry missing'}</span></div>
+    <div class="fvbar">${measured.map(p=>`<i data-k="${esc(p.key)}" title="${esc(p.h.name)}: ${(p.g.memory_used_mb/1024).toFixed(1)} / ${(p.g.memory_total_mb/1024).toFixed(0)} GB" style="width:${tot?(100*p.g.memory_used_mb/1024/tot).toFixed(2):0}%;background:${WCOL[p.key]}"></i>`).join('')}</div>`;
 }
 function renderGpuPanels(){
-  if(!OV)return;
+  if(!OV||$('#gpucard').classList.contains('hide'))return;
   const ps=gpuPanels(),srv={};groupServers(OV.hosts||[]).forEach(s=>s.hosts.forEach(h=>srv[h.name]=s.name));
   // fleet VRAM: one stacked bar, a segment per worker in its colour
+  setHTML($('#fleetvram2'),fleetVramHTML(gpuPanels()));
   if(VIEW.overview==='list'){renderHostList();return}
   setHTML($('#fleetvram'),fleetVramHTML(ps));
   const n=ps.length,cols=n<=1?1:(n%3===0?3:2);
   const grid=$('#gpanels');if(grid.style.getPropertyValue('--cols')!==String(cols))grid.style.setProperty('--cols',cols);
   setHTML(grid,ps.map(p=>{
     const {h,g}=p,S=workerState(h),c=WCOL[p.key],s=HIST[p.key];
-    const used=g?g.memory_used_mb/1024:null,tot=g?g.memory_total_mb/1024:null,u=g?Math.round(g.utilization_pct||0):null;
+    const used=Number.isFinite(g?.memory_used_mb)?g.memory_used_mb/1024:null,tot=Number.isFinite(g?.memory_total_mb)?g.memory_total_mb/1024:null,u=Number.isFinite(g?.utilization_pct)?Math.round(g.utilization_pct):null;
     const t=g&&g.temperature_c!=null?Math.round(g.temperature_c):null;
     const models=(h.loaded||[]).map(m=>m.name);
     const us=s&&s.u&&s.u.length>2?spark(bin(s.u,60),c,{w:300,h:26,max:100}):'<div class="nosp"></div>';
     return `<div class="gp ws-${S.key}" data-k="${esc(p.key)}">
-      <div class="gph"><i class="wdot" style="background:${c}"></i><div style="min-width:0"><div class="wn">${esc(h.name)}</div>
-        <div class="wt">${g?`GPU${g.index} ${esc(gpuName(g.name))}`:'no GPU sample'}${srv[h.name]&&srv[h.name]!==h.name?' · '+esc(srv[h.name]):''}</div></div><span class="pill ${S.cls}">${S.txt}</span></div>
+      <div class="gph">${statusDot(S.key)}<div style="min-width:0"><div class="wn">${esc(h.name)}</div>
+        <div class="wt">${g?`<span class="gpu-chip">GPU${g.index??' —'} ${gpuLabel(g.name)}</span>`:'no GPU sample'}${srv[h.name]&&srv[h.name]!==h.name?' · '+esc(srv[h.name]):''}</div></div><span class="pill ${S.cls}">${S.txt}</span></div>
       <div class="gpv"><div><span class="big num">${used!=null?used.toFixed(1):'—'}</span><small> / ${tot!=null?tot.toFixed(0):'—'} GB</small><div class="lbl">VRAM</div></div>
         <div><span class="big num">${u!=null?u+'%':'—'}</span><div class="lbl">util</div></div>
         <div><span class="big num ${t>=85?'bad':t>=75?'warn':''}">${t!=null?t+'°':'—'}</span><div class="lbl">temp</div></div></div>
-      ${g?'<div class="pchart" data-k="c" data-keep="1"><canvas></canvas></div>':'<div class="pchart nochart" data-k="e">no GPU sample in the last 10 min</div>'}
+      ${g?'<div class="pchart">'+(s?.v?.length>1?spark(s.v,css('--muted-foreground'),{w:300,h:80,max:tot}):'<span class="muted">No recorded VRAM samples</span>')+'</div>':'<div class="pchart nochart">no GPU sample in the last 10 min</div>'}
       <div class="usp" title="GPU utilization, last 10 min">${us}</div>
-      <div class="wm">${models.length?models.map(m=>`<span class="tag">${esc(m)}</span>`).join(' '):'<span class="muted">no models loaded</span>'}</div></div>`;
+      <div class="wm">${modelChip(h)}${hostTested(h)}</div></div>`;
   }).join(''));
-  // VRAM area chart per panel, updated in place
-  if(!window.Chart)return;
-  const now=Date.now(),live=new Set();
-  ps.forEach(p=>{
-    const el=grid.querySelector(`[data-k="${CSS.escape(p.key)}"] canvas`);if(!el||!p.g)return;
-    const ck='gp:'+p.key;live.add(ck);
-    const s=HIST[p.key]||{t:[],v:[]},c=WCOL[p.key],tot=+(p.g.memory_total_mb/1024).toFixed(1);
-    const pts=[];for(let j=0;j<s.t.length;j++){if(j&&s.t[j]-s.t[j-1]>20000)pts.push({x:s.t[j-1]+1,y:null});pts.push({x:s.t[j],y:s.v[j]})}
-    const lim=[{x:now-WIN,y:tot},{x:now,y:tot}];
-    let ch=charts[ck];
-    if(ch&&ch.canvas!==el){ch.destroy();ch=null}
-    if(!ch){
-      const o=chartBase();o.parsing=false;o.interaction={mode:'nearest',axis:'x',intersect:false};
-      o.plugins.tooltip.callbacks={title:it=>it.length?new Date(it[0].parsed.x).toLocaleTimeString([],{hour12:false}):'',
-        label:x=>x.datasetIndex?` total ${x.parsed.y} GB`:` VRAM ${x.parsed.y} / ${tot} GB`};
-      o.plugins.tooltip.filter=x=>x.datasetIndex===0;
-      o.scales.x={type:'linear',min:now-WIN,max:now,grid:{display:false},border:{color:css('--line')},
-        ticks:{color:css('--mut'),font:{size:9},stepSize:120e3,maxRotation:0,callback:v=>{const m=Math.round((v-now)/60e3);return m?m+'m':'now'}}};
-      o.scales.y.max=tot;o.scales.y.ticks={color:css('--mut'),font:{size:9},maxTicksLimit:3,callback:v=>v+'G'};
-      charts[ck]=new Chart(el,{type:'line',data:{datasets:[
-        {data:pts,borderColor:c,backgroundColor:c+'33',fill:'origin',borderWidth:1.6,pointRadius:0,tension:.25,spanGaps:false},
-        {data:lim,borderColor:css('--line2'),borderDash:[3,3],borderWidth:1,pointRadius:0,fill:false}]},options:o});
-    }else{
-      ch.data.datasets[0].data=pts;ch.data.datasets[1].data=lim;ch.options.scales.x.min=now-WIN;ch.options.scales.x.max=now;ch.options.scales.y.max=tot;
-      ch.options.scales.x.ticks.callback=v=>{const m=Math.round((v-now)/60e3);return m?m+'m':'now'};ch.update('none');
-    }
-  });
-  for(const k of Object.keys(charts))if(k.startsWith('gp:')&&!live.has(k)){charts[k].destroy();delete charts[k]}
 }
 
 /* ---------- events ---------- */
 const CATS={yield:['Yield','p-warn'],resume:['Resume','p-ok'],unload:['Unload','p-dim'],failover:['Failover','p-warn'],
   circuit_open:['Circuit open','p-bad'],circuit_close:['Circuit closed','p-ok'],circuit:['Circuit','p-warn'],
-  shed:['Shed','p-vio'],refused:['Refused','p-vio'],error:['Error','p-bad'],lease:['GPU lease','p-info'],stats:['Stats','p-dim'],request:['Request','p-dim']};
+  shed:['Shed','p-vio'],refused:['Refused','p-vio'],error:['Error','p-bad'],lease:['GPU lease','p-info'],stats:['Stats','p-dim'],test:['Test','p-info'],request:['Request','p-dim']};
 function evRow(e,compact){
   const [lbl,cls]=CATS[e.cat]||[e.cat,'p-dim'];
   const st=e.status!=null?`<span class="code ${e.status==499?'c499':''}" style="${e.status>=200&&e.status<300?'background:transparent;color:var(--mut)':''}">${e.status}</span>`:'';
   const host=e.host||(String(e.why||'').match(/https?:\/\/[\d.]+:\d+/)||[''])[0].replace(/^https?:\/\//,'');
-  if(compact)return `<tr data-k="${e.id}"><td class="num muted" style="white-space:nowrap">${hhmm(e.ts)}</td><td><span class="pill ${cls}">${lbl}</span></td><td class="why">${esc(host?host+' · ':'')}${esc(e.model?e.model+' · ':'')}${esc(e.why||'')} ${st}</td></tr>`;
+  if(compact)return `<tr data-k="${e.id}"><td class="num muted" style="white-space:nowrap">${hhmm(e.ts)}</td><td><span class="pill ${cls}">${lbl}</span></td><td class="why">${eventDeviceLinks(e,host)} · ${e.model?modelBadge(e.model)+' · ':''}${esc(e.why||'')} ${st}</td></tr>`;
   return `<tr data-k="${e.id}"><td class="num" style="white-space:nowrap">${hhmm(e.ts)}<span class="sub">${AGO(e.ts)}</span></td><td><span class="pill ${cls}">${lbl}</span></td>
-    <td style="white-space:nowrap">${esc(host||'—')}</td><td class="hide-sm" style="white-space:nowrap">${esc(e.model||'—')}</td>
+    <td style="white-space:nowrap">${eventDeviceLinks(e,host)}</td><td class="hide-sm" style="white-space:nowrap">${e.model?modelBadge(e.model):'—'}</td>
     <td class="why">${esc(e.why||e.path||'')}${e.duration_ms!=null?` <span class="muted">· ${fmtMs(e.duration_ms)}</span>`:''}</td><td class="r hide-sm">${st||'<span class="muted">—</span>'}</td></tr>`;
 }
 async function loadMiniEvents(){
-  try{const d=await (await fetch('/gpu/feed?hours=24&limit=8')).json();
-    setHTML($('#miniev tbody'),(d.events||[]).length?d.events.map(e=>evRow(e,true)).join(''):'<tr><td class="empty">No yields, failovers, circuit changes, sheds or errors in 24 h.</td></tr>');
-  }catch(e){}
+  try{const d=await (await fetch('/gpu/events/history?limit=30',{cache:'no-store'})).json();DRAWER_EVENTS=d.events||[];renderDrawerEvents();const newest=DRAWER_EVENTS[0]?.id||0;let seen=0;try{seen=Number(localStorage.getItem('fleetEventsSeen')||0)}catch(_){}const n=DRAWER_EVENTS.filter(e=>e.id>seen).length;$('#ev-unread').textContent=n?String(n):''}catch(e){}
 }
-const EVSEL=new Set(['yield','failover','circuit','shed','error','lease']);
+let DRAWER_EVENTS=[],drawerFilter='all',eventsPage=1,eventsTotal=0,eventsNewest=0;
+function eventSeverity(e){return e.kind==='error'||e.state==='error'||e.status>=400?'error':e.cat==='failover'||e.cat==='yield'?'warning':'info'}
+function drawerMatches(e){return drawerFilter==='all'||drawerFilter==='errors'&&eventSeverity(e)==='error'||drawerFilter==='routing'&&['route','routing','request'].includes(e.kind)||drawerFilter==='tests'&&e.kind==='test'}
+function renderDrawerEvents(){const rows=DRAWER_EVENTS.filter(drawerMatches);$('#ev-drawer-list').innerHTML=rows.length?rows.map(e=>`<div class="ev-item" data-event-id="${e.id}" tabindex="0"><small>${hhmm(e.ts)} · ${esc(e.cat||e.kind)} · ${esc(eventSeverity(e))}</small><div>${esc((e.why||e.state||e.path||'Recorded event').slice(0,110))}</div>${e.model?modelBadge(e.model):''} ${esc(e.device||e.upstream||'')}</div>`).join(''):'<div class="ds-empty"><div class="ds-empty-icon">◷</div>No events yet</div>'}
+function toggleDrawer(open){$('#ev-drawer').inert=!open;$('#ev-drawer').setAttribute('aria-hidden',String(!open));$('#ev-drawer-toggle').setAttribute('aria-expanded',String(open));$('#ev-backdrop').hidden=!open;if(open){try{localStorage.setItem('fleetEventsSeen',String(DRAWER_EVENTS[0]?.id||0))}catch(_){}$('#ev-unread').textContent='';$('#ev-close').focus()}else $('#ev-drawer-toggle').focus()}
+$('#ev-drawer-toggle').onclick=()=>toggleDrawer(true);$('#ev-close').onclick=()=>toggleDrawer(false);$('#ev-backdrop').onclick=()=>toggleDrawer(false);$('#ev-full').onclick=()=>{toggleDrawer(false);show('events')};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('#ev-drawer').getAttribute('aria-hidden')==='false')toggleDrawer(false)});
+$('#ev-drawer-filters').onclick=e=>{const b=e.target.closest('[data-ev-filter]');if(!b)return;drawerFilter=b.dataset.evFilter;$('#ev-drawer-filters').querySelectorAll('button').forEach(x=>x.setAttribute('aria-pressed',String(x===b)));renderDrawerEvents()};
+$('#ev-drawer-list').onclick=e=>{const item=e.target.closest('[data-event-id]');if(item)showEventDetails(DRAWER_EVENTS.find(x=>String(x.id)===item.dataset.eventId))};
+const EVSEL=new Set(['test','yield','failover','circuit','shed','error','lease']);
 function renderEvCats(){
-  const names={yield:'Yield / resume',failover:'Failover',circuit:'Circuit',shed:'Shed / refused',error:'Errors',lease:'GPU lease',request:'Requests'};
-  setHTML($('#evcats'),Object.keys(names).map(k=>`<button class="chipbtn ${EVSEL.has(k)?'on':''}" data-c="${k}" data-k="${k}">${names[k]}</button>`).join(''));
+  const names={ops:'Ops',routing:'Routing',test:'Tests',error:'Errors',fallback:'Fallback'};
+  setHTML($('#evcats'),Object.entries(names).map(([k,v])=>`<button class="ds-chip" data-c="${k}" data-k="${k}" aria-pressed="${$('#evtype').value===k}">${v}</button>`).join(''));
 }
-$('#evcats').addEventListener('click',e=>{const b=e.target.closest('button[data-c]');if(!b)return;const c=b.dataset.c;EVSEL.has(c)?EVSEL.delete(c):EVSEL.add(c);if(!EVSEL.size)EVSEL.add(c);renderEvCats();loadEvents()});
-let evT=null;
+$('#evcats').addEventListener('click',e=>{const b=e.target.closest('button[data-c]');if(!b)return;$('#evtype').value=$('#evtype').value===b.dataset.c?'':b.dataset.c;eventsPage=1;renderEvCats();loadEvents()});
+let evT=null,EVROWS=[];
+function eventIdentity(e){
+  let trace={};try{trace=JSON.parse(e.why||'{}')||{}}catch(_){}
+  const id=e.device_id??e.device??trace.actual?.device??trace.selected?.device;
+  const matches=id?DEV.devices.filter(d=>d.id===id):DEV.devices.filter(d=>d.kind!=='pc'&&d.host_label===e.host);
+  return {device:id??(matches.length===1?matches[0].id:null),gpu:e.gpu_index??e.gpu??trace.actual?.gpu??null};
+}
+function eventMatches(e,device,gpu){
+  const identity=eventIdentity(e);
+  return (!device||identity.device===device)&&(!gpu||(identity.gpu!=null&&String(identity.gpu)===gpu));
+}
+function eventFilters(){
+  const ds=$('#evdevice'),gs=$('#evgpu'),device=ds.value,gpu=gs.value;
+  const ids=new Set([...DEV.devices.map(d=>d.id),...EVROWS.map(e=>eventIdentity(e).device).filter(Boolean)]);
+  setHTML(ds,'<option value="">All devices</option>'+[...ids].map(id=>`<option value="${esc(id)}">${esc(DEV.devices.find(d=>d.id===id)?.name||id)}</option>`).join(''));
+  if(ids.has(device))ds.value=device;
+  const indices=new Set(EVROWS.filter(e=>eventMatches(e,ds.value,'')).map(e=>eventIdentity(e).gpu).filter(v=>v!=null).map(String));
+  if(gpu)indices.add(gpu);
+  setHTML(gs,'<option value="">All GPUs</option>'+[...indices].sort().map(i=>`<option value="${esc(i)}">GPU ${esc(i)}</option>`).join(''));gs.value=gpu;
+}
+function renderEvents(){
+  setHTML($('#et tbody'),EVROWS.map(e=>{const identity=eventIdentity(e),d=DEV.devices.find(d=>d.id===identity.device),g=d?.gpus?.find(g=>String(g.index)===String(identity.gpu));return `<tr data-k="${e.id}" data-event-id="${e.id}" tabindex="0"><td data-label="Time" class="num">${hhmm(e.ts)}<span class="sub">${AGO(e.ts)}</span></td><td data-label="Type">${esc(e.cat||e.kind)}</td><td data-label="Severity">${stateCell(eventSeverity(e)==='error'?'circuit':eventSeverity(e)==='warning'?'busy':'available',eventSeverity(e))}</td><td data-label="Device">${esc(identity.device||e.upstream||'—')}</td><td data-label="GPU">${g?gpuLabel(g.name):identity.gpu??'—'}</td><td data-label="Model">${e.model?modelBadge(e.model):'—'}</td><td data-label="Message" class="why">${esc(e.state||e.why||e.path||'—')}</td><td data-label="Latency / status" class="num">${e.latency_ms==null?'—':fmtMs(e.latency_ms)} · ${e.status??'—'}</td><td></td></tr>`}).join('')||'<tr><td colspan="9" class="ds-empty">No matching events.</td></tr>');
+  setText($('#evnote'),`${eventsTotal} matching event${eventsTotal===1?'':'s'}`);setText($('#ev-page'),`Page ${eventsPage} of ${Math.max(1,Math.ceil(eventsTotal/50))}`);
+  $('#ev-prev').disabled=eventsPage<=1;$('#ev-next').disabled=eventsPage*50>=eventsTotal;
+}
+function eventParams(){const p=new URLSearchParams({page:String(eventsPage),limit:'50'});for(const [id,key] of [['evtype','type'],['evseverity','severity'],['evdevice','device'],['evgpu','gpu'],['evmodel','model'],['evq','q']])if($('#'+id).value)p.set(key,$('#'+id).value);const h=$('#evhours').value;if(h==='custom'){if($('#evsince').value)p.set('since',String(new Date($('#evsince').value).getTime()/1000));if($('#evuntil').value)p.set('until',String(new Date($('#evuntil').value).getTime()/1000))}else if(Number(h)>0)p.set('since',String(Date.now()/1000-Number(h)*3600));return p}
+function syncEventUrl(){if(tab==='events')history.replaceState(null,'','#events?'+eventParams())}
+function showEventDetails(e){if(!e)return;const identity=eventIdentity(e);$('#ev-drawer-list').innerHTML=`<div class="ev-item"><small>${new Date(e.ts*1000).toLocaleString()} · ${esc(e.kind)}</small><h3>${esc(e.state||e.cat||e.kind)}</h3><p>${esc(e.why||e.path||'No message recorded')}</p><p>Device: ${esc(identity.device||'not collected')}</p><p>GPU: ${esc(identity.gpu??'not collected')}</p><p>Model: ${e.model?modelBadge(e.model):'not collected'}</p><p>Wait: ${e.wait_ms==null?'not collected':fmtMs(e.wait_ms)}</p><p>Latency: ${e.latency_ms==null?'not collected':fmtMs(e.latency_ms)}</p><p>Fallback from: ${esc(e.fallback_from||'none')}</p></div>`;toggleDrawer(true)}
+$('#et tbody').onclick=e=>{const row=e.target.closest('[data-event-id]');if(row&&!e.target.closest('.row-menu,.status-trigger'))showEventDetails(EVROWS.find(x=>String(x.id)===row.dataset.eventId))};
+$('#evdevice').onchange=()=>{$('#evgpu').value='';eventsPage=1;loadEvents()};$('#evgpu').onchange=()=>{eventsPage=1;loadEvents()};
 async function loadEvents(){
-  const p=new URLSearchParams({cats:[...EVSEL].join(','),hours:$('#evhours').value,limit:'200',q:$('#evq').value});
-  try{const d=await (await fetch('/gpu/feed?'+p)).json();
-    setHTML($('#et tbody'),(d.events||[]).map(e=>evRow(e,false)).join('')||'<tr><td colspan="6" class="empty">No matching events.</td></tr>');
-    setText($('#evnote'),`${(d.events||[]).length} event(s)${(d.events||[]).length>=200?' (newest 200)':''}`);
-  }catch(e){}
+  for(const [id,options] of [['evdevice',(DEV.devices||[]).map(d=>[d.id,d.name||d.id])],['evgpu',[...new Set((DEV.devices||[]).flatMap(d=>(d.gpus||[]).map(g=>String(g.index))))].map(x=>[x,'GPU '+x])],['evmodel',[...new Set((DEV.devices||[]).flatMap(d=>(d.models||[]).map(m=>m.name)))].map(x=>[x,x])]]){const el=$('#'+id),old=el.value,first=el.options[0].outerHTML;el.innerHTML=first+options.map(([v,label])=>`<option value="${esc(v)}">${esc(label)}</option>`).join('');el.value=old}
+  const p=eventParams();syncEventUrl();
+  try{const r=await fetch('/gpu/events/history?'+p);if(!r.ok)throw Error('HTTP '+r.status);const d=await r.json();if(d.error)throw Error(d.error);EVROWS=d.events||[];eventsTotal=d.total||0;const newest=EVROWS[0]?.id||0;if(eventsNewest&&newest>eventsNewest&&eventsPage!==1){$('#ev-new').textContent=(newest-eventsNewest)+' new events';$('#ev-new').classList.remove('hide')}eventsNewest=Math.max(eventsNewest,newest);renderEvents()}
+  catch(e){setText($('#evnote'),'Events unavailable · '+String(e))}
 }
 
 /* ---------- models: one row per (model, worker) ---------- */
@@ -911,7 +1175,7 @@ function renderModels(){
   const gone=$('#fst').value==='gone';
   let rows=pairRows().filter(r=>gone?!r.known:r.known);
   const uniq=f=>[...new Set(rows.map(f))].filter(Boolean).sort();
-  fillSelect($('#fm'),uniq(r=>r.model),'All models');fillSelect($('#fw'),uniq(r=>r.worker),'All workers');
+  fillSelect($('#fm'),uniq(r=>r.model),'All models');setHTML($('#model-filter-badge'),$('#fm').value?modelBadge($('#fm').value):'');fillSelect($('#fw'),uniq(r=>r.worker),'All workers');
   fillSelect($('#fs'),uniq(r=>r.server),'All servers');fillSelect($('#fsite'),uniq(r=>r.site),'All sites');
   const f={m:$('#fm').value,w:$('#fw').value,s:$('#fs').value,site:$('#fsite').value,st:$('#fst').value,q:$('#msearch').value.toLowerCase().trim()};
   rows=rows.filter(r=>(!f.m||r.model===f.m)&&(!f.w||r.worker===f.w)&&(!f.s||r.server===f.s)&&(!f.site||r.site===f.site)
@@ -922,10 +1186,10 @@ function renderModels(){
     const cls=r.samples<5||r.sr==null?'n':(r.sr>=95?'g':(r.sr>=80?'a':'r'));
     const codes=Object.entries(r.codes).sort((a,b)=>b[1]-a[1]).map(([c,n])=>`${c}×${n}`).join(' ');
     return `<tr data-k="${esc(r.model+'|'+r.worker)}">
-      <td class="c-model"><b>${esc(r.model)}</b></td>
+      <td class="c-model" data-label="Model">${modelBadge(r.model)}${r.h?hostTested(r.h):''}</td>
       <td class="c-worker"><span class="wk">${esc(r.worker)}</span></td>
       <td class="c-server hide-sm">${esc(r.server)}</td><td class="c-site hide-sm">${esc(r.site)}</td>
-      <td class="c-state"><span class="pill ${r.state.cls}" ${r.state.key==='demoted'&&r.probe!=null?`title="recovery probe in ${r.probe}s"`:''}>${r.state.txt}</span></td>
+      <td class="c-state">${stateCell(r.state.key==='gone'||(r.state.key==='available'&&r.state.cls==='p-dim')?'pending':r.state.key,r.state.key==='demoted'&&r.probe!=null?'Recovery probe in '+r.probe+'s':'',r.state.txt)}</td>
       <td class="c-sr r"><span class="ml">success </span><span class="sr ${cls}">${r.sr==null?'—':fmtPct(r.sr)}</span></td>
       <td class="c-n r num"><span class="ml">samples </span>${fmtN(r.samples)}</td>
       <td class="c-rpm r num"><span class="ml">req/min </span>${r.rpm.toFixed(2)}</td>
@@ -944,38 +1208,9 @@ document.querySelectorAll('#mt th.sortable').forEach(th=>th.onclick=()=>{const k
 
 /* ---------- nodes: servers -> workers ---------- */
 let NODES=null;
-async function loadNodes(){try{const r=await fetch('/gpu/nodes',{cache:'no-store'});if(!r.ok)throw 0;NODES=await r.json();renderNodes()}catch(e){}}
+async function loadNodes(){await refreshDevices();try{const r=await fetch('/gpu/nodes',{cache:'no-store'});if(r.ok)NODES=await r.json()}catch(_){}renderNodes()}
 const ICON={hub:'◆',peer:'■',push:'▲',site:'⬢',gpu:'▣',pc:'▭'};
-function workerCard(w,srvName){
-  const S=workerState(w),now=NODES.ts;
-  let title,gpuHtml='',models,meta=[];
-  if(w.kind==='pc'){
-    title=`Worker · PC${w.gpu?' · '+esc(gpuName(w.gpu)):''}`;
-    gpuHtml=w.vram_gb?`<div class="meter"><span class="l">VRAM</span><div class="bar"><i class="f-mem" style="width:100%"></i></div><span class="vv num">${w.vram_gb} GB</span></div>`:'';
-    models=(w.models||[]);
-    if(w.ip)meta.push(`<span class="mono">${esc(w.ip)}</span>`);
-    if(w.agent||w.version)meta.push(`<span class="mono">${esc(w.agent||w.version)}</span>`);
-  }else{
-    const gs=workerGpus(w);
-    title=gs.length===1?`Worker · GPU${gs[0].index} ${esc(gpuName(gs[0].name))}`:(gs.length?`Worker · ${gs.length} GPUs`:'Worker · GPU (no sample)');
-    gpuHtml=gs.map(g=>{const used=g.memory_used_mb/1024,tot=g.memory_total_mb/1024,mp=tot?100*used/tot:0,u=g.utilization_pct||0;
-      return `<div data-k="g${g.index}"><div class="meter"><span class="l">VRAM</span><div class="bar"><i class="${mp>95?'f-hot':'f-mem'}" style="width:${mp.toFixed(1)}%"></i></div><span class="vv num">${used.toFixed(1)} / ${tot.toFixed(0)} GB</span></div>
-        <div class="meter"><span class="l">Util</span><div class="bar"><i class="f-util" style="width:${u}%"></i></div><span class="vv num">${Math.round(u)}%${g.temperature_c!=null?' · '+Math.round(g.temperature_c)+'°C':''}</span></div></div>`}).join('');
-    models=w.loaded||[];
-    meta.push(`<span class="num">${w.inflight||0}/${w.slots||0}</span> slots`);
-    const port=(String(w.url||'').match(/:(\d+)$/)||[])[1];if(port)meta.push(`<span class="mono">:${port}</span>`);
-  }
-  let act='';
-  if(w.yielded||w.customer_active)act=`<div class="banner warn">${esc(w.yield_reason||(w.customer_active?'Gizmo: customer logged in':'user active'))}${w.yield_until&&w.yield_until>now?` · back in ${UNTIL(w.yield_until)}`:''}</div>`;
-  else if(w.kind!=='pc'&&w.state==='down')act=`<div class="banner bad">Circuit open${w.retry_in_s!=null?` · trial in ${UNTIL(now+w.retry_in_s)}`:''}${w.last_error?'<br>'+esc(w.last_error):''}</div>`;
-  const seen=w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>';
-  const name=w.name+(srvName&&w.name!==srvName?'':'');
-  return `<div class="worker ws-${S.key}" data-k="w:${esc(w.name)}">
-    <div class="wh"><span class="ico">${w.kind==='pc'?ICON.pc:ICON.gpu}</span><div style="min-width:0"><div class="wn">${esc(name)}</div><div class="wt">${title}</div></div><span class="pill ${S.cls}">${S.txt}</span></div>
-    ${act}${gpuHtml}
-    <div class="wm">${models.length?models.slice(0,3).map(m=>`<span class="tag">${esc(m)}</span>`).join(' ')+(models.length>3?` <span class="muted">+${models.length-3}</span>`:''):'<span class="muted">no models loaded</span>'}</div>
-    <div class="wf"><span>${meta.join(' · ')}</span><span class="muted">seen ${seen}</span></div></div>`;
-}
+function workerCard(w,srvName){return deviceCard(cardDevice(w,srvName))}
 function buildServers(d){
   const out=[];
   groupServers(d.home||[]).forEach(s=>{
@@ -1002,7 +1237,7 @@ function buildServers(d){
 }
 function renderNodes(){
   const d=NODES;if(!d)return;
-  const servers=buildServers(d);
+  const servers=buildServers(d).sort((a,b)=>compareUtil(serverUtil(a),serverUtil(b),a.name,b.name));
   fillSelect($('#nsite'),[...new Set(servers.map(s=>s.site))],'All sites');
   const site=$('#nsite').value,stf=$('#nstate').value,q=$('#nq').value.toLowerCase().trim();
   const wmatch=w=>(!stf||workerState(w).key===stf)&&(!q||JSON.stringify([w.name,w.ip,w.url,w.gpu,w.gpus&&w.gpus.map(g=>g.name),w.models,w.loaded]).toLowerCase().includes(q));
@@ -1010,11 +1245,11 @@ function renderNodes(){
   if(VIEW.nodes==='list')renderNodeList(servers.filter(s=>!site||s.site===site),wmatch,smatchF,stf);
   const cards=VIEW.nodes==='list'?'':servers.filter(s=>!site||s.site===site).map(s=>{
     const smatch=!q||(s.name+' '+s.ip).toLowerCase().includes(q);
-    const ws=s.workers.filter(w=>wmatch(w)||(smatch&&!stf));
+    const ws=s.workers.filter(w=>wmatch(w)||(smatch&&!stf)).sort(compareWorkers);
     if(!ws.length&&!(smatch&&!stf))return '';
     const avail=s.workers.filter(w=>workerState(w).key==='available').length,busy=s.workers.filter(w=>workerState(w).key==='busy').length;
     return `<div class="card server ${s.workers.length>4?'wide':''}" data-k="${esc(s.key)}">
-      <div class="sh"><span class="ico big">${s.icon}</span><div style="min-width:0"><div class="nm">${esc(s.name)}</div><div class="sl">${s.label}</div></div><span class="pill ${s.status.cls}">${s.status.txt}</span></div>
+      <div class="sh"><span class="ico big">${s.icon}</span><div style="min-width:0"><div class="nm">${statusDot(s.online?'available':'offline')} ${esc(s.name)}</div><div class="sl">${s.label}</div></div><span class="pill ${s.status.cls}">${s.status.txt}</span></div>
       <div class="smeta">${s.meta.join('<span class="dot">·</span>')}</div>
       <div class="workers">${ws.map(w=>workerCard(w,s.name)).join('')||`<div class="empty">${s.empty||'No workers match.'}</div>`}</div>
       <div class="sfoot"><span><b class="num">${s.workers.length}</b> worker(s)</span><span><b class="num good">${avail}</b> available</span><span><b class="num info">${busy}</b> in use</span><span class="muted">${esc(s.site)}</span></div></div>`;
@@ -1033,19 +1268,21 @@ function renderNodes(){
 $('#nsite').onchange=renderNodes;$('#nstate').onchange=renderNodes;$('#nq').oninput=renderNodes;
 
 /* ---------- List / Cards view toggle (remembered per view, default List) ---------- */
-const VIEW={overview:'list',nodes:'list'};
-try{for(const k in VIEW){const v=localStorage.getItem('fleet.view.'+k);if(v==='cards'||v==='list')VIEW[k]=v}}catch(e){}
+const VIEW={overview:'list',nodes:'list',charts:'cards',history:'cards',gpus:'list'};
+try{for(const k in VIEW){const v=localStorage.getItem('fleetView:'+k);if(v==='cards'||v==='list')VIEW[k]=v}}catch(e){}
 function applyView(){
-  document.querySelectorAll('.seg[data-view]').forEach(sg=>sg.querySelectorAll('button').forEach(b=>{const on=b.dataset.v===VIEW[sg.dataset.view];if(b.classList.contains('on')!==on)b.classList.toggle('on',on)}));
-  const ol=VIEW.overview==='list';
+  const ol=VIEW.overview==='list',nl=VIEW.nodes==='list';
   $('#hlistwrap').classList.toggle('hide',!ol);$('#hosts').classList.toggle('hide',ol);
   $('#gpucard').classList.toggle('hide',ol);$('#gbottom').classList.toggle('single',ol);
-  const nl=VIEW.nodes==='list';
   $('#ntwrap').classList.toggle('hide',!nl);$('#servers').classList.toggle('hide',nl);
+  for(const [view,id] of Object.entries({overview:'hosts',nodes:'servers',charts:'overview-charts',history:'d-charts',gpus:'d-gpus'})){
+    $('#'+id)?.classList.toggle('list-view',VIEW[view]==='list');
+    document.querySelector(`[data-view-target="${view}"]`)?.setAttribute('aria-pressed',String(VIEW[view]==='list'));
+  }
 }
 document.addEventListener('click',e=>{
-  const b=e.target.closest('.seg[data-view] button');if(!b)return;
-  const v=b.closest('.seg').dataset.view;VIEW[v]=b.dataset.v;try{localStorage.setItem('fleet.view.'+v,VIEW[v])}catch(_){}
+  const b=e.target.closest('button.view-toggle');if(!b)return;
+  const v=b.dataset.viewTarget;VIEW[v]=VIEW[v]==='list'?'cards':'list';try{localStorage.setItem('fleetView:'+v,VIEW[v])}catch(_){}
   applyView();
   if(v==='overview'&&OV){renderHosts(OV);renderGpuPanels();Object.values(charts).forEach(c=>c.resize())}
   if(v==='nodes')renderNodes();
@@ -1061,7 +1298,7 @@ function reasonOf(h,now){
 }
 function reasonHTML(r){return r?`<span class="rsn" title="${esc(r.txt)}">${esc(r.txt)}</span>${r.until?` <span class="cd">${UNTIL(r.until,r.pre||'back in ')}</span>`:''}`:''}
 function vbar(used,tot){const p=tot&&used!=null?Math.min(100,100*used/tot):0;
-  return `<div class="ib"><div class="bar"><i class="${p>95?'f-hot':'f-mem'}" style="width:${p.toFixed(1)}%"></i></div><span class="num">${used!=null?used.toFixed(1):'—'}<small> / ${tot!=null?tot.toFixed(0):'—'} GB</small></span></div>`}
+  return `<div class="ib"><div class="bar"><i class="${p>95?'f-hot':'f-mem'}" style="width:${p.toFixed(1)}%"></i></div><span class="vram-chip num">${used!=null?used.toFixed(1):'—'}<small> / ${tot!=null?tot.toFixed(0):'—'} GB</small></span></div>`}
 function renderHostList(){
   if(!OV)return;
   const ps=gpuPanels(),hs=(OV.stats&&OV.stats.hosts)||{},now=OV.ts||Date.now()/1000;
@@ -1069,79 +1306,80 @@ function renderHostList(){
   setHTML($('#fleetvram2'),fleetVramHTML(ps));
   setHTML($('#ht tbody'),ps.map(p=>{
     const {h,g}=p,S=workerState(h),c=WCOL[p.key],s=HIST[p.key],pf=h.perf||{},q=h.queue||{},st=hs[h.name]||{};
-    const used=g?g.memory_used_mb/1024:null,tot=g?g.memory_total_mb/1024:null,u=g?Math.round(g.utilization_pct||0):null;
+    const used=Number.isFinite(g?.memory_used_mb)?g.memory_used_mb/1024:null,tot=Number.isFinite(g?.memory_total_mb)?g.memory_total_mb/1024:null,u=Number.isFinite(g?.utilization_pct)?Math.round(g.utilization_pct):null;
     const vs=s&&s.v&&s.v.length>2?spark(bin(s.v,40),c,{w:110,h:24,max:tot||undefined}):'';
     const us=s&&s.u&&s.u.length>2?spark(bin(s.u,40),css('--cyan'),{w:80,h:24,max:100}):'';
     const models=(h.loaded||[]).map(m=>m.name+((m.gpu_pct!=null&&m.gpu_pct<99.5)?' (CPU '+Math.round(100-m.gpu_pct)+'%)':''));
     const r=reasonOf(h,now);
     return `<tr class="wrow ws-${S.key}" data-k="${esc(p.key)}">
-      <td class="c-name"><div class="wcell"><i class="wdot" style="background:${c}"></i><div class="ell"><b>${esc(h.name)}</b><span class="sub">${g?`GPU${g.index} ${esc(gpuName(g.name))}`:'no GPU sample'}${srv[h.name]&&srv[h.name]!==h.name?' · '+esc(srv[h.name]):''}</span></div></div></td>
-      <td class="c-st"><span class="pill ${S.cls}">${S.txt}</span><span class="sub ell">${reasonHTML(r)||'&nbsp;'}</span></td>
-      <td class="c-vram">${vbar(used,tot)}</td>
-      <td class="c-vsp hide-sm">${vs}</td>
-      <td class="c-util r num"><span class="ml">util </span><b>${u!=null?u+'%':'—'}</b></td>
-      <td class="c-usp hide-sm">${us}</td>
-      <td class="c-temp r num hide-sm">${g&&g.temperature_c!=null?Math.round(g.temperature_c)+'°C':'—'}<span class="sub">${g&&g.power_w!=null?Math.round(g.power_w)+' W':''}</span></td>
-      <td class="c-slots r num hide-sm">${h.inflight||0}<small> / ${h.slots||0}</small><span class="sub">${q.depth?q.depth+' queued':'&nbsp;'}</span></td>
-      <td class="c-perf r num hide-sm">${fmtMs(pf.ttft_p50_ms)}<span class="sub">${pf.tok_s_p50!=null?Math.round(pf.tok_s_p50)+' tok/s':'&nbsp;'}</span></td>
-      <td class="c-mod"><div class="ell">${models.length?models.map(m=>`<span class="tag">${esc(m)}</span>`).join(' '):'<span class="muted">none loaded</span>'}</div></td>
-      <td class="c-req r num hide-sm">${st.n15||0}<span class="sub ${errCls(st.err_pct_15m)}">${fmtPct(st.err_pct_15m)} err</span></td></tr>`;
+      <td class="c-name" data-label="Name"><div class="wcell">${statusDot(S.key)}<div class="ell"><b>${enrolledDevice(h)?deviceLink(enrolledDevice(h)):esc(h.name)}</b><span class="sub">${g?`<span class="gpu-chip">GPU${g.index??' —'} ${gpuLabel(g.name)}</span>`:'no GPU sample'}${srv[h.name]&&srv[h.name]!==h.name?' · '+esc(srv[h.name]):''}</span></div></div></td>
+      <td class="c-st" data-label="State">${workerStatusCell(h)}</td>
+      <td class="c-vram" data-label="VRAM">${vbar(used,tot)}</td>
+      <td class="c-vsp hide-sm" data-label="VRAM history">${vs}</td>
+      <td class="c-util r num" data-label="Usage / success"><span class="ml">util </span>${usageBar('gpu_util',u)}${hostSuccess(h,g)}</td>
+      <td class="c-usp hide-sm" data-label="Usage history">${us}</td>
+      <td class="c-temp r num hide-sm" data-label="Temperature">${g&&g.temperature_c!=null?Math.round(g.temperature_c)+'°C':'—'}<span class="sub">${g&&g.power_w!=null?Math.round(g.power_w)+' W':''}</span></td>
+      <td class="c-slots r num hide-sm" data-label="Slots">${h.inflight||0}<small> / ${h.slots||0}</small><span class="sub">${q.depth?q.depth+' queued':'&nbsp;'}</span></td>
+      <td class="c-perf r num hide-sm" data-label="Performance">${fmtMs(pf.ttft_p50_ms)}<span class="sub">${pf.tok_s_p50!=null?Math.round(pf.tok_s_p50)+' tok/s':'&nbsp;'}</span></td>
+      <td class="c-mod" data-label="Models / tests">${modelChip(h)}${hostTested(h)}</td>
+      <td class="c-req r num hide-sm" data-label="Requests">${st.n15||0}<span class="sub ${errCls(st.err_pct_15m)}">${fmtPct(st.err_pct_15m)} err</span></td></tr>`;
   }).join('')||'<tr><td colspan="11" class="empty">No workers.</td></tr>');
 }
 
 /* ---------- Nodes list: server group rows with worker rows ---------- */
-let NSORT={k:'',asc:true};
+let NSORT={k:'util',asc:false};
 const COLL=new Set((()=>{try{return JSON.parse(localStorage.getItem('fleet.collapsed')||'[]')}catch(e){return []}})());
 const SRANK={circuit:0,offline:1,pending:2,user:3,busy:4,available:5};
 function wInfo(w){
-  if(w.kind==='pc')return {gpu:w.gpu?gpuName(w.gpu):'—',used:null,tot:w.vram_gb??null,util:null,models:w.models||[]};
-  const gs=workerGpus(w);
-  return {gpu:gs.length?gs.map(g=>`GPU${g.index} ${gpuName(g.name)}`).join(', '):'no GPU sample',
-    used:gs.length?gs.reduce((a,g)=>a+g.memory_used_mb/1024,0):null,tot:gs.length?gs.reduce((a,g)=>a+g.memory_total_mb/1024,0):null,
-    util:gs.length?Math.max(...gs.map(g=>g.utilization_pct||0)):null,models:w.loaded||[]};
+  if(w.kind==='pc'&&!workerGpus(w).length)return {gpu:w.gpu?gpuName(w.gpu):'—',used:null,tot:w.vram_gb??null,util:measuredUtil(w),models:w.models||[]};
+  const gs=workerGpus(w),utils=gs.map(g=>g.utilization_pct).filter(Number.isFinite);
+  return {gpu:gs.length?gs.map(g=>`${g.index==null?'GPU':`GPU ${g.index}`} ${gpuName(g.name)}`).join(', '):'no GPU sample',
+    used:gs.length&&gs.every(g=>Number.isFinite(g.memory_used_mb))?gs.reduce((a,g)=>a+g.memory_used_mb/1024,0):null,tot:gs.length&&gs.every(g=>Number.isFinite(g.memory_total_mb))?gs.reduce((a,g)=>a+g.memory_total_mb/1024,0):null,
+    util:measuredUtil(w),models:w.loaded||w.models||[]};
 }
 function renderNodeList(servers,wmatch,smatchF,stf){
-  const now=NODES.ts,k=NSORT.k;
-  const val=(w)=>{const i=wInfo(w);return k==='name'?w.name:k==='state'?SRANK[workerState(w).key]:k==='vram'?(i.used??i.tot??-1):k==='util'?(i.util??-1):k==='models'?i.models.length:k==='seen'?-(w.last_seen_s_ago??1e9):0};
+  const now=NODES.ts;
   const rows=[];
   servers.forEach(s=>{
     const smatch=smatchF(s),ws=s.workers.filter(w=>wmatch(w)||(smatch&&!stf));
     if(!ws.length&&!(smatch&&!stf))return;
-    if(k)ws.sort((a,b)=>{const x=val(a),y=val(b);return (typeof x==='string'?x.localeCompare(y):x-y)*(NSORT.asc?1:-1)});
+    ws.sort(compareWorkers);
     const avail=s.workers.filter(w=>workerState(w).key==='available').length,busy=s.workers.filter(w=>workerState(w).key==='busy').length;
     const col=COLL.has(s.key);
-    rows.push(`<tr class="srow" data-k="${esc(s.key)}"><td colspan="9"><div class="sgrp">
-      <button class="caret" data-s="${esc(s.key)}" aria-expanded="${!col}">${col?'▸':'▾'}</button><span class="ico">${s.icon}</span>
-      <b class="sn">${esc(s.name)}</b><span class="sl">${s.label}</span><span class="pill ${s.status.cls}">${s.status.txt}</span>
+    rows.push(`<tr class="srow" data-k="${esc(s.key)}" tabindex="0" aria-expanded="${!col}" aria-label="${esc(s.name)} · ${col?'expand':'collapse'} workers"><td colspan="9"><div class="sgrp">
+      <span class="caret row-chevron" aria-hidden="true">${col?'▸':'▾'}</span><span class="ico">${s.icon}</span>
+      ${statusDot(s.online?'available':'offline')}<b class="sn">${esc(s.name)}</b><span class="sl">${s.label}</span><span class="pill ${s.status.cls}">${s.status.txt}</span>
       <span class="smeta">${s.meta.join('<span class="dot">·</span>')}</span>
       <span class="cnt num">${s.workers.length} worker(s) · <b class="good">${avail}</b> available · <b class="info">${busy}</b> in use</span></div></td></tr>`);
     if(col)return;
     if(!ws.length)rows.push(`<tr class="wrow" data-k="e:${esc(s.key)}"><td colspan="9" class="empty ind">${s.empty||'No workers match.'}</td></tr>`);
     ws.forEach(w=>{
       const S=workerState(w),i=wInfo(w),r=reasonOf(w,now);
-      const label=w.kind==='pc'?'Worker · PC':(workerGpus(w).length===1?`Worker · GPU${workerGpus(w)[0].index}`:'Worker · GPU');
+      const label=w.kind==='pc'?'Worker · PC':(workerGpus(w).length===1?`Worker · GPU${workerGpus(w)[0].index==null?'':' '+workerGpus(w)[0].index}`:'Worker · GPU');
       const act=r?reasonHTML(r):(w.kind==='pc'?'<span class="muted">idle</span>':`<span class="num">${w.inflight||0}/${w.slots||0}</span> slots busy`);
       const port=(String(w.url||'').match(/:(\d+)$/)||[])[1];
       const addr=[w.ip,w.kind!=='pc'&&port?':'+port:'',w.agent||w.version||''].filter(Boolean).join(' · ');
       rows.push(`<tr class="wrow ws-${S.key}" data-k="w:${esc(s.key)}:${esc(w.name)}">
-        <td class="c-name ind"><div class="wcell"><span class="ico sm">${w.kind==='pc'?ICON.pc:ICON.gpu}</span><div class="ell"><b>${esc(w.name)}</b><span class="sub">${label}</span></div></div></td>
-        <td class="c-st"><span class="pill ${S.cls}">${S.txt}</span></td>
-        <td class="c-gpu hide-sm"><div class="ell" title="${esc(i.gpu)}">${esc(i.gpu)}</div></td>
-        <td class="c-vram">${i.used!=null?vbar(i.used,i.tot):`<div class="ib"><span class="num">${i.tot!=null?i.tot+' GB':'—'}</span></div>`}</td>
-        <td class="c-util r num"><span class="ml">util </span>${i.util!=null?Math.round(i.util)+'%':'—'}</td>
-        <td class="c-mod hide-sm"><div class="ell">${i.models.length?i.models.slice(0,3).map(m=>`<span class="tag">${esc(m)}</span>`).join(' ')+(i.models.length>3?` <span class="muted">+${i.models.length-3}</span>`:''):'<span class="muted">none loaded</span>'}</div></td>
-        <td class="c-act"><div class="ell">${act}</div></td>
-        <td class="c-seen r num">${w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>'}</td>
-        <td class="c-addr hide-sm mono"><div class="ell">${esc(addr)||'—'}</div></td></tr>`);
+        <td class="c-name ind" data-label="Name"><div class="wcell">${statusDot(S.key)}<div class="ell"><b>${enrolledDevice(w)?deviceLink(enrolledDevice(w)):esc(w.name)}</b><span class="sub">${label}</span></div></div></td>
+        <td class="c-st" data-label="State">${workerStatusCell(w)}</td>
+        <td class="c-gpu hide-sm" data-label="GPU"><span class="gpu-chip" title="${esc(i.gpu)}">${esc(i.gpu)}</span></td>
+        <td class="c-vram" data-label="VRAM">${i.used!=null?vbar(i.used,i.tot):`<div class="ib"><span class="vram-chip num">${i.tot!=null?i.tot+' GB':'—'}</span></div>`}</td>
+        <td class="c-util r num" data-label="Usage / success"><span class="ml">util </span>${usageBar('gpu_util',i.util)}${workerGpus(w).map(g=>hostSuccess(w,g)).join('')||successCell({})}</td>
+        <td class="c-mod" data-label="Models / tests">${modelChip(w)}${hostTested(w)}</td>
+        <td class="c-act" data-label="Activity"><div class="ell">${act}</div></td>
+        <td class="c-seen r num" data-label="Last seen">${w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>'}</td>
+        <td class="c-addr hide-sm mono" data-label="Address"><div class="ell">${esc(addr)||'—'}</div></td></tr>`);
     });
   });
   setHTML($('#nt tbody'),rows.join('')||'<tr data-k="none"><td colspan="9" class="empty">No servers match.</td></tr>');
   document.querySelectorAll('#nt th.sortable').forEach(th=>{th.classList.toggle('sorted',th.dataset.k===NSORT.k);th.classList.toggle('asc',th.dataset.k===NSORT.k&&NSORT.asc)});
 }
-$('#nt tbody').addEventListener('click',e=>{const b=e.target.closest('button.caret');if(!b)return;const k=b.dataset.s;COLL.has(k)?COLL.delete(k):COLL.add(k);try{localStorage.setItem('fleet.collapsed',JSON.stringify([...COLL]))}catch(_){}renderNodes()});
-document.querySelectorAll('#nt th.sortable').forEach(th=>th.onclick=()=>{const k=th.dataset.k;NSORT=NSORT.k===k?{k,asc:!NSORT.asc}:{k,asc:k==='name'||k==='state'};renderNodes()});
+function toggleServerRow(row){const k=row.dataset.k;COLL.has(k)?COLL.delete(k):COLL.add(k);try{localStorage.setItem('fleet.collapsed',JSON.stringify([...COLL]))}catch(_){}renderNodes();[...document.querySelectorAll('#nt .srow')].find(r=>r.dataset.k===k)?.focus({preventScroll:true})}
+$('#nt tbody').addEventListener('click',e=>{if(e.target.closest('button,a,input,select,textarea,[role=menu]'))return;const row=e.target.closest('.srow');if(row)toggleServerRow(row)});
+$('#nt tbody').addEventListener('keydown',e=>{if(e.target.matches('.srow')&&(e.key==='Enter'||e.key===' ')){e.preventDefault();toggleServerRow(e.target)}});
+document.querySelectorAll('#nt th.sortable').forEach(th=>{th.classList.remove('sortable');if(th.dataset.k==='util'){th.setAttribute('aria-sort','descending');th.title='Always sorted by measured GPU utilization, highest first; unknown last'}});
 
-/* ---------- catalog & smoke test (renders only on user action) ---------- */
+/* ---------- catalog (renders only on user action) ---------- */
 let CAT=null;
 async function loadCatalog(){
   try{CAT=await (await fetch('/gpu/models')).json()}catch(e){return}
@@ -1151,21 +1389,412 @@ async function loadCatalog(){
 function renderCatalog(){
   if(!CAT)return;const q=$('#csearch').value.toLowerCase(),hf=$('#chost').value,rows=[];
   (CAT.hosts||[]).forEach(h=>(h.models||[]).forEach(m=>{if((!hf||h.name===hf)&&(!q||m.name.toLowerCase().includes(q)))rows.push({h,m})}));
-  $('#ct tbody').innerHTML=rows.map(({h,m},i)=>`<tr><td><span class="tag">${esc(h.name)}</span></td><td><b>${esc(m.name)}</b></td>
+  $('#ct tbody').innerHTML=rows.map(({h,m},i)=>`<tr><td><span class="tag">${esc(h.name)}</span></td><td><b>${modelBadge(m.name)}</b></td>
     <td class="hide-sm muted">${esc(m.params||'?')} · ${esc(m.quant||'?')} · ${esc(m.family||'')}</td><td class="r num">${m.size_gb} GB</td>
-    <td class="r"><button class="btn ghost" data-i="${i}">Test</button></td></tr><tr class="hide" id="cr-${i}"><td colspan="5"><div class="mres"></div></td></tr>`).join('')||'<tr><td colspan="5" class="empty">No models.</td></tr>';
-  $('#ct tbody').querySelectorAll('button[data-i]').forEach(b=>b.onclick=()=>testModel(rows[+b.dataset.i],b,+b.dataset.i));
+</tr>`).join('')||'<tr><td colspan="5" class="empty">No models.</td></tr>';
 }
-async function testModel({h,m},btn,i){
-  const row=$('#cr-'+i),box=row.querySelector('.mres');row.classList.remove('hide');
-  btn.disabled=true;btn.textContent='…';box.className='mres';box.textContent='running '+m.name+' on '+h.name+'…';
-  try{const j=await (await fetch('/gpu/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({host:h.url,model:m.name,prompt:$('#cprompt').value||'Reply with exactly: OK'})})).json();
-    const lat=j.latency_ms!=null?fmtMs(j.latency_ms):'—';
-    btn.textContent=j.ok?'OK '+lat:'Failed';btn.className='btn '+(j.ok?'ok':'err');
-    box.className='mres '+(j.ok?'ok':'err');box.textContent=(j.ok?j.reply||'(empty reply)':j.error||'error')+'\n— '+lat;
-  }catch(e){btn.textContent='Failed';btn.className='btn err';box.className='mres err';box.textContent=String(e)}
-  finally{btn.disabled=false}
+let DEV={devices:[],controllers:[]};
+const stateLabels={gizmo_available:'Gizmo available',installer_ok:'installer OK',heartbeat_online:'heartbeat online',inference_ready:'inference ready',user_active:'user active'};
+function shortGpuName(n){return String(n||'GPU').replace(/\((?:TM|R)\)/gi,'').replace(/\b(?:NVIDIA|GeForce|AMD|Radeon|Laptop GPU|Laptop|Mobile|Graphics)\b/gi,'').replace(/\s+/g,' ').trim()||'GPU'}
+function gpuLabel(n){return `<span class="gpu-name" title="${esc(n||'GPU not collected')}">${esc(shortGpuName(n))}</span>`}
+function stateText(d){return Object.entries(stateLabels).map(([k,v])=>v+': '+(d.states[k]===true?'yes':d.states[k]===false?'no':'unknown')).join(' · ')}
+function stateIcons(d){return Object.entries(stateLabels).map(([k,v])=>{
+  const value=d.states?.[k],txt=v+': '+(value===true?'yes':value===false?'no':'unknown');
+  const color=value==null?'muted':k==='user_active'?(value?'warn':'good'):(value?'good':'bad');
+  const symbol={gizmo_available:'G',installer_ok:'I',heartbeat_online:'H',inference_ready:'▶',user_active:'U'}[k];
+  return `<span class="state-ico ${color}" role="img" title="${esc(txt)}" aria-label="${esc(txt)}">${symbol}</span>`;
+}).join('')}
+function stateCell(key,detail,labelOverride){
+  const names={available:'Available',user:'User active',busy:'Busy',offline:'Offline',circuit:'Error',demoted:'Demoted',pending:'Not collected',ok:'Passed',error:'Failed',idle:'Not tested',skipped:'Skipped',running:'Running',queued:'Queued'};
+  const label=labelOverride||names[key]||key,color=['available','ok'].includes(key)?'good':['user','busy','running','queued'].includes(key)?'warn':['offline','circuit','error','demoted'].includes(key)?'bad':'muted';
+  const symbol={available:'✓',ok:'✓',user:'◒',busy:'◷',running:'◷',queued:'⋯',offline:'○',circuit:'!',error:'!',demoted:'↓',pending:'?',idle:'—',skipped:'↷'}[key]||'●';
+  const text=label+(detail?' · '+detail:'');
+  return `<button type="button" class="state-ico status-trigger ${color}" data-status-detail="${esc(text)}" aria-label="${esc(text)}" aria-expanded="false" aria-controls="status-popover" title="${esc(text)}">${symbol}</button>`;
 }
+function workerStatusCell(h){
+  const state=workerState(h),device=enrolledDevice(h),reason=reasonOf(h,Date.now()/1000),states=device?.states||{};
+  const heartbeat=states.heartbeat_online??h.online,ready=states.inference_ready??h.inference_ready;
+  const detail=[reason?.txt,'Heartbeat: '+(heartbeat===true?'online':heartbeat===false?'offline':'unknown'),'Inference: '+(ready===true?'ready':ready===false?'not ready':'unknown')].filter(Boolean).join(' · ');
+  return stateCell(state.key==='available'&&ready!==true?'pending':state.key,detail,state.txt);
+}
+const statusPopover=document.createElement('div');statusPopover.id='status-popover';statusPopover.setAttribute('popover','manual');statusPopover.setAttribute('role','tooltip');document.body.append(statusPopover);
+let statusAnchor=null,statusPinned=false;
+function closeStatusPopover(){if(statusPopover.matches(':popover-open'))statusPopover.hidePopover();statusAnchor?.setAttribute('aria-expanded','false');statusAnchor?.removeAttribute('aria-describedby');statusAnchor=null;statusPinned=false}
+function openStatusPopover(button,pinned=false){
+  closeStatusPopover();statusAnchor=button;statusPinned=pinned;statusPopover.textContent=button.dataset.statusDetail;button.setAttribute('aria-expanded','true');button.setAttribute('aria-describedby','status-popover');statusPopover.showPopover();
+  const rect=button.getBoundingClientRect(),box=statusPopover.getBoundingClientRect();statusPopover.style.left=Math.max(8,Math.min(rect.left,innerWidth-box.width-8))+'px';statusPopover.style.top=Math.max(8,Math.min(rect.bottom+8,innerHeight-box.height-8))+'px';
+}
+document.addEventListener('pointerover',event=>{const button=event.target.closest('.status-trigger');if(button&&!statusPinned&&button!==statusAnchor)openStatusPopover(button)});
+statusPopover.addEventListener('pointerleave',()=>{if(!statusPinned)closeStatusPopover()});
+document.addEventListener('pointerout',event=>{if(!statusPinned&&event.target.closest('.status-trigger')&&!statusPopover.contains(event.relatedTarget)&&!statusAnchor?.contains(event.relatedTarget))closeStatusPopover()});
+document.addEventListener('focusin',event=>{const button=event.target.closest('.status-trigger');if(button&&!statusPinned)openStatusPopover(button)});
+document.addEventListener('focusout',event=>{if(!statusPinned&&event.target.closest('.status-trigger'))closeStatusPopover()});
+document.addEventListener('click',event=>{const button=event.target.closest('.status-trigger');if(button){const closing=statusPinned&&statusAnchor===button;if(closing)closeStatusPopover();else openStatusPopover(button,true)}else if(!statusPopover.contains(event.target))closeStatusPopover()});
+document.addEventListener('keydown',event=>{if(event.key==='Escape')closeStatusPopover()});
+window.addEventListener('scroll',closeStatusPopover,true);window.addEventListener('resize',closeStatusPopover);
+function stateLegend(){return '<div class="state-legend"><span>G Gizmo · I installer · H heartbeat · ▶ inference · U user</span><span class="good">● online / ready</span><span class="warn">● busy / reserved</span><span class="bad">● offline / error</span><span class="muted">● unknown</span></div>'}
+function deviceState(d){const s=d.states||{};return s.user_active===true?'user':d.inflight>0?'busy':s.heartbeat_online===false?'offline':s.inference_ready===false?'circuit':s.inference_ready===true?'available':'pending'}
+function deviceLink(d,label){return `<a href="#device/${encodeURIComponent(d.id)}">${esc(label||d.name||d.id)}</a>`}
+function gpuLink(d,g){return `<a href="#gpu/${encodeURIComponent(d.id)}/${g.index==null?'unknown':encodeURIComponent(g.index)}">GPU ${g.index??'—'} · ${gpuLabel(g.name)}</a>`}
+function successCell(g){
+  const o=g.outcomes,rate=o?.samples>0&&Number.isFinite(o.success_rate)?o.success_rate:null;
+  const level=rate===null?'n':rate>=95?'g':rate>=80?'a':'r';
+  return `<span class="gpu-success"><span class="sr ${level}" title="Success rate">${rate===null?'no data':rate+'%'}</span> <span class="muted">(${o?.samples??0} samples · ${esc(o?.window||'24h')})</span></span>`;
+}
+function lastTested(d){return `<span class="last-tested muted">Last tested: ${Number.isFinite(d.last_tested_at)?AGO(d.last_tested_at):'no data'}</span>`}
+function statusDot(state){return `<i class="status-dot ${esc(state)}" role="img" aria-label="${esc(state)}" title="${esc(state)}"></i>`}
+function usageBar(metric,value,total=null){
+  const known=Number.isFinite(value)&&(total===null||Number.isFinite(total)&&total>0);
+  const pct=known?(total===null?value:100*value/total):null;
+  const level=pct===null?'none':pct>85?'crit':pct>=60?'warn':'ok';
+  const label={gpu_util:'GPU',vram:'VRAM',cpu:'CPU',ram:'RAM'}[metric];
+  const amount=x=>x>=1024?(x/1024).toFixed(1)+' GB':Math.round(x)+' MB';
+  const text=known?(total===null?value.toFixed(0)+'%':amount(value)+' / '+amount(total)):'telemetry missing';
+  return `<div class="usage-bar" data-metric="${metric}" data-level="${level}"><span>${label}: ${text}</span><i style="width:${pct===null?0:Math.max(0,Math.min(100,pct))}%"></i></div>`;
+}
+function deviceCard(d){
+  const val=(v,unit)=>v==null?'not collected':esc(v)+' '+unit;
+  return `<article class="card device-card" data-k="${esc(d.id)}"><div class="device-heading">${statusDot(deviceState(d))}<b>${deviceLink(d)}</b><span class="muted">${esc(d.site||'—')} · ${esc(d.kind)}</span></div>
+    <div class="device-states">${stateIcons(d)}${d.inflight>0?'<span class="state-ico warn" role="img" title="busy" aria-label="busy">↻</span>':''}</div><p class="muted">Heartbeat: ${d.states?.heartbeat_online===true?'online':d.states?.heartbeat_online===false?'offline':'unknown'} · Inference: ${d.states?.inference_ready===true?'ready':d.states?.inference_ready===false?'not ready':'unknown'}</p>
+    ${(d.gpus||[]).map(g=>`<div class="gpu"><div class="gpu-chip">${gpuLink(d,g)}</div><div>${successCell(g)}</div>${usageBar('gpu_util',g.gpu_util_pct)}<span class="vram-chip">VRAM ${val(g.vram_used_mb,'MB')} / ${val(g.vram_total_mb,'MB')}</span><div class="gpu-readings">Temp ${val(g.gpu_temp_c,'°C')}</div></div>`).join('')||'<div class="empty">GPU inventory not collected</div>'}
+    <footer class="device-footer"><a class="models-chip" href="#device/${encodeURIComponent(d.id)}">${d.models_collected===false?'models not collected':(d.models||[]).length+' models'}</a><span>${val(d.tokens_per_s,'tok/s')}</span></footer>
+    ${lastTested(d)}</article>`;
+}
+function renderDeviceGrid(el,devices){setHTML(el,stateLegend()+devices.map(deviceCard).join('')+(devices.length?'':'<div class="empty">No device inventory available.</div>'))}
+async function refreshDevices(){
+  try{const r=await fetch('/gpu/devices',{cache:'no-store'});if(!r.ok)throw Error('Device inventory unavailable');DEV=await r.json();if(tab==='overview')renderHosts();if(tab==='nodes')renderNodes()}
+  catch(e){setText($('#hostsnote'),'Device inventory unavailable');setText($('#nnote'),'Device inventory unavailable')}
+}
+function eventDeviceLinks(e,host){
+  let trace={};try{trace=JSON.parse(e.why||'{}')}catch(_){}
+  const identity=trace.actual?.device||trace.selected?.device;
+  const d=DEV.devices.find(d=>identity?d.id===identity:d.host_label===host);
+  if(!d)return esc(host||'—');
+  const gpu=trace.actual?.gpu;
+  return deviceLink(d)+(gpu!=null?` · <a href="#gpu/${encodeURIComponent(d.id)}/${encodeURIComponent(gpu)}">GPU ${esc(gpu)}</a>`:(d.gpus||[]).map(g=>' · '+gpuLink(d,g)).join(''));
+}
+let TEST_PRESETS=[{id:'ping',label:'Quick ping',prompt:'Reply with OK'}],TEST_RESULTS=new Map(),TEST_PENDING=new Set(),TEST_BUSY=false,TEST_STOP=false;
+const testKey=(device,model)=>JSON.stringify([device,model]);
+function testRunMeta(result,meta={}){
+  const stamp=value=>Number.isFinite(value)?value*1000:typeof value==='string'&&Number.isFinite(Date.parse(value))?Date.parse(value):null;
+  const finished=stamp(result.finished_at_iso??result.finished_at??result.finished);
+  const started=stamp(result.started_at_iso??result.started_at??result.started);
+  return {id:meta.id??result._uiRun?.id??result.batch_id??null,started:meta.started??result._uiRun?.started??started??(finished!==null&&Number.isFinite(result.elapsed_ms)?finished-result.elapsed_ms:finished)};
+}
+const TEST_DEFERRED=new Map();
+function testResultCanReplace(current,result,next){
+  if(!current)return true;
+  const previous=testRunMeta(current),same=next.id&&previous.id&&next.id===previous.id;
+  const rank=value=>value.queued?0:value.running||value.pending?1:2;
+  if(same)return rank(result)>=rank(current);
+  if(previous.started!==null)return next.started!==null&&next.started>previous.started;
+  return next.started!==null;
+}
+function mergeTestResult(key,result,meta={}){
+  const next=testRunMeta(result,meta),candidate={...result,_uiRun:next};
+  if(TEST_PENDING.has(key)){
+    if(testResultCanReplace(TEST_DEFERRED.get(key),candidate,next))TEST_DEFERRED.set(key,candidate);
+    return false;
+  }
+  if(!testResultCanReplace(TEST_RESULTS.get(key),candidate,next))return false;
+  TEST_RESULTS.set(key,candidate);return true;
+}
+function testPairs(){return DEV.devices.filter(d=>d.kind!=='controller'&&($('#t-controller-filter').value==='*'||(d.controller?.id||'')===$('#t-controller-filter').value)).flatMap(d=>(d.models||[]).map(m=>({d,m})))}
+function testAction(d,m){const r=TEST_RESULTS.get(testKey(d.id,m.name));return `<button role="menuitem" class="btn t-test" ${TEST_PENDING.has(testKey(d.id,m.name))||r?.running||r?.queued?'disabled':''}>Test</button>`}
+function testPresentation(r){
+  if(!r)return {state:'idle',label:'Not tested',reason:'Run a test to check this model on this device.'};
+  if(r.queued)return {state:'queued',label:'Queued',reason:'Waiting for an execution slot.'};
+  if(r.running)return {state:'running',label:'Running',reason:r.pending?'Waiting for the server result.':'Test in progress.'};
+  const skipped=['skipped','cancelled','interrupted'].includes(r.status)||['cancelled','interrupted'].includes(r.error?.code);
+  const reason=typeof r.error==='string'?r.error:r.error?.message||r.error?.code;
+  if(skipped)return {state:'skipped',label:'Skipped',reason:reason||'This test did not complete.'};
+  if(r.ok)return {state:'ok',label:'Passed',reason:r.operation==='embed'?'Embedding request completed.':'Model request completed.'};
+  return {state:'error',label:'Failed',reason:reason||'The server did not provide an error reason. Open details for the recorded response.'};
+}
+function testEmbeddingDetails(r){
+  if(r?.operation!=='embed')return '';
+  const e=r.embedding||{},s=e.similarities||{};
+  const fields=[['Dimensions',e.dimensions],['Embedding count',e.count],['Related similarity',s.related],['Unrelated A similarity',s.unrelated_a],['Unrelated B similarity',s.unrelated_b]];
+  return '<div class="test-embedding"><h4>Embedding result</h4><dl>'+fields.filter(([,v])=>Number.isFinite(v)).map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(k.includes('similarity')?v.toFixed(4):v)+'</dd>').join('')+'</dl><p class="muted">Similarity scores are reported measurements, not a quality verdict.</p></div>';
+}
+function renderTests(){
+  $('#t-table tbody').innerHTML=prepareRows(testPairs().map(({d,m})=>{
+    const r=TEST_RESULTS.get(testKey(d.id,m.name)),view=testPresentation(r),state=view.state;
+    const finished=r?.finished_at_iso||(Number.isFinite(r?.finished_at)?new Date(r.finished_at*1000).toISOString():null);
+    const detail=r?JSON.stringify({selected:{...r.selected,gpu:d.gpus,digest:m.digest},actual:r.actual,operation:r.operation,model:r.model,digest:r.digest,confirmation:r.actual?.confirmation,finished_at_iso:finished,elapsed_ms:r.elapsed_ms,ttft_ms:r.operation==='embed'?undefined:r.ttft_ms,embedding:r.embedding,error:r.error},null,2)+'\n\n'+(r.response||''):'No test has been run for this device and model.';
+    return `<tr class="t-row" data-device="${esc(d.id)}" data-model-row="${esc(m.name)}" data-status="${state}" tabindex="0" aria-expanded="false">
+      <td data-label="Device">${statusDot(deviceState(d))} ${deviceLink(d)}</td><td data-label="GPU">${(d.gpus||[]).map(g=>gpuLabel(g.name)).join(' ')||'not collected'}</td><td data-label="Model">${modelBadge(m.name)}</td>
+      <td data-label="Result">${stateCell(state,view.reason+(finished&&!Number.isNaN(Date.parse(finished))?' · Finished: '+new Date(finished).toLocaleString():''),view.label)}</td>
+      <td data-label="Latency">${Number.isFinite(r?.elapsed_ms)?esc(r.elapsed_ms)+' ms':'—'}</td><td data-label="Generation speed">${r?.operation==='embed'?'<span class="muted">Embedding</span>':Number.isFinite(r?.tokens_per_s)?r.tokens_per_s.toFixed(1)+' tok/s':'—'}</td>
+      <td>${testAction(d,m)}</td></tr><tr class="t-detail hide"><td colspan="7"><div class="test-result-detail"><h4>${esc(view.label)}</h4><p>${esc(view.reason)}</p>${testEmbeddingDetails(r)}<details><summary>Technical details</summary><pre>${esc(detail)}</pre></details></div></td></tr>`;
+  }).join(''));
+}
+async function loadDevices(){
+  await refreshDevices();
+  const c=$('#t-controller-filter'),old=c.value;
+  c.innerHTML='<option value="*">All devices</option><option value="">Home servers</option>'+DEV.controllers.map(c=>`<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');
+  if([...c.options].some(o=>o.value===old))c.value=old;
+  try{const r=await fetch('/gpu/tests/latest');if(r.ok)for(const x of (await r.json()).results)mergeTestResult(testKey(x.selected.device,x.model),x)}catch(_){}
+  try{const r=await fetch('/gpu/test/presets');if(r.ok)TEST_PRESETS=(await r.json()).presets}catch(_){}
+  const p=$('#t-preset'),selected=p.value;
+  p.innerHTML=TEST_PRESETS.map(x=>`<option value="${esc(x.id)}">${esc(x.label)}</option>`).join('')+'<option value="custom">Custom</option>';
+  if([...p.options].some(o=>o.value===selected))p.value=selected;
+  renderTests();
+}
+$('#t-preset').onchange=()=>$('#t-prompt').classList.toggle('hide',$('#t-preset').value!=='custom');
+$('#t-controller-filter').onchange=renderTests;
+async function runTestPair({d,m},batchId){
+  const key=testKey(d.id,m.name);if(TEST_PENDING.has(key))return;TEST_PENDING.add(key);const execution={id:batchId||'manual-'+Date.now()+'-'+Math.random().toString(36).slice(2),started:Date.now()};TEST_RESULTS.set(key,{running:true,pending:true,_uiRun:execution});$('#t-single-status').textContent=d.name||d.id;$('#t-single-status').append(' · '+m.name+' · waiting for server result');renderTests();
+  const preset=$('#t-preset').value;
+  const body={batch_id:batchId,device:d.id,controller:d.controller?.id||null,model:m.name,timeout_s:120,manual:true,...(preset==='custom'?{prompt:$('#t-prompt').value}:{preset})};
+  const started=performance.now(),abort=new AbortController(),timer=setTimeout(()=>abort.abort(),125000);
+  try{const r=await fetch('/gpu/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:abort.signal});const j=await r.json();if(!r.ok){const error=typeof j.error==='object'?j.error:{code:'http_'+r.status,message:typeof j.error==='string'?j.error:'Test request returned HTTP '+r.status};TEST_RESULTS.set(key,{...j,ok:false,error,finished_at_iso:new Date().toISOString(),elapsed_ms:Math.round(performance.now()-started)})}else TEST_RESULTS.set(key,j)}
+  catch(e){TEST_RESULTS.set(key,{ok:false,selected:{device:d.id,controller:d.controller?.id||null},model:m.name,finished_at_iso:new Date().toISOString(),elapsed_ms:Math.round(performance.now()-started),error:{code:e.name==='AbortError'?'timeout':'request_failed',message:e.name==='AbortError'?'The browser stopped waiting for the test response. The server may still be running it.':String(e)}})}
+  finally{clearTimeout(timer);const completed=TEST_RESULTS.get(key);TEST_RESULTS.set(key,{...completed,_uiRun:execution});TEST_PENDING.delete(key);const deferred=TEST_DEFERRED.get(key);TEST_DEFERRED.delete(key);if(deferred)mergeTestResult(key,deferred);const result=TEST_RESULTS.get(key);$('#t-single-status').textContent=(d.name||d.id)+' · '+m.name+' · '+(result?.ok?'passed':result?.error?.message||'failed');renderTests()}
+}
+// Reusable progress view: all execution and queues are owned by the API.
+function testProgressSegments(rows){
+  const order=[['ok','Passed'],['interrupted','Interrupted'],['cancelled','Cancelled'],['skipped','Skipped'],['running','Running'],['queued','Queued'],['unknown','Unknown'],['failed','Failed']];
+  const counts=Object.fromEntries(order.map(([key])=>[key,0]));
+  for(const row of rows)counts[Object.hasOwn(counts,row.status)?row.status:'unknown']++;
+  const summary=order.filter(([key])=>counts[key]).map(([key,label])=>counts[key]+' '+label.toLowerCase()).join(' · ')||'No tests';
+  return `<div class="test-segments" role="img" aria-label="${esc(summary)}">${order.filter(([key])=>counts[key]).map(([key,label])=>`<span class="segment-${key}" style="width:${counts[key]/rows.length*100}%" title="${counts[key]} ${label.toLowerCase()}"></span>`).join('')}</div><div class="test-segment-legend">${order.filter(([key])=>counts[key]).map(([key,label])=>`<span><i class="segment-${key}" aria-hidden="true"></i>${counts[key]} ${label.toLowerCase()}</span>`).join('')||'<span>No tests</span>'}</div>`;
+}
+function testProgressDevice(row,index){
+  const controller=row.controller?.id||row.controller||row.body?.controller||'';
+  const device=row.device||row.body?.device;
+  return {key:device?JSON.stringify([controller,device]):'unidentified-'+index,label:device||'Device not reported',controller};
+}
+const TestProgress={state:null,minimized:false,timer:null,
+  render(state){
+    this.state=state;const rows=state.rows,done=rows.filter(r=>['ok','failed','interrupted','cancelled','skipped'].includes(r.status)).length;
+    TEST_BUSY=state.status==='running';$('#t-run-all').disabled=TEST_BUSY;$('#t-stop').disabled=!TEST_BUSY||!!state.stop_requested;$('#t-modal-stop').disabled=!TEST_BUSY||!!state.stop_requested;
+    const text=`${done} of ${rows.length} completed · ${Math.floor(((state.finished||Date.now()/1000)-state.started))}s · ${state.stop_requested&&state.status==='running'?'stopping — waiting for running tests':state.status}`;
+    $('#t-progress').textContent=text;$('#t-modal-count').textContent=text;$('#t-pill').textContent=text;
+    $('#t-modal-progress').innerHTML=testProgressSegments(rows);
+    const lanes=new Map();rows.forEach((row,index)=>{const target=testProgressDevice(row,index);if(!lanes.has(target.key))lanes.set(target.key,{...target,rows:[]});lanes.get(target.key).rows.push(row)});
+    $('#t-lanes').innerHTML=[...lanes.values()].map(lane=>{const current=lane.rows.filter(r=>r.status==='running');return `<div class="t-lane" data-device="${esc(lane.label)}"><b>${esc(lane.label)}</b> ${current.length?'<span class="t-spinner" aria-label="Running"></span>':''}${lane.controller?`<div class="muted">Controller: ${esc(lane.controller)}</div>`:''}<p>${current.length?current.map(r=>modelBadge(r.model)).join(' '):'No test running'}</p>${testProgressSegments(lane.rows)}</div>`}).join('');
+    for(const row of rows){
+      const key=testKey(row.device,row.model),meta={id:state.batch_id,started:Number.isFinite(state.started)?state.started*1000:null};
+      if(row.result)mergeTestResult(key,row.result,meta);
+      else if(['running','queued'].includes(row.status))mergeTestResult(key,{running:row.status==='running',queued:row.status==='queued'},meta);
+      else if(['cancelled','interrupted'].includes(row.status))mergeTestResult(key,{ok:false,status:'skipped',finished_at:state.finished,error:{code:row.status,message:'Test '+row.status}},meta);
+    }
+    renderTests();if(!this.minimized&&!$('#t-modal').open)$('#t-modal').showModal();$('#t-pill').classList.toggle('hide',!this.minimized);
+  },
+  async attach(state){this.render(state);clearTimeout(this.timer);if(state.status==='running')this.timer=setTimeout(async()=>{try{const r=await fetch('/gpu/test/batches/'+encodeURIComponent(state.batch_id));if(r.ok)await this.attach(await r.json())}catch(_){this.attach(state)}},1000)},
+  async stop(){if(this.state){const r=await fetch('/gpu/test/batches/'+encodeURIComponent(this.state.batch_id)+'/stop',{method:'POST'});if(r.ok)await this.attach(await r.json())}},
+  minimize(){this.minimized=true;$('#t-modal').close();$('#t-pill').classList.remove('hide')}
+};
+$('#t-modal-min').onclick=()=>TestProgress.minimize();$('#t-modal').oncancel=e=>{e.preventDefault();TestProgress.minimize()};
+$('#t-pill').onclick=()=>{TestProgress.minimized=false;TestProgress.render(TestProgress.state)};
+$('#t-modal-stop').onclick=()=>TestProgress.stop();
+async function runTestRows(rows,single=false){
+  if(!rows.length)return;
+  if(single){await runTestPair(rows[0]);return}
+  if(TEST_BUSY)return;
+  TEST_BUSY=true;$('#t-run-all').disabled=true;
+  try{
+    const preset=$('#t-preset').value,body={source:'test_all',targets:rows.map(({d,m})=>({device:d.id,model:m.name})),manual:true,timeout_s:120,...(preset==='custom'?{prompt:$('#t-prompt').value}:{preset})};
+    const response=await fetch('/gpu/test/batches',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const state=await response.json();if(!response.ok)throw Error(state.error||'Could not start batch');TestProgress.minimized=false;await TestProgress.attach(state);
+  }catch(e){TEST_BUSY=false;$('#t-progress').textContent=String(e)}finally{$('#t-run-all').disabled=TEST_BUSY}
+}
+$('#t-run-all').onclick=()=>runTestRows(testPairs());
+$('#t-stop').onclick=()=>TestProgress.stop();
+async function reattachTests(){try{const r=await fetch('/gpu/test/batches/active');if(r.ok){const state=(await r.json()).batches[0];if(state)await TestProgress.attach(state)}}catch(_){}}
+reattachTests();
+$('#t-table').onclick=e=>{
+  const row=e.target.closest('.t-row');if(!row||e.target.closest('a,.row-menu,.status-trigger'))return;
+  if(e.target.closest('.t-test')){const pair=testPairs().find(({d,m})=>d.id===row.dataset.device&&m.name===row.dataset.modelRow);if(pair)runTestRows([pair],true);return}
+  const detail=row.nextElementSibling;detail.classList.toggle('hide');row.setAttribute('aria-expanded',String(!detail.classList.contains('hide')));
+};
+$('#t-table').onkeydown=e=>{if((e.key==='Enter'||e.key===' ')&&e.target.matches('.t-row')){e.preventDefault();e.target.click()}};
+const detailMetrics={requests:'Requests / usage',errors:'Errors',success_rate:'Success rate',gpu_temp_c:'GPU temperature',gpu_util_pct:'GPU utilization',vram_used_mb:'VRAM used',tokens_per_s:'Generation speed',cpu_pct:'CPU utilization',ram_used_mb:'RAM used',ram_total_mb:'RAM total',vram_total_mb:'VRAM total'};
+function detailChart(key,s,h,label=''){
+  const title=(label?label+' · ':'')+detailMetrics[key],unit=s?.unit||'—';
+  const start=Date.parse(h.since),end=Date.parse(h.until);
+  const points=(s?.points||[]).filter(p=>Number.isFinite(Date.parse(p[0]))&&Number.isFinite(p[1])&&Date.parse(p[0])>=start&&Date.parse(p[0])<=end).sort((a,b)=>Date.parse(a[0])-Date.parse(b[0]));
+  let content='<div class="detail-empty">'+(s?.collected?'No data in this time range':'Not collected')+'</div>';
+  if(points.length){
+    const values=points.map(p=>p[1]),lo=Math.min(0,...values),hi=unit==='%'?Math.max(100,...values):Math.max(1,...values),span=hi-lo||1;
+    const format=v=>Number(v).toLocaleString(undefined,{maximumFractionDigits:1});
+    const time=v=>new Date(v).toLocaleTimeString(undefined,{hour:'2-digit',minute:'2-digit'});
+    const xy=points.map(p=>[48+((Date.parse(p[0])-start)/(end-start||1))*480,140-((p[1]-lo)/span)*112]);
+    const gap=['gpu_temp_c','gpu_util_pct','vram_used_mb'].includes(key)?20000:(h.bucket_s||60)*1500;
+    const lines=xy.slice(1).map((p,i)=>Date.parse(points[i+1][0])-Date.parse(points[i][0])<=gap?`<line class="chart-line" x1="${xy[i][0]}" y1="${xy[i][1]}" x2="${p[0]}" y2="${p[1]}" stroke="var(--cyan)" stroke-width="2.5"/>`:'').join('');
+    content=`<div class="chart-value">${esc(format(points.at(-1)[1]))}<small> ${esc(unit)}</small><span class="muted" style="font-size:12px;font-weight:400"> latest</span></div>
+      <svg class="detail-plot" viewBox="0 0 560 180" role="img" aria-label="${esc(title+' · '+h.range+' · '+unit+' · '+points.length+' samples; gaps are not filled')}">
+      ${[0,.5,1].map(t=>`<path class="chart-grid" d="M48 ${140-t*112}H530" fill="none" stroke="var(--line)"/><text x="4" y="${144-t*112}">${esc(format(lo+t*span))}</text>`).join('')}
+      ${lines}${xy.map((p,i)=>`<circle class="chart-point" cx="${p[0]}" cy="${p[1]}" r="${points.length===1?4:2}" fill="var(--cyan)"><title>${esc(new Date(points[i][0]).toLocaleString()+' · '+points[i][1]+' '+unit)}</title></circle>`).join('')}
+      <text x="48" y="166">${esc(time(start))}</text><text x="530" y="166" text-anchor="end">${esc(time(end))}</text></svg>
+      <div class="chart-foot muted"><span>${points.length} measured samples</span><span>Latest ${esc(new Date(points.at(-1)[0]).toLocaleString())} · local time</span></div>`;
+  }
+  return `<article class="card detail-chart"><h3>${esc(title)}</h3><div class="chart-meta muted">${esc(unit)} · ${esc(h.range)}</div>${content}</article>`;
+}
+let WORKLOADS=null,WORKLOADS_LOADING=false;
+function renderWorkloads(data,error=false){
+  const box=$('#work-lanes');
+  if(error||!data?.collected||!Array.isArray(data.items)){
+    $('#work-count').textContent=error?'Queue feed unavailable':'Queue inventory unavailable';
+    $('#work-note').textContent='A current request inventory could not be retrieved.';
+    setHTML(box,'<div class="work-empty">Individual queue items are unavailable. Aggregate routing counters do not identify requests.</div>');return;
+  }
+  WORKLOADS=data;
+  const items=data.items.filter(x=>['queued','running'].includes(x.status));
+  const running=items.filter(x=>x.status==='running').length,queued=items.length-running;
+  $('#work-count').textContent=running+' running · '+queued+' queued';
+  $('#work-note').textContent=(data.complete===true?'All reported items shown. ':'Partial inventory — diagnostic batches only; single tests and normal inference are not listed. ')+(Number.isFinite(data.observed_at)?'Snapshot '+new Date(data.observed_at*1000).toLocaleTimeString()+'. ':'')+'Open or hover over an item for details.';
+  if(!items.length){setHTML(box,'<div class="work-empty">No queued or running requests reported in this snapshot.</div>');return}
+  const groups=new Map();for(const item of items){const key=item.resource_key||'unassigned';if(!groups.has(key))groups.set(key,[]);groups.get(key).push(item)}
+  const opened=new Set([...box.querySelectorAll('details[open]')].map(x=>x.dataset.k));
+  const age=(item)=>{const stamp=item.status==='running'?item.started_at:item.enqueued_at;return Number.isFinite(stamp)&&Number.isFinite(data.observed_at)?Math.max(0,Math.floor(data.observed_at-stamp))+'s '+(item.status==='running'?'elapsed':'waiting'):'time not reported'};
+  const itemHTML=item=>{const fields=[['Request',item.id],['Device',item.device_label||item.device],['GPU',item.gpu_label??item.gpu_index],['Model',item.model],['State',item.status],['Wait reason',item.wait_reason],['Queued at',Number.isFinite(item.enqueued_at)?new Date(item.enqueued_at*1000).toLocaleString():null],['Started at',Number.isFinite(item.started_at)?new Date(item.started_at*1000).toLocaleString():null]];return `<details class="work-item" data-k="${esc(item.id)}" data-status="${esc(item.status)}" ${opened.has(String(item.id))?'open':''}><summary><span>${modelBadge(item.model||'Model not reported')}</span><span class="work-age">${esc(age(item))}</span></summary><div class="work-detail"><dl>${fields.filter(([,v])=>v!=null&&v!=='').map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('')}</dl></div></details>`};
+  setHTML(box,[...groups.entries()].map(([key,rows])=>{const sample=rows[0],label=key==='unassigned'?'Resource not reported':(sample.device_label||sample.device||'Device not reported')+' · '+(sample.gpu_label||(sample.gpu_index!=null?'GPU '+sample.gpu_index:'GPU not reported'));return `<article class="work-lane" data-k="${esc(key)}"><header><b>${esc(label)}</b><span class="work-muted">${rows.length} requests</span></header><div class="work-columns">${['running','queued'].map(state=>{const lane=rows.filter(x=>x.status===state);return `<section class="work-column"><h3>${state} · ${lane.length}</h3>${lane.map(itemHTML).join('')||'<p class="work-muted">None reported</p>'}</section>`}).join('')}</div></article>`}).join(''));
+}
+function detailEvents(rows){
+  return rows?.length?rows.map(e=>{
+    let why=e.why||'';try{const t=JSON.parse(why);why=t.error?.message||t.error?.code||(t.actual?.confirmed?'Answering device: '+t.actual.device:'')||why}catch(_){}
+    return `<article class="detail-event"><time>${esc(e.ts_iso||new Date(e.ts*1000).toISOString())}</time><b>${esc(e.kind)} · ${e.model?modelBadge(e.model):'—'}</b><span>Status ${esc(e.status??'—')} · ${esc(e.duration_ms??'—')} ms</span><p>${esc(why)}</p></article>`;
+  }).join(''):'<p class="muted">No data in this time range.</p>';
+}
+async function detailHistory(d,index,route){
+  const range=$('#d-range').value,box=$('#d-charts');box.textContent='Loading recorded history…';
+  try{
+    const r=await fetch('/gpu/devices/'+encodeURIComponent(d.id)+'/history?range='+range+(index==null?'':'&gpu_index='+encodeURIComponent(index)),{cache:'no-store'});
+    if(!r.ok)throw Error('History unavailable');const h=await r.json();
+    if(location.hash!==route||$('#d-range')?.value!==range)return;
+    let content=Object.entries(detailMetrics).map(([k])=>detailChart(k,h.series[k],h)).join('');
+    if(index==null&&Object.keys(h.gpus||{}).length>1){
+      content=Object.entries(detailMetrics).filter(([k])=>!['gpu_temp_c','gpu_util_pct','vram_used_mb'].includes(k)).map(([k])=>detailChart(k,h.series[k],h)).join('');
+      for(const [gpu,metrics] of Object.entries(h.gpus))for(const k of ['gpu_temp_c','gpu_util_pct','vram_used_mb'])content+=detailChart(k,metrics[k],h,'GPU '+gpu);
+    }
+    box.innerHTML=content;applyView();
+    $('#d-window').textContent=h.since+' → '+h.until+' · request/error counts, success rate and mean generation speed per '+h.bucket_s+' s bucket. SQLite samples are retained without pruning; gaps are not filled. Missing legacy zero samples are omitted because their source is uncertain.';
+    $('#d-events').innerHTML=h.events_available===false?'<p>Event store unavailable.</p>':detailEvents(h.recent_events);
+    $('#d-errors').innerHTML=h.events_available===false?'<p>Event store unavailable.</p>':detailEvents(h.recent_errors);
+  }catch(e){if(location.hash===route)box.textContent=String(e)}
+}
+function renderDeviceDetail(d,index,route){
+  const panel=$('#device-detail'),val=v=>esc(v??'—'),gs=index==null?d.gpus:(d.gpus||[]).filter(g=>String(g.index??'unknown')===index);
+  panel.innerHTML=`<nav class="detail-nav"><a href="#nodes">← All computers</a>${index!=null?deviceLink(d,'Device details'):''}<a href="#tests">Run a diagnostic</a></nav>
+    <h2>${val(d.name)}${index!=null?' · GPU '+val(index):''}</h2><p>${val(d.status_text)}</p>
+    <dl class="detail-identity"><div><dt>Stable device ID</dt><dd>${val(d.id)}</dd></div><div><dt>Controller</dt><dd>${val(d.controller?.name)} · ${val(d.controller?.id)}</dd></div><div><dt>Site</dt><dd>${val(d.site)}</dd></div><div><dt>Host label</dt><dd>${val(d.host_label)}</dd></div><div><dt>Kind</dt><dd>${val(d.kind)}</dd></div></dl>
+    <h3>Device states</h3><div class="device-states">${stateIcons(d)}</div>${stateLegend()}
+    <div class="detail-grid">${Object.entries(stateLabels).map(([k,label])=>`<div><b>${esc(label)}</b><p>${d.states?.[k]===true?'Yes':d.states?.[k]===false?'No':'Unknown'}</p></div>`).join('')}</div>
+    <dl class="detail-identity">${['heartbeat','inventory','gizmo'].map(k=>`<div><dt>Last seen · ${k}</dt><dd>${val(d.last_seen?.[k])}</dd></div>`).join('')}</dl>
+    <h3>GPU inventory <button class="view-toggle btn" data-view-target="gpus" aria-label="Toggle grid/list view" title="Toggle grid/list view" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="view-grid" fill="none" stroke="currentColor" stroke-width="2" d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z"/><path class="view-list" fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18M3 12h18M3 19h18"/></svg></button></h3><div id="d-gpus" class="detail-grid"><div class="tbl-wrap gpu-table"><table><thead><tr><th>GPU</th><th>VRAM</th><th>Usage / success</th><th>Driver</th><th>Temperature</th></tr></thead><tbody>${(gs||[]).map(g=>`<tr><td data-label="GPU"><span class="gpu-chip">${gpuLink(d,g)}</span></td><td data-label="VRAM"><span class="vram-chip">${val(g.vram_used_mb)} / ${val(g.vram_total_mb)} MB</span></td><td data-label="Usage / success">${usageBar('gpu_util',g.gpu_util_pct)}${successCell(g)}</td><td data-label="Driver">${val(g.driver)}</td><td data-label="Temperature">${val(g.gpu_temp_c)} °C</td></tr>`).join('')||'<tr><td colspan="5">GPU inventory not collected.</td></tr>'}</tbody></table></div><div class="gpu-cards">${deviceCard({...d,gpus:gs})}</div></div>
+    <p>${lastTested(d)}</p>
+    <h3>Installed models on this device</h3><div class="detail-models tbl-wrap"><table><thead><tr><th>Model</th><th>Digest</th><th>Size</th></tr></thead><tbody>${(d.models||[]).map(m=>`<tr><td data-label="Model">${modelBadge(m.name)}</td><td data-label="Digest" class="muted">${val(m.digest)}</td><td data-label="Size">${val(m.size)} bytes</td></tr>`).join('')||'<tr><td colspan="3">Model inventory not collected.</td></tr>'}</tbody></table></div>
+    <div class="detail-nav"><h3>Recorded history</h3><label>Time range <select id="d-range" class="in">${['1h','6h','24h','7d'].map(r=>`<option>${r}</option>`).join('')}</select></label><button id="d-refresh" class="btn">Refresh</button></div>
+    <button class="view-toggle btn" data-view-target="history" aria-label="Toggle grid/list view" title="Toggle grid/list view" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="view-grid" fill="none" stroke="currentColor" stroke-width="2" d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z"/><path class="view-list" fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18M3 12h18M3 19h18"/></svg></button><p id="d-window" class="muted"></p><div id="d-charts" class="detail-grid"></div>
+    <h3>Recent errors</h3><div id="d-errors">${detailEvents(d.recent_errors)}</div>
+    <h3>Recent device events / logs</h3><p class="muted">Latest 100 recorded events in the selected range. Device diagnostics include failed attempts; GPU views require attribution to that GPU.</p><div id="d-events">${detailEvents(d.recent_events)}</div>`;
+  $('#d-range').onchange=()=>detailHistory(d,index,route);
+  $('#d-refresh').onclick=()=>detailHistory(d,index,route);
+  panel.innerHTML=prepareRows(panel.innerHTML);
+  applyView();
+  liveTick(panel);
+  detailHistory(d,index,route);
+}
+
+/* Real event snapshots only: no synthetic traffic and no inferred GPU selection. */
+const routing={paused:false,seen:new Set(),requests:new Map(),particles:new Map(),completed:new Set(),initialized:false,geometry:new Map(),mobile:false,signature:'',frame:0,buffer:new Map(),slots:null};
+const rtNS='http://www.w3.org/2000/svg';
+function routingLayout(){
+  const mobile=innerWidth<=640,devices=DEV.devices||[],sig=JSON.stringify([mobile,devices.map(d=>[d.id,d.name,d.states?.heartbeat_online,d.gpus])]);
+  if(sig===routing.signature)return;routing.signature=sig;routing.mobile=mobile;
+  const lanes=devices.map(d=>Math.max(84,(d.gpus?.length||1)*38+20)),offsets=lanes.map((_,i)=>lanes.slice(0,i).reduce((a,b)=>a+b,0)),height=mobile?220+lanes.reduce((a,b)=>a+b,0):Math.max(260,lanes.reduce((a,b)=>a+b,0)+48),width=mobile?340:1120;
+  const svg=$('#rt-svg');svg.setAttribute('viewBox',`0 0 ${width} ${height}`);
+  routing.geometry.clear();
+  const q=mobile?[70,40]:[72,height/2],router=mobile?[170,112]:[270,height/2],sink=mobile?[170,height-35]:[1030,height/2];
+  routing.geometry.set('queue',q);routing.geometry.set('router',router);routing.geometry.set('completed',sink);
+  const path=(a,b)=>mobile?`M${a} C${a[0]},${(a[1]+b[1])/2} ${b[0]},${(a[1]+b[1])/2} ${b}`:`M${a} C${(a[0]+b[0])/2},${a[1]} ${(a[0]+b[0])/2},${b[1]} ${b}`;
+  let edges=`<path class="rt-edge" d="${path(q,router)}"/>`,nodes='';
+  const node=(id,label,p,meta='',offline=false)=>`<g tabindex="0" class="${offline?'rt-offline':''}" data-device="${esc(id)}"><title>${esc(label+' · '+meta)}</title><path class="rt-node" d="M${p[0]-55},${p[1]-17} l8,-7 h110 l-8,7 z"/><rect class="rt-node" x="${p[0]-55}" y="${p[1]-17}" width="110" height="34" rx="6"/><circle cx="${p[0]-45}" cy="${p[1]-1}" r="3" fill="${offline?'var(--muted-foreground)':'var(--muted-foreground)'}"/><text x="${p[0]+3}" y="${p[1]-1}" text-anchor="middle">${esc(label.slice(0,19))}</text><text class="rt-label" x="${p[0]}" y="${p[1]+11}" text-anchor="middle">${esc(meta.slice(0,24))}</text></g>`;
+  nodes+=node('queue','QUEUE',q)+node('router','ROUTER',router)+node('completed','COMPLETED',sink);
+  devices.forEach((d,i)=>{const p=mobile?[82,155+offsets[i]+lanes[i]/2]:[540,24+offsets[i]+lanes[i]/2];routing.geometry.set(d.id,p);edges+=`<path class="rt-edge" d="${path(router,p)}"/>`;nodes+=node(d.id,d.name||d.id,p,d.kind==='controller'?'Server · controller':d.kind==='pc'?'PC':'Server',d.states?.heartbeat_online===false);
+    (d.gpus||[]).forEach((g,j)=>{const gp=mobile?[250,p[1]+(j-(d.gpus.length-1)/2)*38]:[800,p[1]+(j-(d.gpus.length-1)/2)*38];routing.geometry.set(d.id+'|'+g.index,gp);edges+=`<path class="rt-edge" d="${path(p,gp)}"/><path class="rt-edge" d="${path(gp,sink)}"/>`;nodes+=node(d.id,'GPU '+(g.index??'—'),gp,gpuName(g.name||'not collected'),d.states?.heartbeat_online===false)})
+  });
+  $('#rt-edges').innerHTML=edges;$('#rt-nodes').innerHTML=nodes;
+}
+function routingCounters(){const rows=[...routing.requests.values()],queued=rows.filter(e=>e.state==='queued').sort((a,b)=>(a.queued_at||a.ts)-(b.queued_at||b.ts)),active=rows.filter(e=>['routed','started'].includes(e.state));
+  $('#rt-queued').textContent=queued.length;$('#rt-queue-title').textContent='Queued '+queued.length;$('#rt-active').textContent=active.length+' / '+(routing.slots??'not collected');$('#rt-completed').textContent=routing.completed.size;
+  $('#rt-queue-list').innerHTML=queued.map(e=>`<span class="rt-queue-slot" style="--h:${modelHue(e.model||'')}" data-model="${esc(e.model||'')}" data-device="${esc(e.device||'')}" data-gpu="${esc(e.gpu_index??'')}" data-state="queued" tabindex="0" title="${esc(e.model||'Model not collected')} · ${esc(e.device||'device not collected')} · GPU ${esc(e.gpu_index??'not collected')} · queued · wait ${fmtMs((Date.now()/1000-(e.queued_at||e.ts))*1000)} · latency ${e.latency_ms==null?'not collected':fmtMs(e.latency_ms)} · fallback from ${esc(e.fallback_from||'none')}"></span>`).join('');
+  $('#rt-legend').innerHTML=[...new Set([...queued,...active].map(e=>e.model).filter(Boolean))].map(modelBadge).join('');
+  const recent=rows.filter(e=>e.finished_at>Date.now()/1000-30);$('#rt-rate').textContent=(recent.length/30).toFixed(2);
+  const waits=rows.map(e=>e.wait_ms).filter(v=>Number.isFinite(v));$('#rt-wait').textContent=waits.length?fmtMs(waits.reduce((a,b)=>a+b,0)/waits.length):'—';
+  for(const node of document.querySelectorAll('#rt-nodes [data-device]')){const last=rows.filter(e=>e.device===node.dataset.device).at(-1);if(last)node.querySelector('title').textContent=`${last.model||'model not collected'} · ${last.device} · GPU ${last.gpu_index??'not collected'} · ${last.latency_ms??'not collected'} ms · ${last.state}`}
+  $('#rt-idle').textContent=rows.length?'Real request events · unknown device / GPU fields stay uncollected':'idle — no requests yet';
+}
+function applyRoutingEvents(events,initial=false){
+  const latest=new Map();for(const e of events.sort((a,b)=>a.ts-b.ts)){if(!e.state||!e.request_id||e.kind!=='route')continue;const key=String(e.request_id),stamp=key+':'+e.id;if(routing.seen.has(stamp))continue;routing.seen.add(stamp);latest.set(key,e)}
+  for(const [key,e] of latest){routing.requests.set(key,e);if(['finished','error'].includes(e.state)&&!initial)routing.completed.add(key);
+    if(initial&&e.finished_at)continue;
+    let p=routing.particles.get(key);
+    if(!p&&routing.particles.size<80){const el=document.createElementNS(rtNS,'g');el.setAttribute('class','rt-particle');el.setAttribute('tabindex','0');el.innerHTML='<circle r="9" opacity=".18" filter="url(#rt-halo)"/><circle r="3"/><title/>';$('#rt-particles').append(el);p={el,born:performance.now(),event:e};routing.particles.set(key,p)}
+    if(p){p.event=e;p.born=performance.now();if(e.fallback_from){const from=routing.geometry.get(e.fallback_from),to=routing.geometry.get(e.device);if(from&&to){const trail=document.createElementNS(rtNS,'path');trail.setAttribute('d',`M${from} Q${(from[0]+to[0])/2-40},${(from[1]+to[1])/2} ${to}`);trail.setAttribute('fill','none');trail.setAttribute('stroke','var(--warning)');trail.setAttribute('stroke-width','1');$('#rt-edges').append(trail);setTimeout(()=>trail.remove(),1500)}}p.el.dataset.model=e.model||'';p.el.dataset.device=e.device||'';p.el.dataset.gpu=e.gpu_index??'';p.el.dataset.state=e.state;p.el.setAttribute('fill',e.state==='error'?'var(--destructive)':`hsl(${modelHue(e.model||'')} 70% 62%)`);p.el.querySelector('title').textContent=`${e.model||'not collected'} · ${e.device||'device not collected'} · GPU ${e.gpu_index??'not collected'} · ${e.latency_ms??'—'} ms · ${e.state} · wait ${e.wait_ms??'not collected'} ms · fallback from ${e.fallback_from||'none'}`}
+  }
+  // Bound browser memory only; SQLite retains every record.
+  for(const [key,e] of routing.requests)if(e.finished_at<Date.now()/1000-300)routing.requests.delete(key);
+  if(routing.seen.size>10000)routing.seen=new Set([...routing.seen].slice(-5000));
+  routingCounters();
+}
+function routingFrame(now){
+  if(!routing.paused&&!document.hidden&&tab==='live'){
+    const reduced=matchMedia('(prefers-reduced-motion: reduce)').matches;
+    for(const [key,p] of routing.particles){const e=p.event,g=routing.geometry,route=g.get('router')||[0,0],device=g.get(e.device)||route,gpu=g.get(e.device+'|'+e.gpu_index)||device,end=g.get('completed')||route;let a=device,b=gpu;
+      if(e.state==='queued')a=b=g.get('queue')||route;else if(e.state==='routed'){a=g.get(e.fallback_from)||g.get('queue')||route;b=device}else if(e.state==='started'){a=device;b=gpu}else if(e.state==='finished'){a=gpu;b=end}else a=b=gpu;
+      const elapsed=now-p.born;let t=reduced?1:Math.min(1,elapsed/1000);if(e.state==='finished'&&!reduced){const stops=[g.get('queue')||route,route,...(e.fallback_from&&g.get(e.fallback_from)?[g.get(e.fallback_from)]:[]),device,gpu,end],step=Math.min(stops.length-2,Math.floor(t*(stops.length-1)));a=stops[step];b=stops[step+1];t=t===1?1:t*(stops.length-1)-step}else if(e.state==='routed'&&!e.fallback_from){if(t<.4){b=route;t/=.4}else{a=route;t=(t-.4)/.6}}const u=t*t*(3-2*t),mid=routing.mobile?(a[1]+b[1])/2:(a[0]+b[0])/2;
+      const c=routing.mobile?[a[0],mid]:[mid,a[1]],d=routing.mobile?[b[0],mid]:[mid,b[1]],v=1-u;
+      const x=v*v*v*a[0]+3*v*v*u*c[0]+3*v*u*u*d[0]+u*u*u*b[0],y=v*v*v*a[1]+3*v*v*u*c[1]+3*v*u*u*d[1]+u*u*u*b[1];
+      p.el.setAttribute('transform',`translate(${x} ${y})`);p.el.style.opacity=e.state==='started'&&!reduced?String(.65+.35*Math.sin((Date.now()/1000-(e.started_at||0))*3)**2):'1';
+      if((e.state==='finished'&&elapsed>1200)||(e.state==='error'&&elapsed>600)){p.el.remove();routing.particles.delete(key)}
+    }
+  }
+  routing.frame=requestAnimationFrame(routingFrame);
+}
+async function loadWorkloads(){
+  if(WORKLOADS_LOADING||document.hidden||tab!=='live'||routing.paused)return;
+  WORKLOADS_LOADING=true;
+  try{
+    const r=await fetch('/gpu/test/batches/active',{cache:'no-store'});if(!r.ok)throw Error('Queue feed unavailable');
+    const data=await r.json();if(!Array.isArray(data.batches))throw Error('Queue inventory unavailable');
+    const items=data.batches.flatMap(batch=>(batch.rows||[]).map((row,index)=>({id:batch.batch_id+':'+index,resource_key:row.resource_key||null,device:row.device,device_label:row.device_label||row.device,gpu_index:row.gpu_index,gpu_label:row.gpu_label,model:row.model,status:row.status,enqueued_at:batch.started,started_at:row.started_at,wait_reason:row.wait_reason})).filter(row=>['queued','running'].includes(row.status)));
+    if(!document.hidden&&tab==='live'&&!routing.paused)renderWorkloads({collected:true,complete:false,items});
+  }catch(_){if(!document.hidden&&tab==='live'&&!routing.paused)renderWorkloads(null,true)}
+  finally{WORKLOADS_LOADING=false}
+}
+async function pollRouting(){
+  if(!document.hidden&&tab==='live'&&!routing.paused)loadWorkloads();
+  if(!document.hidden&&tab==='live')try{routingLayout();const r=await fetch('/gpu/routing/live',{cache:'no-store'});if(r.ok){const d=await r.json(),events=[...(d.transitions||[]),...(d.queued||[]),...(d.active||[]),...(d.recent||[])];routing.slots=d.slots_total;if(routing.paused){for(const e of events)routing.buffer.set(String(e.request_id),e)}else{applyRoutingEvents(events,!routing.initialized);const live=new Set([...(d.queued||[]),...(d.active||[])].map(e=>String(e.request_id)));for(const [key,e] of routing.requests)if(!live.has(key)&&e.state!=='finished'&&e.state!=='error')routing.requests.delete(key);routingCounters()}routing.initialized=true}}catch(_){$('#rt-idle').textContent='Live feed unavailable'}
+  setTimeout(pollRouting,1000);
+}
+$('#rt-pause').onclick=()=>{routing.paused=!routing.paused;$('#rt-pause').textContent=routing.paused?'▶ Resume':'Ⅱ Pause';$('#rt-pause').setAttribute('aria-pressed',String(routing.paused));if(!routing.paused){for(const p of routing.particles.values())p.el.remove();routing.particles.clear();const buffered=[...routing.buffer.values()];applyRoutingEvents(buffered,true);for(const e of buffered)if(e.finished_at)routing.completed.add(String(e.request_id));routingCounters();routing.buffer.clear()}};
+const rtTip=document.createElement('div');rtTip.className='ds-tooltip rt-tooltip';rtTip.hidden=true;document.body.append(rtTip);
+function showRtTip(target,x,y){const p=[...routing.particles.values()].find(p=>p.el===target);if(!p)return;const e=p.event,d=DEV.devices.find(d=>d.id===e.device),g=d?.gpus?.find(g=>String(g.index)===String(e.gpu_index));rtTip.innerHTML=`${e.model?modelBadge(e.model):'Model not collected'}<div>Device: ${esc(e.device||'not collected')}</div><div>GPU: ${g?gpuLabel(g.name):'not collected'} · ${esc(e.gpu_index??'—')}</div><div>State: ${esc(e.state)}</div><div>Wait: ${e.wait_ms==null?'not collected':fmtMs(e.wait_ms)}</div><div>Latency: ${e.latency_ms==null?'not collected':fmtMs(e.latency_ms)}</div>${e.fallback_from?`<div>Fallback from: ${esc(e.fallback_from)}</div>`:''}`;rtTip.hidden=false;rtTip.style.left=Math.max(8,Math.min(innerWidth-270,x+12))+'px';rtTip.style.top=Math.max(8,Math.min(innerHeight-180,y+12))+'px'}
+$('#rt-particles').addEventListener('pointerover',e=>{const p=e.target.closest('.rt-particle');if(p)showRtTip(p,e.clientX,e.clientY)});
+$('#rt-particles').addEventListener('focusin',e=>{const p=e.target.closest('.rt-particle');if(p){const r=p.getBoundingClientRect();showRtTip(p,r.left,r.bottom)}});
+$('#rt-particles').addEventListener('pointerout',()=>rtTip.hidden=true);$('#rt-particles').addEventListener('focusout',()=>rtTip.hidden=true);
+addEventListener('resize',routingLayout);requestAnimationFrame(routingFrame);setTimeout(pollRouting,0);
+
+function refreshThemeCharts(){Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];for(const k in WCOL)delete WCOL[k];if(OV){renderKPIs(OV);renderTraffic(OV);renderGpuPanels()}}
+function applyTheme(value){let saved='dark';try{saved=localStorage.getItem('fleetTheme')||'dark'}catch(_){}
+  const query=new URLSearchParams(location.search).get('theme');
+  const theme=value||(['dark','light'].includes(query)?query:saved);
+  const next=theme==='light'?'light':'dark';document.documentElement.dataset.theme=next;document.documentElement.classList.toggle('dark',next==='dark');
+  try{localStorage.setItem('fleetTheme',next)}catch(_){}
+}
+applyTheme();
+$('#theme-toggle').onclick=()=>{applyTheme(document.documentElement.dataset.theme==='dark'?'light':'dark');refreshThemeCharts()};
+async function routeHash(){
+  const raw=location.hash.slice(1),h=raw.split('?')[0],parts=h.split('/');
+  if(parts[0]==='device'||parts[0]==='gpu'){
+    show('nodes');history.replaceState(null,'','#'+h);$('#tab-nodes').classList.add('hide');const panel=$('#device-detail');panel.classList.remove('hide');panel.textContent='Loading device…';
+    try{const r=await fetch('/gpu/devices/'+encodeURIComponent(decodeURIComponent(parts[1])));if(!r.ok)throw Error('Device unavailable');const d=await r.json();if(location.hash==='#'+h)renderDeviceDetail(d,parts[0]==='gpu'?decodeURIComponent(parts[2]):null,'#'+h)}catch(e){if(location.hash==='#'+h)panel.textContent=String(e)}
+  }else{if(h==='events'&&raw.includes('?')){const q=new URLSearchParams(raw.split('?')[1]);for(const [key,id] of [['type','evtype'],['severity','evseverity'],['device','evdevice'],['gpu','evgpu'],['model','evmodel'],['q','evq']])if(q.has(key))$('#'+id).value=q.get(key);eventsPage=Number(q.get('page')||1)}show(['overview','live','nodes','models','tests','events'].includes(h)?h:'overview')}
+}
+window.addEventListener('hashchange',routeHash);
 
 /* ---------- header: stable elements, text/class only when changed ---------- */
 function setClass(el,c){if(el.className!==c)el.className=c}
@@ -1176,10 +1805,10 @@ function renderHeader(){
 }
 
 /* ---------- loop ---------- */
-async function loadHistory(){try{const h=await (await fetch('/gpu/history',{cache:'no-store'})).json();HIST=h.series||{};if(tab==='overview')renderGpuPanels()}catch(e){}}
+async function loadHistory(){try{const h=await (await fetch('/gpu/history',{cache:'no-store'})).json();HIST=h.series||{};if(tab==='overview'){renderGpuPanels();renderOverviewGpu()}}catch(e){}}
 async function tick(){
   try{
-    const r=await fetch('/gpu/overview',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);
+    const [r]=await Promise.all([fetch('/gpu/overview',{cache:'no-store'}),(['overview','live','nodes'].includes(tab)?refreshDevices():Promise.resolve())]);if(!r.ok)throw new Error('HTTP '+r.status);
     OV=await r.json();lastOk=Date.now();
     renderHeader();
     if(tab==='overview'){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);renderGpuPanels()}
@@ -1187,35 +1816,62 @@ async function tick(){
     setClass($('#live'),'live');
   }catch(e){setClass($('#live'),'live err');setText($('#livetxt'),'offline')}
 }
-function schedule(){clearTimeout(timer);timer=setTimeout(async()=>{if(!document.hidden){await tick();if(tab==='overview')loadMiniEvents();if(tab==='events')loadEvents();if(tab==='nodes')loadNodes()}schedule()},5000)}
+function schedule(delay=5000){clearTimeout(timer);timer=setTimeout(async()=>{const start=Date.now();if(!document.hidden){await tick();if(tab==='overview')loadMiniEvents();if(tab==='events')loadEvents()}schedule(Math.max(0,5000-(Date.now()-start)))},delay)}
 setInterval(()=>{ // 1 s: only text nodes of [data-ago]/[data-until] and the freshness label change
   if(document.hidden)return;
   liveTick($('#tab-'+tab)); // hidden tabs are refreshed when shown
+  if(!$('#device-detail').classList.contains('hide'))liveTick($('#device-detail'));
   if(lastOk){const a=Math.round((Date.now()-lastOk)/1000);setText($('#livetxt'),a<2?'live':(a<60?a+'s ago':dur(a)+' ago'));if(a>20)setClass($('#live'),'live stale')}
 },1000);
 setInterval(()=>{if(!document.hidden&&tab==='overview')loadHistory()},10000);
 document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();schedule()}});
 function show(t){
   tab=t;document.querySelectorAll('.tab').forEach(b=>{const on=b.dataset.tab===t;if(b.classList.contains('active')!==on)b.classList.toggle('active',on)});
-  ['overview','nodes','models','events'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
+  ['overview','live','nodes','models','tests','events'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
   if(t==='overview'&&OV){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);loadHistory();loadMiniEvents();Object.values(charts).forEach(c=>c.resize())}
+  if(t==='live'){routingLayout();refreshDevices().then(routingLayout);loadWorkloads()}
   if(t==='models')loadRouterStats(true).then(renderModels);
   if(t==='nodes')loadNodes();
-  if(t==='events')loadEvents();
+  if(t==='events')refreshDevices().then(loadEvents);
+  if(t==='tests')loadDevices();
+  $('#device-detail').classList.add('hide');
   liveTick($('#tab-'+t));
   history.replaceState(null,'','#'+t);
 }
 document.querySelectorAll('.tab').forEach(b=>b.onclick=()=>show(b.dataset.tab));
-$('#toevents').onclick=e=>{e.preventDefault();show('events')};
 ['#msearch'].forEach(s=>$(s).oninput=renderModels);
 ['#fm','#fw','#fs','#fsite','#fst','#mactive'].forEach(s=>$(s).onchange=renderModels);
 $('#msortsel').onchange=e=>{const k=e.target.value;msort={k,asc:['model','worker','server','site'].includes(k)};renderModels()};
 $('#csearch').oninput=renderCatalog;$('#chost').onchange=renderCatalog;
 $('#catalog').addEventListener('toggle',e=>{if(e.target.open&&!CAT)loadCatalog()});
-$('#evhours').onchange=loadEvents;$('#evq').oninput=()=>{clearTimeout(evT);evT=setTimeout(loadEvents,300)};
-matchMedia('(prefers-color-scheme: light)').addEventListener('change',()=>{Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];for(const k in WCOL)delete WCOL[k];if(OV){renderTraffic(OV);renderGpuPanels()}});
+$('#evhours').onchange=()=>{const custom=$('#evhours').value==='custom';$('#evsince').classList.toggle('hide',!custom);$('#evuntil').classList.toggle('hide',!custom);eventsPage=1;loadEvents()};$('#evq').oninput=()=>{clearTimeout(evT);evT=setTimeout(()=>{eventsPage=1;loadEvents()},300)};
+for(const id of ['evtype','evseverity','evmodel','evsince','evuntil'])$('#'+id).onchange=()=>{eventsPage=1;loadEvents()};
+$('#ev-clear').onclick=()=>{for(const id of ['evtype','evseverity','evdevice','evgpu','evmodel','evq'])$('#'+id).value='';$('#evhours').value='0';eventsPage=1;loadEvents()};
+$('#ev-export').onclick=()=>{const p=eventParams();p.set('export','csv');location.href='/gpu/events/history?'+p};
+$('#ev-prev').onclick=()=>{eventsPage=Math.max(1,eventsPage-1);loadEvents()};$('#ev-next').onclick=()=>{eventsPage++;loadEvents()};$('#ev-new').onclick=()=>{eventsPage=1;$('#ev-new').classList.add('hide');loadEvents()};
 renderEvCats();applyView();
 (async()=>{await Promise.all([tick(),loadHistory()]);if(OV&&tab==='overview')renderHosts(OV);loadMiniEvents();schedule();
-  const h=location.hash.slice(1);if(['nodes','models','events'].includes(h))show(h)})();
+  routeHash()})();
 </script>
 </body></html>"""
+
+from dashboard_design import DS_CSS
+
+DASHBOARD_UI_OVERRIDES = """
+#nt .srow{cursor:pointer}#nt .srow:focus-visible{outline:2px solid var(--primary);outline-offset:-2px}.row-chevron{display:inline-grid;place-items:center;flex:none}.workers-summary{margin:16px 0}
+#et{display:table!important;width:100%;min-width:1040px;table-layout:auto}#et thead{display:table-header-group!important}#et tbody{display:table-row-group!important;width:auto!important}#et tr{display:table-row!important;width:auto!important}#et td,#et th{display:table-cell!important;width:auto;white-space:nowrap!important;word-break:normal;overflow-wrap:normal;padding:12px}#et td:before{display:none!important}#et .why{min-width:220px;max-width:36ch;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#tab-events .tbl-wrap{max-width:100%;overflow-x:auto}.rt-viewport{display:flex;align-items:center;justify-content:center;align-self:stretch;min-height:280px}.rt-stage{display:block;margin:auto}.rt-counts{margin:12px 0 20px}
+
+.status-trigger{display:inline-flex!important;align-items:center;justify-content:center;flex:none;width:30px;height:30px;padding:0!important;border:1px solid var(--border);border-radius:7px;background:transparent;cursor:pointer;font-size:15px;font-weight:600;line-height:1}.status-trigger:hover,.status-trigger:focus-visible{background:var(--muted);outline:2px solid var(--primary);outline-offset:2px}#status-popover{position:fixed;inset:auto;margin:0;max-width:min(340px,calc(100vw - 32px));padding:12px 14px;border:1px solid var(--border);border-radius:9px;background:var(--card);color:var(--foreground);box-shadow:0 8px 30px #0003;font:13px/1.55 Inter,system-ui,sans-serif;overflow-wrap:anywhere}#ht .c-st,#nt .c-st,#mt .c-state{width:44px!important;max-width:44px;text-align:center;white-space:nowrap}#t-table td[data-label="Result"]{width:48px}#ht .c-st:before,#nt .c-st:before,#mt .c-state:before,#t-table td[data-label="Result"]:before{display:none!important}
+
+.test-segments{display:flex;width:100%;height:9px;border-radius:5px;overflow:hidden;background:var(--border);margin:12px 0 8px}.test-segments span{height:100%;flex-shrink:0}.segment-ok{background:#1f9e72}.segment-failed{background:#e34d61}.segment-interrupted,.segment-skipped{background:#c79224}.segment-cancelled{background:#7c8796}.segment-running{background:#7294f6}.segment-queued{background:#485360}.segment-unknown{background:#9764b4}.test-segment-legend{display:flex;flex-wrap:wrap;gap:5px 13px;font-size:12px;color:var(--muted-foreground)}.test-segment-legend>span{display:inline-flex;align-items:center;gap:5px}.test-segment-legend i{width:7px;height:7px;border-radius:2px}#t-lanes .t-lane{min-width:0;overflow-wrap:anywhere;padding:14px 0;border-bottom:1px solid var(--border)}#t-lanes .t-lane p{display:flex;flex-wrap:wrap;gap:6px}#t-modal{max-width:min(620px,calc(100vw - 32px));box-sizing:border-box}#t-modal-progress{width:100%}
+
+:root:not(.dark){--primary:#496900;--muted-foreground:#556b62}
+#mt .c-worker,#mt .c-server,#mt .c-site{white-space:normal;overflow-wrap:anywhere}
+#nt .c-st,#ht .c-st{width:44px!important;max-width:44px;text-align:center}
+#nt .c-st .sub,#ht .c-st .sub{display:block!important;white-space:normal}
+.rt-viewport{flex:1;min-width:0}.rt-queue{max-width:220px}.rt-queue-list{max-height:240px;overflow:auto}.rt-queue-slot{flex:none}
+#mt{table-layout:auto!important}#mt td,#mt th{width:auto!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-worker{min-width:170px!important}#mt .c-model{min-width:232px!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-model .model-badge{white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important;max-width:none!important}#tab-models .tbl-wrap{max-width:100%;overflow-x:auto}
+@media(max-width:800px){#mt{display:table!important;width:100%;min-width:1100px}#mt thead{display:table-header-group!important}#mt tbody{display:table-row-group!important}#mt tr{display:table-row!important}#mt td,#mt th{display:table-cell!important;padding:10px 12px!important;vertical-align:middle}#mt td.hide-sm,#mt th.hide-sm{display:none!important}#mt td .ml{display:none}#mt .c-worker{min-width:170px}#mt .c-model{min-width:232px!important}}
+@media(max-width:640px){.rt-queue{max-width:none;width:100%;box-sizing:border-box}}
+"""
+DASHBOARD_HTML = DASHBOARD_HTML.replace("</style>", DS_CSS + DASHBOARD_UI_OVERRIDES + "</style>", 1)

@@ -398,8 +398,18 @@ def _build_app() -> FastAPI:
 
     app = FastAPI(title="OpenJev-behind-Ollama", version="0.1.0")
     state: dict = {"model_affinity": {}}
-    from event_log import EventLog
-    events = EventLog()
+    from event_log import EventLog, DB_PATH
+    staging = os.environ.get("FLEET_STAGING") == "1"
+    staging_db = os.environ.get("FLEET_STAGING_EVENT_DB", "/tmp/openjev-staging-events.db")
+    if staging and os.path.realpath(staging_db) == os.path.realpath(DB_PATH):
+        raise ValueError("Staging event database must differ from production")
+    events = EventLog(staging_db) if staging else EventLog()
+    from fleet_store import FleetStore
+    from staging_source import StagingSource
+    store = FleetStore(events.db_path)
+    source = StagingSource(store) if staging else None
+    from fleet_scheduler import HostScheduler
+    scheduler = HostScheduler(int(os.environ.get("FLEET_TEST_CONCURRENCY", "4")))
     # per (model, host) success rate / TTFT / tok-s (model_stats.py); fed by the events the front logs,
     # rebuilt from the events DB at start so scores survive restarts
     import model_stats as _ms
@@ -416,11 +426,27 @@ def _build_app() -> FastAPI:
     _orig_log = events.log
 
     def _log_and_track(kind, **fields):
-        _orig_log(kind, **fields)
+        event_id = _orig_log(kind, **fields)
+        if kind == 'test':
+            try:
+                trace = json.loads(fields.get('why') or '{}')
+            except (ValueError, TypeError):
+                trace = {}
+            if not isinstance(trace, dict) or 'selected' not in trace:
+                host = _dash_name_of()(fields.get('chosen_upstream'))
+                d = next((d for d in store.devices() if d.get('host_label') == host), {})
+                p = {'device': d.get('id'), 'model': fields.get('model'), 'prompt': fields.get('prompt') or '', 'gpu': d.get('gpus')}
+                out = device_tests.result(p)
+                out.update(ok=fields.get('status') == 200, response=fields.get('reply'), elapsed_ms=fields.get('duration_ms'))
+                if not out['ok']:
+                    out['error'] = {'code': 'controller_unreachable', 'message': str(fields.get('why') or 'Legacy diagnostic failed')}
+                out['source_event_id'] = event_id
+                store.save_test(p, out)
         try:
             mstats.observe_event(kind, fields)
         except Exception:
             pass
+        return event_id
     events.log = _log_and_track
     state["mstats"] = mstats
     state["caps"] = _ms.CapabilityCache()
@@ -429,10 +455,11 @@ def _build_app() -> FastAPI:
     async def _up():
         state["client"] = httpx.AsyncClient(timeout=httpx.Timeout(600.0))
         state["sem"] = asyncio.Semaphore(int(os.environ.get("JEV_OLLAMA_CONCURRENCY", "4")))
-        if ENABLE_GPU_ROUTE:
+        if ENABLE_GPU_ROUTE and not staging:
             state["gpu"] = FleetMonitor(FLEET_HOSTS_FILE, self_name=FLEET_SELF_NAME,
                                          poll_interval=GPU_POLL_INTERVAL, stale_after=GPU_STALE_AFTER,
                                          upstream_url=UPSTREAM)
+            state["gpu"].persist_sample = lambda: store.inventory(device_tests.inventory(state["gpu"].snapshot(), {}, {}))
             await state["gpu"].start(state["client"])
             _start_yield_watcher()
             gpu = state["gpu"]
@@ -503,7 +530,13 @@ def _build_app() -> FastAPI:
             await state["health"].stop()
         if state.get("queue"):
             await state["queue"].stop()
+        for batch_id in list(batches.tasks):
+            await batches.stop(batch_id)
         await state["client"].aclose()
+        if state.get('inventory_recorder'):
+            state['inventory_recorder'].cancel()
+            await asyncio.gather(state['inventory_recorder'], return_exceptions=True)
+        store.close()
         events.close()
 
     # ------------------------------------------------------------ yield to the human user
@@ -933,6 +966,18 @@ def _build_app() -> FastAPI:
             return _chat_reply(answers, JEV_TAG, bool(payload.get("stream")), openai=False)
         return await _proxy(request)
 
+    @app.post("/gpu/diagnostic/generate")
+    async def pinned_diagnostic(request: Request):
+        import hmac
+        token = os.environ.get("FLEET_DIAGNOSTIC_TOKEN", "")
+        supplied = request.headers.get("x-fleet-diagnostic-token", "")
+        if not token or not hmac.compare_digest(token, supplied):
+            return JSONResponse({"error": "unauthorized diagnostic"}, status_code=403)
+        payload = await request.json()
+        request.state.pinned_diagnostic = True
+        request.state.manual_diagnostic = payload.get("manual") is True
+        return await _proxy_once(request)
+
     @app.post("/api/generate")
     async def api_generate(request: Request):
         payload = await request.json()
@@ -993,6 +1038,20 @@ def _build_app() -> FastAPI:
         if path.exists():
             return FileResponse(path, media_type="image/svg+xml")
         return Response(status_code=404)
+
+    ICON_NAMES = {"favicon.ico", "favicon-16.png", "favicon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "maskable-512.png", "icon.svg", "icon-small.svg", "maskable.svg", "apple-touch-icon.svg", "manifest.webmanifest", "head-links.html"}
+
+    @app.get("/icons/{name}", include_in_schema=False)
+    async def icon_asset(name: str):
+        if name not in ICON_NAMES:
+            return Response(status_code=404)
+        path = Path(__file__).resolve().parent / "icons" / name
+        types = {".ico": "image/x-icon", ".png": "image/png", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json", ".html": "text/html"}
+        return FileResponse(path, media_type=types[path.suffix]) if path.is_file() else Response(status_code=404)
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    async def icon_manifest():
+        return await icon_asset("manifest.webmanifest")
 
     def _fleet_view() -> dict:
         gpu, health, queue = state.get("gpu"), state.get("health"), state.get("queue")
@@ -1063,7 +1122,7 @@ def _build_app() -> FastAPI:
         models = None
         try:
             tags = (await state["client"].get(f"{UPSTREAM}/api/tags")).json()
-            models = [{"name": m.get("name"), "size": m.get("size")}
+            models = [{"name": m.get("name"), "size": m.get("size"), "digest": m.get("digest")}
                       for m in (tags.get("models") or []) if m.get("name")]
         except Exception:
             models = None  # local Ollama down: routing treats us as declarable-any
@@ -1155,6 +1214,7 @@ def _build_app() -> FastAPI:
         if not expected or token != expected:
             return JSONResponse({"ok": False, "error": "invalid token"}, status_code=401)
         ok = gpu.ingest_sample(name, gpus, models,
+                               telemetry={k: body.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
                                yielded={"yielded": body.get("yielded"), "yield_until": body.get("yield_until"),
                                         "yield_reason": body.get("yield_reason")} if "yielded" in body else None)
         if ok:
@@ -1214,7 +1274,7 @@ def _build_app() -> FastAPI:
         gpu = state.get("gpu")
         if gpu is None:
             return {"window_s": 600, "series": {}}
-        return gpu.history_snapshot()
+        return store.history()
 
     @app.get("/gpu/dashboard")
     async def gpu_dashboard():
@@ -1228,6 +1288,11 @@ def _build_app() -> FastAPI:
     @app.get("/gpu", include_in_schema=False)
     async def gpu_page():
         return HTMLResponse(DASHBOARD_HTML)
+
+    @app.get("/gpu/design", include_in_schema=False)
+    async def gpu_design():
+        from dashboard_design import style_guide_html
+        return HTMLResponse(style_guide_html())
 
     def _dash_name_of():
         gpu = state.get("gpu")
@@ -1257,7 +1322,7 @@ def _build_app() -> FastAPI:
             s = snap.get(u, {})
             c = cfg.get(u, {})
             hosts.append({**row, **{k: s.get(k) for k in ("mode", "is_self", "online", "last_seen_s_ago",
-                                                          "gpus", "score", "leased", "yielded",
+                                                          "gpus", "score", "leased", "yielded", "cpu_pct", "ram_used_mb", "ram_total_mb",
                                                           "yield_until", "yield_reason")},
                           "models_count": len(s.get("models") or []),
                           "model_names": sorted({m.get("name") for m in (s.get("models") or [])
@@ -1297,11 +1362,135 @@ def _build_app() -> FastAPI:
         hosts = await _dash_hosts(_fleet_view())
         return build_nodes(hosts, getattr(app.state, "fleet", None), getattr(app.state, "tunnels", None))
 
+    import device_tests
+    import device_history
+
+    async def device_inventory():
+        if staging:
+            data = await source.inventory(state["client"])
+            last_tested = store.last_tested()
+            for device in data["devices"]:
+                device["last_tested_at"] = last_tested.get(device["id"])
+            store.inventory(data)
+            return data
+        gpu = state.get("gpu")
+        hosts = gpu.snapshot() if gpu else []
+        cfg = {h["name"]: h for h in (gpu.hosts.load() if gpu else [])}
+        for h in hosts:
+            h["machine"] = cfg.get(h["name"], {}).get("machine")
+            sample = gpu.state.get(h["name"], {})
+            h["heartbeat_at"] = sample.get("ts")
+            activity = (_yield_status() if h.get("is_self") else sample).get("user_active")
+            h["user_active"] = activity if isinstance(activity, bool) else h.get("yielded")
+        known = {h["name"] for h in hosts}
+        hosts += [{"name": h["name"], "url": h.get("url")} for h in (gpu.hosts.load() if gpu else []) if h["name"] not in known]
+        nodes = await gpu_nodes()
+        sessions = getattr(getattr(app.state, "tunnels", None), "sessions", {})
+        activity = {h["name"]: h.get("inflight") for h in nodes.get("home", [])}
+        hosts = [{**h, "inflight": activity.get(h["name"])} for h in hosts]
+        stats = store.latest()
+        for h in hosts:
+            latest = next((r for r in stats if r.get('selected', {}).get('device') == (h.get('device_id') or 'server:' + h['name'])), {})
+            h['tokens_per_s'] = latest.get('tokens_per_s')
+            h['last_error'] = (latest.get('error') or {}).get('message')
+        data = device_tests.inventory(hosts, nodes, sessions)
+        outcomes = await asyncio.to_thread(dash.gpu_outcomes, data["devices"], nodes.get("home", []), _dash_name_of())
+        last_tested = store.last_tested()
+        for device in data["devices"]:
+            device["last_tested_at"] = last_tested.get(device["id"])
+            for g in device["gpus"]:
+                g["outcomes"] = outcomes.get(device["id"], {}).get(str(g["index"]))
+        store.inventory(data)
+        return data
+
+    @app.on_event("startup")
+    async def start_inventory_recording():
+        async def record():
+            while True:
+                try:
+                    await device_inventory()
+                except Exception:
+                    __import__("logging").getLogger(__name__).exception("Inventory persistence failed")
+                await asyncio.sleep(10)
+        state['inventory_recorder'] = asyncio.create_task(record())
+
+    @app.on_event("shutdown")
+    async def stop_inventory_recording():
+        task = state.get('inventory_recorder')
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @app.get("/gpu/devices")
+    async def gpu_devices():
+        return await device_inventory()
+
+    @app.get("/gpu/devices/{device_id}/history")
+    async def gpu_device_history(device_id: str, range: str = "1h", gpu_index: str = None):
+        if range not in ("1h", "6h", "24h", "7d"):
+            return JSONResponse({"error": "invalid range"}, status_code=400)
+        data = await device_inventory()
+        d = next((d for d in store.devices() if d["id"] == device_id), None)
+        if d is None:
+            return JSONResponse({"error": "device_unknown"}, status_code=404)
+        gpu = state.get("gpu")
+        samples = store.history(604800)
+        return await asyncio.to_thread(device_history.read_history, events.db_path, d, range,
+                                       samples, _dash_name_of(), gpu_index=gpu_index)
+
+    @app.get("/gpu/devices/{device_id}")
+    async def gpu_device(device_id: str):
+        data = await device_inventory()
+        d = next((d for d in store.devices() if d["id"] == device_id), None)
+        if d is None:
+            return JSONResponse({"error": "device_unknown"}, status_code=404)
+        history = await asyncio.to_thread(device_history.read_history, events.db_path, d, "7d", {}, _dash_name_of())
+        return {**d, "recent_events": history["recent_events"], "recent_errors": history["recent_errors"],
+                "events_available": history["events_available"]}
+
+    class StagingGuard:
+        # Pure ASGI: avoid creating an extra task/stream around every response.
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if not staging or scope["type"] != "http":
+                return await self.app(scope, receive, send)
+            path = scope["path"]
+            response = None
+            if scope["method"] not in ("GET", "HEAD") and path not in ("/gpu/test", "/gpu/test/batch") and not path.startswith("/gpu/test/batches"):
+                response = JSONResponse({"error": "staging is read-only except diagnostics"}, status_code=403)
+            elif path in ("/gpu/overview", "/gpu/nodes", "/gpu/models", "/gpu/history", "/gpu/stats/models", "/gpu/feed"):
+                try:
+                    await source.refresh(state["client"])
+                    payload = store.latest_telemetry(path) if source.payloads.get(path) else {"telemetry_available": False}
+                    # PASS K: include staging diagnostics without writing production data.
+                    if path == '/gpu/feed':
+                        local = dash.feed(['route'], 24, 500, '', _dash_name_of())
+                        payload = {**(payload or {}), 'events': (payload or {}).get('events', []) + local['events']}
+                    response = JSONResponse(payload)
+                except Exception:
+                    response = JSONResponse({"telemetry_available": False, "error": "production telemetry unavailable",
+                                             "hosts": [], "home": [], "sites": [], "stats": {}, "queue": {}, "status": "unavailable"})
+            if response is not None:
+                return await response(scope, receive, send)
+            return await self.app(scope, receive, send)
+
+    if staging:
+        app.add_middleware(StagingGuard)
+
     @app.get("/gpu/feed")
     async def gpu_feed(cats: str = "", hours: float = 24, limit: int = 150, q: str = ""):
         """Filtered operational events (yield/resume, failover, circuit, shed, error, lease[, request])."""
         cl = [c.strip() for c in cats.split(",") if c.strip()]
         return await asyncio.to_thread(dash.feed, cl, hours, limit, q, _dash_name_of())
+
+    @app.get("/gpu/routing/live")
+    async def gpu_routing_live():
+        gpu = state.get("gpu")
+        hosts = gpu.snapshot() if gpu else []
+        slots = sum(h["slots"] for h in hosts) if hosts and all(isinstance(h.get("slots"), int) for h in hosts) else None
+        return dash.routing_live(slots)
 
     @app.get("/gpu/events")
     async def gpu_events(limit: int = 50, kind: str = "", exclude: str = "gpu_ingest"):
@@ -1315,6 +1504,33 @@ def _build_app() -> FastAPI:
                              exclude=exclude or None)
         return JSONResponse({"stats": events.stats(), "events": rows})
 
+    @app.get("/gpu/events/history")
+    async def gpu_events_history(page: int = 1, limit: int = 50, type: str = "",
+                                 severity: str = "", device: str = "", gpu: str = "",
+                                 model: str = "", q: str = "", since: float | None = None,
+                                 until: float | None = None, export: str = ""):
+        data = dash.events_history(page=1 if export == "csv" else page, limit=500 if export == "csv" else limit,
+                                   event_type=type, severity=severity, device=device, gpu=gpu,
+                                   model=model, q=q, since=since, until=until)
+        if export != "csv":
+            return data
+        import csv
+        import io
+        out = io.StringIO()
+        writer = csv.writer(out)
+        page = 1
+        keys = ("id", "ts", "kind", "state", "device", "gpu_index", "model", "why", "status", "latency_ms", "wait_ms")
+        writer.writerow(keys)
+        while True:
+            writer.writerows([row.get(key) for key in keys] for row in data["events"])
+            if page * 500 >= data["total"]:
+                break
+            page += 1
+            data = dash.events_history(page=page, limit=500, event_type=type,
+                                       severity=severity, device=device, gpu=gpu,
+                                       model=model, q=q, since=since, until=until)
+        return Response(out.getvalue(), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=fleet-events.csv"})
+
     async def _fetch_tags(url: str):
         # A stalled Ollama daemon must not stall the dashboard tabs.  The shared
         # client may have a generous request timeout for inference traffic, so
@@ -1326,7 +1542,9 @@ def _build_app() -> FastAPI:
                 timeout=float(os.environ.get("GPU_MODELS_TIMEOUT_S", "4")),
             )
             r.raise_for_status()
-            return url, r.json().get("models", [])
+            discovered = r.json().get("models", [])
+            store.telemetry("discovery:" + url, {"models": discovered})
+            return url, discovered
         except Exception:
             return url, []
 
@@ -1343,7 +1561,7 @@ def _build_app() -> FastAPI:
         hosts = []
         for url, models in pairs:
             hosts.append({"url": url, "name": names.get(url, url), "is_self": url in selfurls,
-                          "models": [{"name": m.get("name"), "size_gb": round((m.get("size") or 0)/1e9, 1),
+                          "models": [{"name": m.get("name"), "digest": m.get("digest"), "size": m.get("size"), "size_gb": round((m.get("size") or 0)/1e9, 1),
                                       "params": (m.get("details") or {}).get("parameter_size"),
                                       "quant": (m.get("details") or {}).get("quantization_level"),
                                       "family": (m.get("details") or {}).get("family")} for m in models]})
@@ -1371,6 +1589,121 @@ def _build_app() -> FastAPI:
                 m["success_rate"] = round(100*s["ok"]/s["count"]) if s and s["count"] else None
         return JSONResponse({"hosts": hosts})
 
+    async def targeted_test(p, admit=None):
+        cancelled = False
+        t0 = time.monotonic()
+        # PASS K: real diagnostic lifecycle, sharing the existing event DB.
+        from dashboard_api import route_event
+        p = {**p, 'run_id': __import__('uuid').uuid4().hex}
+        route_started = None
+        route_queued = time.time()
+        route_event(events, p['run_id'], p.get('model'), 'queued', device=p.get('device'), queued_at=route_queued)
+
+        async def targeted():
+            nonlocal route_started
+            data = await device_inventory()
+            gpu = state.get("gpu")
+            hosts = gpu.snapshot() if gpu else []
+            if staging:
+                hosts = source.hosts
+            elif gpu:
+                hosts = [{**h, "diagnostic_transport": (gpu.host_cfg(h.get("url", "")) or {}).get("diagnostic_transport", "fleet")} for h in hosts]
+            if admit is not None and not admit():
+                return None
+            # PASS K: admission has completed; GPU remains unknown until confirmed.
+            route_started = time.time()
+            route_event(events, p['run_id'], p.get('model'), 'routed', device=p.get('device'),
+                        queued_at=route_queued)
+            route_event(events, p['run_id'], p.get('model'), 'started', device=p.get('device'),
+                        queued_at=route_queued, started_at=route_started)
+            return await device_tests.run(p, data, hosts, state["client"], UPSTREAM, staging,
+                                          local_resps=state.setdefault("local_resps", set()),
+                                          yield_status=_yield_status)
+
+        try:
+            data = await device_inventory()
+            d = next((d for d in data['devices'] if d['id'] == p.get('device')), {})
+            p.setdefault('gpu', d.get('gpus'))
+            out = await scheduler.run(d.get('machine_id'), lambda: asyncio.wait_for(targeted(), device_tests.timeout_s(p.get("timeout_s"))))
+            if out is None:
+                return None
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            out = device_tests.result(p)
+            out["error"] = {"code": "timeout", "message": "Device test timed out"}
+        except asyncio.CancelledError:
+            cancelled = True
+            out = device_tests.result(p)
+            out["error"] = {"code": "timeout", "message": "Batch deadline exceeded"}
+        except Exception:
+            out = device_tests.result(p)
+            out["error"] = {"code": "controller_unreachable", "message": "Device inventory unavailable"}
+        out["elapsed_ms"] = round((time.monotonic() - t0) * 1000, 1)
+        event_id = events.log("test", path="/gpu/test", model=p.get("model"),
+                   why=json.dumps({"selected": out["selected"], "actual": out["actual"], "error": out["error"], "tokens_per_s": out["tokens_per_s"]}),
+                   status=200 if out["ok"] else 502, duration_ms=out["elapsed_ms"],
+                   prompt=str(p.get("prompt") or "")[:2000], reply=out["response"])
+        # PASS K: completion identity comes only from the actual diagnostic result.
+        route_event(events, p['run_id'], p.get('model'), 'finished' if out['ok'] else 'error',
+                    device=out['actual'].get('device') or p.get('device'), gpu_index=out['actual'].get('gpu'),
+                    queued_at=route_queued, started_at=route_started)
+        out['source_event_id'] = event_id
+        store.save_test(p, out)
+        if cancelled:
+            raise asyncio.CancelledError
+        return out
+
+    from diagnostic_batches import DiagnosticBatches
+    batches = DiagnosticBatches(store, targeted_test, scheduled_execute=targeted_test)
+
+    @app.get("/gpu/test/batches/active")
+    async def active_test_batches():
+        return {"batches": store.active_batches()}
+
+    @app.get("/gpu/test/batches/{batch_id}")
+    async def get_test_batch(batch_id: str):
+        state = store.get_batch(batch_id)
+        return state if state else JSONResponse({"error": "Batch not found"}, status_code=404)
+
+    @app.post("/gpu/test/batches")
+    async def start_test_batch(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object required")
+            return batches.start(body, await device_inventory())
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.post("/gpu/test/batches/{batch_id}/stop")
+    async def stop_test_batch(batch_id: str):
+        state = await batches.stop(batch_id)
+        return state if state else JSONResponse({"error": "Batch not found"}, status_code=404)
+
+    # PASS K: latest/history aliases use the existing staging-isolated store.
+    @app.get("/gpu/tests/history")
+    async def test_history(device: str, model: str):
+        return {"results": store.test_history(device, model)}
+
+    @app.get("/gpu/tests/latest")
+    @app.get("/gpu/test/results")
+    async def test_results():
+        return {"results": store.latest()}
+
+    @app.get("/gpu/test/presets")
+    async def test_presets():
+        return {"presets": device_tests.presets()}
+
+    @app.post("/gpu/test/batch")
+    async def test_batch(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object required")
+            data = await device_inventory()
+            return await device_tests.batch(body, data, targeted_test, save_skipped=store.save_test)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     @app.post("/gpu/test")
     async def gpu_test(request: Request):
         """Quick smoke-test: send 'Reply with OK only' to a model on a host.
@@ -1382,21 +1715,40 @@ def _build_app() -> FastAPI:
             p = await request.json()
         except Exception:
             return JSONResponse({"error": "bad json"}, status_code=400)
+        if not isinstance(p, dict):
+            return JSONResponse({"error": "JSON object required"}, status_code=400)
+        if p.get("device") is not None:
+            try:
+                p = device_tests.prompt_body(p)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse(await targeted_test(p))
+        if staging:
+            out = device_tests.result(p)
+            out["error"] = {"code": "targeting_unsupported", "message": "Staging diagnostics require a device"}
+            store.save_test(p, out)
+            return JSONResponse(out)
         host = p.get("host"); model = p.get("model")
         prompt = (p.get("prompt") or "Reply with exactly: OK")[:2000]
         if not host or not model:
             return JSONResponse({"error": "host and model required"}, status_code=400)
         base = host.rstrip("/")
-        _g = state.get("gpu")
-        _hy = next((h for h in (_g.snapshot() if _g else []) if (h.get("url") or "").rstrip("/") == base and h.get("yielded")), None)
-        if _hy is None and _g is not None:
-            _me = next((h for h in _g.snapshot() if h.get("is_self")), None)
-            if _me and _yield_status().get("yielded") and base in (UPSTREAM, (_me.get("url") or "").rstrip("/")):
-                _hy = {"yield_reason": _yield_status().get("yield_reason")}
-        if _hy is not None:
-            return JSONResponse({"ok": False, "host": host, "model": model, "yielded": True,
-                                 "error": "host has user activity; tests are not sent to it (" + str(_hy.get("yield_reason")) + ")"},
-                                status_code=409)
+        if p.get("manual") is not True:
+            gpu = state.get("gpu")
+            hosts = gpu.snapshot() if gpu else []
+            active = next((h for h in hosts
+                           if (h.get("url") or "").rstrip("/") == base
+                           and (h.get("user_active") or h.get("yielded"))), None)
+            local = _yield_status()
+            local_urls = {UPSTREAM.rstrip("/")} | {
+                (h.get("url") or "").rstrip("/") for h in hosts if h.get("is_self")}
+            if active is None and base in local_urls and (local.get("user_active") or local.get("yielded")):
+                active = local
+            if active is not None:
+                return JSONResponse({"ok": False, "host": host, "model": model, "yielded": True,
+                                     "error": "host has user activity; tests are not sent to it (" + str(active.get("yield_reason")) + ")"},
+                                    status_code=409)
+        diagnostic_headers = {"x-fleet-hop": "1", "x-fleet-diagnostic": "1"}
         t0 = time.monotonic()
         reply = None
         err = None
@@ -1407,7 +1759,7 @@ def _build_app() -> FastAPI:
         caps = state["caps"].get(model)
         if caps is None:
             try:
-                _sr = await state["client"].post(base + "/api/show", json={"model": model}, timeout=15)
+                _sr = await state["client"].post(base + "/api/show", headers=diagnostic_headers, json={"model": model}, timeout=15)
                 if _sr.status_code < 400:
                     caps = _ms.kind_from_show(_sr.json())
                     state["caps"].put(model, caps)
@@ -1415,7 +1767,7 @@ def _build_app() -> FastAPI:
                 caps = None
         if caps and caps.get("embedding"):
             try:
-                r = await state["client"].post(base + "/api/embed", json={"model": model, "input": "hello fleet"})
+                r = await state["client"].post(base + "/api/embed", headers=diagnostic_headers, json={"model": model, "input": "hello fleet"})
                 vec = ((r.json().get("embeddings") or [[]])[0]) if r.status_code < 400 else []
                 dur = round((time.monotonic() - t0) * 1000, 1)
                 events.log("test", path="/gpu/test", model=model, chosen_upstream=host, status=r.status_code,
@@ -1431,7 +1783,7 @@ def _build_app() -> FastAPI:
         try:
             if skip_chat:
                 raise RuntimeError("completion-only model: skipping /api/chat")
-            r = await state["client"].post(base + "/api/chat", json={
+            r = await state["client"].post(base + "/api/chat", headers=diagnostic_headers, json={
                 "model": model, "stream": False,
                 "messages": [{"role": "user", "content": prompt}],
                 "options": {"num_predict": 128}})
@@ -1451,7 +1803,7 @@ def _build_app() -> FastAPI:
         # 2) /api/generate fallback
         if reply is None:
             try:
-                r = await state["client"].post(base + "/api/generate", json={
+                r = await state["client"].post(base + "/api/generate", headers=diagnostic_headers, json={
                     "model": model, "stream": False, "prompt": prompt,
                     "options": {"num_predict": 128}})
                 status = r.status_code
@@ -1467,7 +1819,7 @@ def _build_app() -> FastAPI:
             caps = None
             try:
                 r = await state["client"].post(base + "/api/show",
-                                               json={"model": model})
+                                               headers=diagnostic_headers, json={"model": model})
                 if r.status_code < 400:
                     caps = r.json().get("capabilities")
             except Exception:
@@ -1972,12 +2324,14 @@ def _build_app() -> FastAPI:
         return resp
 
     async def _proxy_once(request: Request) -> StreamingResponse | Response:
-        path = request.url.path
+        pinned = getattr(request.state, "pinned_diagnostic", False)
+        path = "/api/generate" if pinned else request.url.path
         t0 = time.monotonic()
-        routed = path in ("/api/chat", "/api/generate", "/v1/chat/completions",
+        diagnostic = pinned and getattr(request.state, "manual_diagnostic", False)
+        routed = not diagnostic and path in ("/api/chat", "/api/generate", "/v1/chat/completions",
                           "/v1/completions", "/v1/embeddings", "/api/embed",
                           "/api/embeddings")
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() not in {"x-fleet-diagnostic", "x-fleet-diagnostic-token"}}
         body = await request.body()
         model = None
         stream = False
@@ -2000,7 +2354,7 @@ def _build_app() -> FastAPI:
                 expect = opts["num_predict"]
             elif isinstance(body_json.get("max_tokens"), (int, float)):
                 expect = body_json["max_tokens"]  # OpenAI-compatible
-            if request.headers.get(HOP_HEADER):
+            if pinned or request.headers.get(HOP_HEADER):
                 # already forwarded by a peer front: serve here, never bounce back
                 target = UPSTREAM
             else:
@@ -2048,7 +2402,7 @@ def _build_app() -> FastAPI:
                 events.log("routing", chosen_upstream="refused", why=why, model=model, client=client)
                 return JSONResponse({"error": "this host's GPU is reserved for a render; retry later or use another provider",
                                      "lease_until": lease.get("until")}, status_code=503, headers={"Retry-After": str(_proxy_lease_retry_after())})
-        if routed and target == UPSTREAM and _yield_status().get("yielded") and not request.headers.get(HOP_HEADER):
+        if routed and target == UPSTREAM and _yield_status().get("yielded") and not pinned and not request.headers.get(HOP_HEADER):
             # This host's user is active: wait (up to the caller's queue limit) for another eligible
             # host to free up, never serve locally. Hermes /v1 callers get the short JEV_V1_MAX_WAIT.
             _deadline = time.monotonic() + _proxy_queue_wait(request)
@@ -2065,7 +2419,7 @@ def _build_app() -> FastAPI:
             return JSONResponse({"error": "this host is reserved for its user's GPU use; retry shortly or use another provider",
                                  "yield_until": st.get("yield_until")}, status_code=503,
                                 headers={"Retry-After": str(min(left, 30)), "X-Fleet-Yielded": "1"})
-        if routed and with_suppress:
+        if routed and with_suppress and not pinned:
             patch = await _num_ctx_variant(path, with_suppress, target)
             v1_native = None
             if isinstance(patch, str):
@@ -2098,6 +2452,25 @@ def _build_app() -> FastAPI:
         request.state.chosen_url = queue_target if target != UPSTREAM else None
         if routed and target != UPSTREAM:
             headers[HOP_HEADER] = "1"
+        # PASS K: real proxy lifecycle; unknown site PC/GPU attribution stays null.
+        from dashboard_api import route_event
+        route_id = getattr(request.state, 'route_id', None) or __import__('uuid').uuid4().hex
+        request.state.route_id = route_id
+        route_start = None
+        route_queued = time.time()  # LIVE ROUTING: real admission start, reused by every phase.
+        route_cfg = (gpu.host_cfg(queue_target) or {}) if gpu is not None and hasattr(gpu, 'host_cfg') else {}
+        route_device = route_cfg.get('device_id') or ('server:' + route_cfg['name'] if route_cfg.get('name') and not route_cfg.get('tunnel') and '.tunnel.fleet' not in route_cfg.get('url', '') else None)
+        def emit_route(phase):
+            nonlocal route_start
+            if phase == 'started':
+                route_start = time.time()
+            if routed:
+                route_event(events, route_id, model, phase, device=route_device,
+                            gpu_index=route_cfg.get('gpu_index'), queued_at=route_queued,
+                            started_at=route_start,
+                            fallback_from=getattr(request.state, 'route_previous_device', None))
+                if phase == 'error':
+                    request.state.route_previous_device = route_device
         upstream_path = "/api/chat" if v1_native is not None else path
         url = f"{target}{upstream_path}"
         # Per-request timeout belongs on build_request(): httpx >=0.20 stores
@@ -2121,6 +2494,7 @@ def _build_app() -> FastAPI:
             wait_s = _proxy_queue_wait(request)
             prio = fleet_lb.classify_priority(request.headers, path)
             who = fleet_lb.client_key(request.headers, request.client.host if request.client else None)
+            emit_route('queued')  # PASS K: entered real admission queue
             acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s))
             gone = asyncio.ensure_future(_poll_client_disconnect(request))
             try:
@@ -2135,6 +2509,7 @@ def _build_app() -> FastAPI:
                     await acq
                 except BaseException:
                     pass
+                emit_route('error')  # PASS K: client left the queue
                 events.log("error", path=path, model=model, stream=stream, client=who,
                            chosen_upstream=target, status=499,
                            why="client disconnected while queued for a slot",
@@ -2144,6 +2519,7 @@ def _build_app() -> FastAPI:
             try:
                 slot_token = acq.result()
             except (fleet_lb.QueueFull, fleet_lb.QueueTimeout) as qexc:
+                emit_route('error')  # PASS K: actual admission rejection
                 full = isinstance(qexc, fleet_lb.QueueFull)
                 ra = queue.retry_after(queue_target, _proxy_busy_retry_after())
                 why = (f"queue full ({qexc})" if full else
@@ -2154,8 +2530,10 @@ def _build_app() -> FastAPI:
                     {"error": f"fleet busy: {why}; retry in {ra}s",
                      "retry_after": ra, "queue_depth": queue.depth()},
                     status_code=503, headers={"Retry-After": str(ra)})
+            emit_route('routed')  # LIVE ROUTING: slot acquired; chosen target is now admitted.
         else:
             slot_token = None
+            emit_route('routed')
         status = None
         send_watch = None
         try:
@@ -2163,6 +2541,7 @@ def _build_app() -> FastAPI:
             # (cold model load can take minutes). The streaming watcher below
             # starts only after send() returns, so race send() itself here —
             # otherwise the slot booked above leaks until the read timeout.
+            emit_route('started')  # PASS K: actual upstream send
             send_task = asyncio.ensure_future(state["client"].send(req, stream=True))
             send_watch = asyncio.ensure_future(_poll_client_disconnect(request))
             try:
@@ -2186,7 +2565,7 @@ def _build_app() -> FastAPI:
             send_watch.cancel()
             resp = send_task.result()
             status = resp.status_code
-            if target == UPSTREAM:  # tracked so a yielded host can abort in-flight work (user_yield.inflight_abort_s)
+            if target == UPSTREAM and not diagnostic:  # tracked so a yielded host can abort in-flight work (user_yield.inflight_abort_s)
                 state.setdefault("local_resps", set()).add(resp)
             if (routed and gpu is not None and target != UPSTREAM
                     and not getattr(request.state, "tried", None)
@@ -2320,6 +2699,7 @@ def _build_app() -> FastAPI:
                         elif (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                             state["model_affinity"].pop(model, None)
                     if routed:
+                        emit_route('finished' if completed and status and 200 <= status < 400 else 'error')  # PASS K
                         extra = {"why": err_why} if err_why else {}
                         events.log("request" if completed else "error", path=path, model=model, stream=stream,
                                    client=request.client.host if request.client else None,
@@ -2329,6 +2709,7 @@ def _build_app() -> FastAPI:
             return StreamingResponse(_iter_with_release(), status_code=resp.status_code,
                                      headers=fwd, media_type=media_type_out)
         except httpx.TimeoutException as _tex:
+            emit_route('error')  # PASS K: real upstream timeout
             if send_watch is not None and not send_watch.done():
                 send_watch.cancel()
             # Upstream never responded in time (send-phase timeout — nothing
@@ -2358,6 +2739,7 @@ def _build_app() -> FastAPI:
             if send_watch is not None and not send_watch.done():
                 send_watch.cancel()
             if routed:
+                emit_route('error')  # PASS K: failed proxy execution
                 if gpu is not None:
                     gpu.end_request(queue_target, slot_token)
                     gpu.note_upstream_fail(queue_target)
@@ -2472,7 +2854,7 @@ def _build_app() -> FastAPI:
     # Must be registered before the catch-all proxy route below.
     try:
         import fleet_node
-        if fleet_node.enabled():
+        if fleet_node.enabled() and not staging:
             fleet_node.mount(app, lambda: [h.get("name") for h in (state["gpu"].hosts.load() if state.get("gpu") else [])], state)
     except Exception as e:  # never let the optional control channel stop the front
         print(f"fleet_node: control channel NOT mounted: {e}", flush=True)
@@ -2514,9 +2896,9 @@ if __name__ == "__main__":
     import asyncio
     import uvicorn
 
-    host = os.environ.get("JEV_HOST", "0.0.0.0")
+    host = "127.0.0.1" if os.environ.get("FLEET_STAGING") == "1" else os.environ.get("JEV_HOST", "0.0.0.0")
     servers = [uvicorn.Config(app, host=host,
-                              port=int(os.environ.get("JEV_PORT", "11434")),
+                              port=int(os.environ.get("FRONT_PORT", os.environ.get("JEV_PORT", "11434"))),
                               log_level="warning",
                               timeout_graceful_shutdown=int(os.environ.get("JEV_SHUTDOWN_GRACE_S", "5")))]
 
@@ -2525,7 +2907,7 @@ if __name__ == "__main__":
     # pair auto-generated next to this file; agents use FLEET_TLS_INSECURE=1
     # (or FLEET_CA_FILE=<hub cert>) when pushing over https.
     tls_port = os.environ.get("JEV_TLS_PORT")
-    if tls_port:
+    if tls_port and os.environ.get("FLEET_STAGING") != "1":
         tls_cert = os.environ.get("JEV_TLS_CERT")
         tls_key = os.environ.get("JEV_TLS_KEY")
         if not (tls_cert and tls_key):

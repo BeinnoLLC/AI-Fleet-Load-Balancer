@@ -77,7 +77,7 @@ class EventLog:
             except Exception:
                 pass  # column already exists
 
-    def log(self, kind: str, **fields) -> None:
+    def log(self, kind: str, **fields) -> int | None:
         """Best-effort insert; never raises."""
         try:
             now = time.time()
@@ -99,18 +99,30 @@ class EventLog:
                 fields.get("reply"),
             )
             with self._lock:
-                self._conn.execute(_INSERT, row)
+                cursor = self._conn.execute(_INSERT, row)
                 self._conn.commit()
+                return cursor.lastrowid
         except Exception:
             pass
 
-    def recent(self, limit: int = 100, kind: str | None = None):
+    def recent(self, limit: int = 100, kind: str | None = None,
+               exclude: str | None = None):
         try:
             q = "SELECT * FROM events"
             args: list = []
+            where: list = []
             if kind:
-                q += " WHERE kind=?"
+                where.append("kind=?")
                 args.append(kind)
+            if exclude:
+                # heartbeat kinds ('gpu_ingest', ...) would otherwise fill the
+                # newest N rows with all-null payloads and blank every column.
+                kinds = [k for k in (x.strip() for x in exclude.split(",")) if k]
+                if kinds:
+                    where.append("kind NOT IN (%s)" % ",".join("?" * len(kinds)))
+                    args.extend(kinds)
+            if where:
+                q += " WHERE " + " AND ".join(where)
             q += " ORDER BY id DESC LIMIT ?"
             args.append(int(limit))
             cols = [c[1] for c in self._conn.execute("PRAGMA table_info(events)")]

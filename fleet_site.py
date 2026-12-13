@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import re
+import socket
 import threading
 import time
 import urllib.parse
@@ -29,7 +30,7 @@ log = logging.getLogger("fleet_site")
 DEFAULT_PROFILES = [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192},
                     {"min_vram_gb": 0, "models": ["qwen2.5:3b", "llama3.2:3b"], "ctx": 8192}]
 FORBIDDEN = re.compile(r"^(glm|clef)", re.I)   # never on these 6-8 GB cards
-NODE_FILES = ["fleet_idle.py", "fleet_nodeagent.py", "fleet_models.py", "fleet_platform.py", "user_gpu.py", "fleet_client.py", "fleet_sign.py", "VERSION"]
+NODE_FILES = ["fleet_idle.py", "fleet_nodeagent.py", "fleet_diagnostic.py", "fleet_models.py", "fleet_platform.py", "user_gpu.py", "fleet_client.py", "fleet_sign.py", "VERSION"]
 ONLINE_S = 40.0
 SLUG = re.compile(r"[^a-z0-9_-]+")
 
@@ -56,6 +57,7 @@ class Site:
             self.store = os.environ.get("FLEET_SITE_MODELS") or os.path.join(self.dir, "models")
             self.assets = os.path.join(self.dir, "assets")
             os.makedirs(self.assets, exist_ok=True)
+        self.controller_id = fp.load_conf().get("FLEET_NODE_NAME") or socket.gethostname().lower()
         self.lock = threading.RLock()
         self.pcs: dict[str, dict] = {}       # name -> live info (ip, last sync, models, gpus, yielded, inflight, fails)
         self.meta_path = os.path.join(self.dir, "site.json")
@@ -165,6 +167,7 @@ class Site:
 
     def abort_inflight(self, name):
         for c in list(self.conns.get(name, ())):
+            c.fleet_cancelled = True
             try:
                 if c.sock:
                     c.sock.shutdown(2)
@@ -225,7 +228,7 @@ class Site:
             p.update(ip=ip, port=int(body.get("serve_port") or 11434), vram_gb=round(vram, 1), enrolled=time.time(), inflight=0, fails=0, open_until=0)
         self.fst.audit("pc_enroll", name=name, ip=ip, status=v["status"], vram_gb=round(vram, 1), persistent=body.get("persistent"))
         install = self.install_wanted(name, ip)
-        return {"ok": True, "name": name, "status": v["status"], "token": tok, "install": install, "config": self.config_for(vram)}
+        return {"ok": True, "name": name, "node_id": v["node_id"], "status": v["status"], "token": tok, "install": install, "config": self.config_for(vram)}
 
     def node_auth(self, token: str):
         n, v = self.fst.node_by_token(token)
@@ -297,7 +300,9 @@ class Site:
             if v.get("role") != "pc":
                 continue
             p = self.pcs.get(n, {})
-            out.append({"name": n, "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
+            out.append({"name": n, "node_id": v.get("node_id") or n, "heartbeat_at": p.get("ts"), "inventory_at": p.get("ts"),
+                        "gizmo_at": self.gizmo_ok_ts or None, "gpus": p.get("gpus") or [], "ollama_ok": p.get("ollama_ok"),
+                        "model_inventory": p.get("models") or [], "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
                         "gizmo": self._gizmo_view(n), "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
@@ -307,14 +312,14 @@ class Site:
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
+    NODE_FIELDS = ("node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
 
     def _node_extra(self, n) -> dict:
         """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
         row = next((r for r in self.pc_list() if r["name"] == n), {})
         out = {k: row.get(k) for k in self.NODE_FIELDS}
         g = row.get("gizmo") or {}
-        out.update(locked=g.get("locked"), session_user=g.get("user"), customer_active=bool(g.get("session")))
+        out.update(locked=g.get("locked"), session_user=g.get("user"), customer_active=g.get("session"))
         out.update(self.row_extra.get(n, {}))
         return out
 
@@ -333,7 +338,18 @@ class Site:
                 gp.append({**g, "name": f"{n}: {g.get('name')}", "index": len(gp)})
             for m in p.get("models", []):
                 models[m["name"]] = m
-        return {"gpus": gp, "models": list(models.values()), "slots": max(slots, 0), "yielded": slots == 0, "yield_reason": "no PC is locked and free in Gizmo" if slots == 0 else None,
+        present = {r["name"] for r in nodes}
+        for row in self.pc_list():
+            if row["name"] not in present:
+                nodes.append(row)
+                present.add(row["name"])
+        for name, g in self.gizmo.items():
+            if name not in present and not any(self._gz(n) is g for n in present):
+                nodes.append({"name": name, "node_id": "gizmo:" + name, "gizmo": self._gizmo_view(name),
+                              "gizmo_at": self.gizmo_ok_ts or None, "online": None, "models": []})
+        for row in nodes:
+            row["models"] = row.pop("model_inventory", row.get("models", []))
+        return {"supports_device_targeting": True, "gpus": gp, "models": list(models.values()), "slots": max(slots, 0), "yielded": slots == 0, "yield_reason": "no PC is locked and free in Gizmo" if slots == 0 else None,
                 "nodes": nodes, "version": fc.current_release().get("version")}
 
     # ---- router ----
@@ -356,6 +372,8 @@ class Site:
     def handle(self, method: str, path: str, headers: dict, body: bytes):
         """Tunnel/router entry: -> (status, headers, iterator)."""
         pth = path.split("?")[0]
+        if method == "POST" and pth == "/gpu/test":
+            return self.diagnostic(json.loads(body or b"{}"))
         if method == "GET" and pth in ("/api/tags", "/v1/models"):
             ms = {}
             for n, p in self.pcs.items():
@@ -419,6 +437,95 @@ class Site:
             return r.status, {k: v for k, v in r.getheaders() if k.lower() in ("content-type",)}, gen()
         retry = "3" if model and any(self.online(p) for p in self.pcs.values()) else "10"
         return 503, {"content-type": "application/json", "retry-after": retry}, iter([json.dumps({"error": "no PC available for this request"}).encode()])
+
+    def diagnostic(self, body):
+        # Tunnel cancellation can arrive while the handler is blocked in a worker
+        # response. Keep serialization here, independently of the hub's lock.
+        from fleet_diagnostic import result, timeout_s
+        locks = self.__dict__.setdefault("_diagnostic_locks", {})
+        lock = locks.setdefault(str(body.get("device")), threading.Lock())
+        if not lock.acquire(timeout=timeout_s(body.get("timeout_s"))):
+            out = result(body)
+            out["error"] = {"code": "timeout", "message": "Worker diagnostic is still running"}
+            return 200, {"content-type": "application/json"}, iter([json.dumps(out).encode()])
+        try:
+            return self._diagnostic_locked(body)
+        finally:
+            lock.release()
+
+    def _diagnostic_locked(self, body):
+        from fleet_diagnostic import result, timeout_s
+        out = result(body)
+        start = time.monotonic()
+
+        def finish(code=None, message=None):
+            if code:
+                out["ok"] = False
+                out["error"] = {"code": code, "message": message}
+            out["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)
+            return 200, {"content-type": "application/json"}, iter([json.dumps(out).encode()])
+
+        if body.get("controller") not in (None, self.controller_id):
+            return finish("device_mismatch", "Selected controller differs from this controller")
+        nodes = self.fst._read().get("nodes", {})
+        found = [(n, v) for n, v in nodes.items() if v.get("role") == "pc" and (v.get("node_id") or n) == body.get("device")]
+        if len(found) != 1:
+            return finish("device_unknown", "No enrolled worker with that identity")
+        n, v = found[0]
+        p = self.pcs.get(n, {})
+        if v.get("status") != "approved" or not self.online(p):
+            return finish("device_offline", "Worker is not approved and online")
+        if not any(m.get("name") == body.get("model") for m in p.get("models", [])):
+            return finish("model_unavailable", "Model is not installed on selected worker")
+        conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=timeout_s(body.get("timeout_s")))
+        out["user_active"] = bool(self.effective_yield(n, p))
+
+        manual = body.get("manual") is True
+        conn.fleet_cancelled = False
+        if not manual and out["user_active"]:
+            conn.close()
+            return finish("reserved_for_user", "Worker is reserved for its user")
+
+        def check_eligible():
+            if not manual and (conn.fleet_cancelled or self.effective_yield(n, p)):
+                raise PermissionError("Worker is reserved for its user")
+            current = self.fst._read().get("nodes", {}).get(n, {})
+            if current.get("status") != "approved" or not self.online(p):
+                raise ConnectionError("Worker is no longer approved and online")
+
+        try:
+            if not manual:
+                with self.lock:
+                    self.conns.setdefault(n, set()).add(conn)
+            check_eligible()
+            conn.request("POST", "/gpu/test", body=json.dumps(body), headers={"Content-Type": "application/json", "X-Fleet-Token": v["token"]})
+            response = conn.getresponse()
+            worker = json.loads(response.read())
+            check_eligible()
+            actual = worker.get("actual") or {}
+            if not actual:
+                return finish("targeting_unsupported", "Worker does not support pinned diagnostics")
+            if actual.get("device") != body["device"]:
+                out["actual"].update(actual)
+                return finish("device_mismatch", "Worker did not return the selected enrolled identity")
+            if actual.get("confirmed") is not True:
+                return finish("targeting_unsupported", "Worker cannot confirm identity")
+            out.update(worker)
+            out["actual"]["controller"] = self.controller_id
+            return finish()
+        except PermissionError as exc:
+            return finish("reserved_for_user", str(exc))
+        except TimeoutError:
+            return finish("timeout", "Worker timed out")
+        except Exception as exc:
+            if not manual and (conn.fleet_cancelled or self.effective_yield(n, p)):
+                return finish("reserved_for_user", "Worker is reserved for its user")
+            return finish("controller_unreachable", f"{p['ip']}:{p.get('port', 11434)}: {type(exc).__name__}: {exc}")
+        finally:
+            if not manual:
+                with self.lock:
+                    self.conns.get(n, set()).discard(conn)
+            conn.close()
 
     # ---- node bundle ----
     def node_bundle(self) -> bytes:
