@@ -106,28 +106,37 @@ def push(cfg: dict, gpus: list, extra: dict | None = None) -> dict:
         return json.loads(resp.read().decode() or "{}")
 
 
-def read_local_ollama_models() -> list:
-    """Fetch model list from local Ollama /api/tags endpoint."""
+def ollama_url(cfg: dict | None = None) -> str:
+    """The host's own Ollama. Inventory, unload and yield must all use the same one."""
+    return ((cfg or {}).get("OLLAMA_URL") or os.environ.get("OLLAMA_URL") or "http://127.0.0.1:11434").rstrip("/")
+
+
+def read_local_ollama_models(cfg: dict | None = None):
+    """This host's own /api/tags, or None when it could not be read (never a guessed list)."""
+    base = ollama_url(cfg)
     try:
-        ollama_url = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
-        r = urllib.request.urlopen(f"{ollama_url}/api/tags", timeout=5)
+        r = urllib.request.urlopen(f"{base}/api/tags", timeout=5)
         data = json.loads(r.read().decode())
-        models = []
-        for m in data.get("models", []):
-            models.append({
-                "name": m.get("name"),
-                "size": m.get("size"),
-                "details": m.get("details", {})
-            })
-        print(f"fleet-agent: fetched {len(models)} local models from {ollama_url}", file=sys.stderr)
+        models = [{"name": m.get("name"), "digest": m.get("digest"), "size": m.get("size"),
+                   "modified_at": m.get("modified_at"), "details": m.get("details", {})}
+                  for m in data.get("models", []) if m.get("name")]
+        print(f"fleet-agent: fetched {len(models)} local models from {base}", file=sys.stderr)
         return models
     except Exception as e:
         print(f"fleet-agent: model fetch failed: {e}", file=sys.stderr)
-        return []
+        return None
+
+
+def inventory_fields(models, at: float, error: str | None = None) -> dict:
+    if models is None:
+        return {"model_inventory_source": "own_ollama", "model_inventory_status": "unavailable",
+                "model_inventory_error": error or "local /api/tags unreadable"}
+    return {"models": models, "model_inventory_source": "own_ollama", "model_inventory_status": "verified",
+            "model_inventory_at": at}
 
 
 def _unload_models(cfg: dict) -> None:
-    base = cfg.get("OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
+    base = ollama_url(cfg)
     try:
         ps = json.loads(urllib.request.urlopen(f"{base}/api/ps", timeout=5).read().decode())
         for m in ps.get("models", []):
@@ -156,7 +165,7 @@ def main() -> int:
     interval = float(cfg.get("PUSH_INTERVAL", "5"))
     print(f"fleet-agent: pushing {cfg.get('FLEET_HOST_NAME', '?')} -> {cfg.get('FLEET_HUB_URL', '?')} every {interval}s", file=sys.stderr)
     models_ttl = 0.0  # refetch models every 60s or on error
-    cached_models = None
+    cached_models, models_at = None, 0.0
     while True:
         try:
             gpus = read_local_gpus()
@@ -171,17 +180,10 @@ def main() -> int:
                     print("fleet-agent: resume", file=sys.stderr)
                 ystat = ystate.status()
             if now >= models_ttl:
-                cached_models = read_local_ollama_models()
-                models_ttl = now + 60.0  # refetch every 60s
-            result = push(cfg, gpus, ystat)
-            if cached_models:
-                # Re-push with models included (overwrites the previous push)
-                print(f"fleet-agent: pushing {len(cached_models)} models to hub", file=sys.stderr)
-                url = f"{cfg.get('FLEET_HUB_URL', '').rstrip('/')}/gpu/ingest"
-                payload = {"host_name": cfg.get("FLEET_HOST_NAME", ""), "gpus": gpus, "token": cfg.get("FLEET_TOKEN", ""), "models": cached_models, **ystat}
-                req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
-                with urllib.request.urlopen(req, timeout=10) as resp:
-                    result = json.loads(resp.read().decode() or "{}")
+                cached_models, models_at = read_local_ollama_models(cfg), now
+                models_ttl = now + (60.0 if cached_models is not None else 15.0)
+            # One heartbeat carries GPUs, yield state and this host's own inventory.
+            result = push(cfg, gpus, {**ystat, **inventory_fields(cached_models, models_at)})
             nxt = result.get("next_s")
             if isinstance(nxt, (int, float)) and nxt > 0:
                 interval = float(nxt)

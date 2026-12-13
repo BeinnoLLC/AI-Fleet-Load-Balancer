@@ -182,6 +182,25 @@ def _url_port(url: str) -> int:
     return 80
 
 
+
+INVENTORY_KEYS = ("model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error")
+
+
+def _inventory_meta(models, source: str, received_at: float, reported: Optional[dict] = None) -> dict:
+    """Provenance for a host's model list: who produced it and when the hub received it.
+
+    received_at is the hub clock, never the agent's. A missing list is
+    'unavailable', never filled from another host.
+    """
+    reported = reported or {}
+    if isinstance(models, list):
+        return {"model_inventory_source": reported.get("model_inventory_source") or source,
+                "model_inventory_status": "verified", "model_inventory_at": received_at,
+                "model_inventory_error": None}
+    return {"model_inventory_source": reported.get("model_inventory_source") or source,
+            "model_inventory_status": "unavailable", "model_inventory_at": None,
+            "model_inventory_error": reported.get("model_inventory_error") or "inventory not reported"}
+
 class HostsFile:
     """Hot-reloading reader for the fleet host registry.
 
@@ -396,8 +415,10 @@ class FleetMonitor:
                                   for m in (tags.get("models") or []) if m.get("name")]
                     except Exception:
                         models = None
-                self.state[name] = {"url": url, "gpus": gpus, "ts": time.time(),
+                now_ts = time.time()
+                self.state[name] = {"url": url, "gpus": gpus, "ts": now_ts,
                                      "reachable": True, "is_self": True, "models": models,
+                                     **_inventory_meta(models, "own_ollama", now_ts),
                                      **(self.local_yield_fn() if self.local_yield_fn else {})}
                 for m in (models or []):
                     try:
@@ -410,9 +431,11 @@ class FleetMonitor:
                 r = await self._client.get(f"{url}/gpu/status", timeout=3.0)
                 data = r.json()
                 # A peer whose GPU is leased for a render serves no LLM traffic: never route to it.
+                now_ts = time.time()
                 self.state[name] = {"url": url, "gpus": data.get("gpus", []), "leased": bool(data.get("leased")),
-                                    "ts": time.time(), "reachable": True, "is_self": False,
+                                    "ts": now_ts, "reachable": True, "is_self": False,
                                     "models": data.get("models"),
+                                    **_inventory_meta(data.get("models"), "peer_own_ollama", now_ts),
                                     **{k: data.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
                                     "yielded": bool(data.get("yielded")), "yield_until": data.get("yield_until"),
                                     "yield_reason": data.get("yield_reason"),
@@ -464,7 +487,7 @@ class FleetMonitor:
 
     def ingest_sample(self, name: str, gpus: list[dict], models: Optional[list] = None,
                       yielded: Optional[dict] = None, telemetry: Optional[dict] = None,
-                      members: Optional[list] = None) -> bool:
+                      members: Optional[list] = None, inventory: Optional[dict] = None) -> bool:
         """Accept a pushed sample from a push-mode remote agent (out-of-LAN host).
 
         Mirrors what _poll_once does for pull hosts: update state so routing,
@@ -476,9 +499,17 @@ class FleetMonitor:
                       if h.get("name") == name and h.get("mode") == "push"), None)
         if entry is None:
             return False
+        now_ts = time.time()
+        prev = self.state.get(name) or {}
+        inv = _inventory_meta(models if isinstance(models, list) else None, "agent_push", now_ts, inventory)
+        if not isinstance(models, list) and (inventory or {}).get("model_inventory_status") is None                 and isinstance(prev.get("models"), list) and prev.get("model_inventory_at"):
+            # A heartbeat without an inventory keeps this host's own last list,
+            # with its original receipt time, so age/staleness stays honest.
+            models = prev["models"]
+            inv = {k: prev.get(k) for k in INVENTORY_KEYS}
         self.state[name] = {"url": entry.get("url"), "gpus": gpus if isinstance(gpus, list) else [],
-                            "ts": time.time(), "reachable": True, "is_self": False,
-                            "mode": "push", "models": models if isinstance(models, list) else None,
+                            "ts": now_ts, "reachable": True, "is_self": False,
+                            "mode": "push", "models": models if isinstance(models, list) else None, **inv,
                             **{k: (telemetry or {}).get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
                             "members": members,
                             **({"yielded": bool(yielded.get("yielded")), "yield_until": yielded.get("yield_until"),
@@ -518,6 +549,7 @@ class FleetMonitor:
                 "leased": entry.get("leased", False),
                 "active_user": entry.get("active_user", False),
                 "models": entry.get("models"),
+                **{k: entry.get(k) for k in INVENTORY_KEYS},
                 "yielded": bool(entry.get("yielded")) and (entry.get("yield_until") or 0) > time.time(),
                 "yield_until": entry.get("yield_until"),
                 "yield_reason": entry.get("yield_reason"),

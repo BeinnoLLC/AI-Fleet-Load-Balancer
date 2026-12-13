@@ -45,6 +45,20 @@ def pc_inventory_age(p, now=None):
     return finite_nonnegative(age + (current - received))
 
 
+SERVER_INVENTORY_MAX_AGE_S = 180.0
+
+
+def server_inventory_status(p, now=None):
+    """Home servers: 'verified' only for a list received from the host's own Ollama recently."""
+    rows = p.get("model_inventory", p.get("models"))
+    if rows is None:
+        return "not_collected" if not p.get("model_inventory_status") else p["model_inventory_status"]
+    at = finite_nonnegative(p.get("model_inventory_at"))
+    if at is None or p.get("model_inventory_status") != "verified":
+        return "unverified"
+    return "stale" if (now or time.time()) - at > SERVER_INVENTORY_MAX_AGE_S else "verified"
+
+
 def pc_inventory_status(p, online=True, now=None):
     if online is not True:
         return "offline"
@@ -102,7 +116,8 @@ def inventory(hosts, nodes, sessions):
             gs = [{"index": None, "name": p["gpu"],
                    "memory_total_mb": p["vram_gb"] * 1024 if p.get("vram_gb") is not None else None}]
         gz = p.get("gizmo") or {}
-        inventory_status = pc_inventory_status(p, p.get("online")) if kind == "pc" else None
+        inventory_status = pc_inventory_status(p, p.get("online")) if kind == "pc" else \
+            server_inventory_status(p) if kind == "server" else None
         inventory_at = finite_nonnegative(p.get("model_inventory_at"))
         if inventory_at is not None and iso(inventory_at) is None:
             inventory_at = None
@@ -116,7 +131,8 @@ def inventory(hosts, nodes, sessions):
                 "ram_used_mb": p.get("ram_used_mb"), "ram_total_mb": p.get("ram_total_mb"),
                 "models_collected": inventory_status == "verified" if kind == "pc" else inventory_rows is not None,
                 "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": inventory_status,
-                "model_inventory_at": inventory_at, "model_inventory_age_s": pc_inventory_age(p) if kind == "pc" else None,
+                "model_inventory_at": inventory_at, "model_inventory_age_s": pc_inventory_age(p) if kind == "pc" else (
+                    round(time.time() - inventory_at, 1) if kind == "server" and inventory_at is not None else None),
                 "_model_inventory_received_monotonic": time.monotonic(), "model_inventory_error": p.get("model_inventory_error"),
                 "gpus": [{"index": g.get("index"), "name": g.get("name"),
                           "vram_total_mb": g.get("memory_total_mb"), "vram_used_mb": g.get("memory_used_mb"),
@@ -126,7 +142,7 @@ def inventory(hosts, nodes, sessions):
                            "installer_ok": p.get("installer_ok"), "heartbeat_online": p.get("online"),
                            "inference_ready": p.get("ollama_ok"),
                            "user_active": p.get("user_active", p.get("customer_active", p.get("yielded")))},
-                "last_seen": {"heartbeat": iso(p.get("heartbeat_at") or (time.time() - p["last_seen_s_ago"] if isinstance(p.get("last_seen_s_ago"), (int, float)) else None)), "inventory": iso(p.get("model_inventory_at") if kind == "pc" else p.get("inventory_at")),
+                "last_seen": {"heartbeat": iso(p.get("heartbeat_at") or (time.time() - p["last_seen_s_ago"] if isinstance(p.get("last_seen_s_ago"), (int, float)) else None)), "inventory": iso(p.get("model_inventory_at") if kind in ("pc", "server") else p.get("inventory_at")),
                               "gizmo": iso(p.get("gizmo_at"))}, "status_text": p.get("status") or p.get("yield_reason") or "not collected"}
 
     for h in hosts:

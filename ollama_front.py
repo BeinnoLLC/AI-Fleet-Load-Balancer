@@ -1229,7 +1229,9 @@ def _build_app() -> FastAPI:
         ok = gpu.ingest_sample(name, gpus, models,
                                telemetry={k: body.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
                                yielded={"yielded": body.get("yielded"), "yield_until": body.get("yield_until"),
-                                        "yield_reason": body.get("yield_reason")} if "yielded" in body else None)
+                                        "yield_reason": body.get("yield_reason")} if "yielded" in body else None,
+                               inventory={k: body.get(k) for k in ("model_inventory_source", "model_inventory_status", "model_inventory_error")
+                                          if isinstance(body.get(k), str)})
         if ok:
             # Push-mode hosts report every few seconds; logging each heartbeat
             # would flood the event log (and the dashboard's events pane) with
