@@ -113,6 +113,7 @@ class _Waiter:
     enq: float
     seq: int
     fut: asyncio.Future
+    capacity: Optional[int] = None
 
 
 @dataclass
@@ -190,8 +191,10 @@ class AdmissionQueue:
         for url in {w.url for w in self._waiters}:
             cap = self._cap(url)
             while True:
-                pending = [w for w in self._waiters if w.url == url and not w.fut.done()]
-                if not pending or (cap > 0 and counts.get(url, 0) >= cap):
+                pending = [w for w in self._waiters if w.url == url and not w.fut.done()
+                           and ((cap <= 0 or counts.get(url, 0) < cap) if w.capacity is None
+                                else counts.get(url, 0) < w.capacity)]
+                if not pending:
                     break
                 best = min(pending, key=lambda w: (w.priority, self._recent_grants(w.client, now), w.enq, w.seq))
                 self._waiters.remove(best)
@@ -201,12 +204,13 @@ class AdmissionQueue:
                 best.fut.set_result(token)
 
     async def acquire(self, url: str, *, priority: int = 1, client: str = "?",
-                      timeout: float = 20.0):
+                      timeout: float = 20.0, capacity: Optional[int] = None):
         """Return a booked slot token for `url`, waiting up to `timeout` s in the queue."""
         now = time.monotonic()
         cap = self._cap(url)
         ahead = [w for w in self._waiters if w.url == url and w.priority <= priority and not w.fut.done()]
-        if cap <= 0 or (not ahead and self._inflight().get(url, 0) < cap):
+        available = (cap <= 0 or self._inflight().get(url, 0) < cap) if capacity is None else self._inflight().get(url, 0) < capacity
+        if (capacity is None and cap <= 0) or (not ahead and available):
             self.stats.admitted_direct += 1
             self.stats.waits.append(0.0)
             self._note_grant(client, now)
@@ -221,7 +225,7 @@ class AdmissionQueue:
             self.stats.shed_full += 1
             raise QueueFull("per-client queue limit")
         self._seq += 1
-        w = _Waiter(url, priority, client, now, self._seq, asyncio.get_running_loop().create_future())
+        w = _Waiter(url, priority, client, now, self._seq, asyncio.get_running_loop().create_future(), capacity)
         self._waiters.append(w)
         self.dispatch()
         try:
@@ -314,6 +318,7 @@ class HostHealth:
     hard: bool = False          # opened by a request timeout: only a real request success closes it
     last_change: float = field(default_factory=time.time)
     last_error: Optional[str] = None
+    request_ok: Optional[bool] = None
     probe_ok: Optional[bool] = None
     probe_ms: Optional[float] = None
     probe_ts: Optional[float] = None
@@ -365,6 +370,15 @@ class HealthRegistry:
         self._expire(h)
         return h.state != "down"
 
+    def device_health(self, url):
+        """Strict selector view without changing legacy circuit semantics."""
+        h = self.hosts.get((url or "").rstrip("/"))
+        if h is None:
+            return "UNKNOWN", "closed", set()
+        self._expire(h)
+        return ("KNOWN" if h.probe_ok is not None or h.request_ok is not None else "UNKNOWN",
+                "closed" if h.state == "up" and h.probe_ok is not False else (h.state if h.state != "up" else "open"), set(h.loaded))
+
     def down_urls(self) -> set:
         return {u for u in list(self.hosts) if not self.routable(u)}
 
@@ -377,6 +391,7 @@ class HealthRegistry:
             if h.state == "half_open" and not h.hard and h.fails < int(setting("FLEET_CB_FAILURES")):
                 self._set(h, "up", "probe ok after backoff")
             return
+        h.request_ok = True
         h.fails, h.probe_fails, h.hard, h.open_for = 0, 0, False, 0.0
         self._set(h, "up", f"{source} ok")
 
@@ -391,6 +406,7 @@ class HealthRegistry:
         if source == "probe":
             h.probe_fails += 1
         else:
+            h.request_ok = False
             h.fails += 1
         limit = int(setting("FLEET_CB_FAILURES"))
         if hard or h.state == "half_open" or h.fails >= limit or h.probe_fails >= limit:

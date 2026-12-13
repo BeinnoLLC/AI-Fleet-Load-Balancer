@@ -194,7 +194,7 @@ def mount_tunnel(app, fst, state: dict | None):
                     sess.state = d
                     gpu = (state or {}).get("gpu")
                     if gpu is not None:
-                        gpu.ingest_sample(name, d.get("gpus") or [], d.get("models"),
+                        gpu.ingest_sample(name, d.get("gpus") or [], d.get("models"), members=d.get("nodes"),
                                           yielded={"yielded": d.get("yielded"), "yield_until": d.get("yield_until"), "yield_reason": d.get("yield_reason")})
                     # merge into the node's real heartbeat payload: a state frame must not wipe disk/mem/last_update
                     prev = (fst.live.get(name) or {}).get("payload") or {}
