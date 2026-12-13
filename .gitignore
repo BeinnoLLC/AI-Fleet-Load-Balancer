@@ -12,3 +12,20 @@ strata_upstream.txt.local
 hub-*.pem
 hub-key.pem
 fleet-state/
+
+# secrets / local fleet state (never commit)
+fleet_hosts.json
+fleet/fleet-agent.conf*
+agent_tasks.json
+fleet/agent_tasks.json
+ollama_tags_cache.json
+.lb-deploy-ts
+.scratchpad/
+fleet/TASK_CHECKPOINT.md
+# backups and build output
+*.bak.*
+*.bak-*
+fleet/sonic-front/*.tgz
+fleet/sonic-front/pkg/
+fleet/sonic-front/pkg.old/
+fleet/sonic-front/test-*/
