@@ -95,6 +95,7 @@ const base={known:true,worker:'worker',server:'server',site:'home',state:{key:'a
 let fixture=[{...base,model:'<model>',h:{name:'host'}}];const pairRows=()=>fixture;
 '''
     harness += script[script.index('const MODEL_BADGE_HUES'):script.index('/* One shared action')]
+    harness += script[script.index('function stateCell('):script.index('function workerStatusCell(')]
     harness += renderer + r'''
 renderModels();assert($('#mt tbody').innerHTML.includes('&lt;model>'));assert($('#mt tbody').innerHTML.includes('tested host'));
 $('#fst').value='gone';fixture=[{...base,known:false,model:'gone-model',h:null}];

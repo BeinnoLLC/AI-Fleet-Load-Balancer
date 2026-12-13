@@ -31,6 +31,7 @@ def test_table_rows_thresholds_links_and_defaults(tmp_path):
         pytest.skip('Node unavailable')
     script = DASHBOARD_HTML.split('<script>')[-1].split('</script>')[0]
     helpers = script[script.index('const stateLabels='):script.index('async function refreshDevices()')]
+    helpers += script[script.index('function measuredUtil('):script.index('function workerGpus(')]
     helpers += script[script.index('function enrolledDevice('):script.index('/* ---------- queue + charts')]
     helpers += script[script.index('function reasonOf('):script.index("$('#nt tbody').addEventListener")]
     harness = r'''
@@ -38,7 +39,9 @@ const assert=require('node:assert/strict');
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
 const AGO=t=>`<span data-ago="${t}"></span>`,UNTIL=()=>'',gpuName=s=>s;
 const rendered={}; const $=s=>s,setHTML=(s,v)=>rendered[s]=v;
-const localStorage={getItem:()=>null},document={querySelectorAll:()=>[]};
+const element={setAttribute:()=>{},addEventListener:()=>{}};
+const localStorage={getItem:()=>null},document={querySelectorAll:()=>[],createElement:()=>element,body:{append:()=>{}},addEventListener:()=>{}};
+const window={addEventListener:()=>{}};
 const fmtMs=()=> '—',fmtPct=()=> '—',errCls=()=>'',workerGpus=h=>h.gpus||[];
 const workerState=()=>({key:'available',cls:'p-ok',txt:'Available'});
 const h={name:'worker <one>',online:true,gpus:[{index:0,name:'GPU',memory_used_mb:1024,memory_total_mb:8192,utilization_pct:null}]};

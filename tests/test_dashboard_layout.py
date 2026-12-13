@@ -15,6 +15,11 @@ def test_shared_device_rendering_and_gpu_links(tmp_path):
         pytest.skip('Node.js is not installed')
     script = DASHBOARD_HTML.split('<script>')[-1].split('</script>')[0]
     helpers = script[script.index('const stateLabels='):script.index('async function refreshDevices()')]
+    environment = r'''
+const element={setAttribute:()=>{},addEventListener:()=>{}};
+const document={createElement:()=>element,body:{append:()=>{}},addEventListener:()=>{}};
+const window={addEventListener:()=>{}};
+'''
     checks = r'''
 const assert=require('node:assert/strict');
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('"','&quot;');
@@ -38,7 +43,7 @@ assert(rendered.includes('state-legend'));
 assert.equal(deviceState(d),'user');
 '''
     target = tmp_path / 'dashboard-check.cjs'
-    target.write_text(helpers + checks)
+    target.write_text(environment + helpers + checks)
     subprocess.run([node, '--check'], input=script, text=True, check=True, capture_output=True)
     subprocess.run([node, str(target)], check=True, capture_output=True, text=True)
 
