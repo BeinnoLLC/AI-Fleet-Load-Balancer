@@ -19,6 +19,17 @@ FLEET_USER="${FLEET_USER:-$USER}"
 SSH_KEY="${FLEET_SSH_KEY:-$HOME/.ssh/id_fleet}"
 UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-1}"
 MODELS_FILE="$HERE/models.txt"
+FAIL_MEMO="${FLEET_PULL_MEMO:-$HOME/.hermes/fleet-sync-failed.tsv}"
+MEMO_TTL="${FLEET_PULL_MEMO_TTL:-21600}"   # 6h: a dead tag must not be retried every cycle
+# Per-model download window. The cron harness kills a script at 3600s, so one pull
+# must never own the whole budget: 2700s leaves room for both host bootstraps and
+# still lets an 18 GB model at ~2 MB/s make several GB of resumable progress.
+PULL_TIMEOUT="${FLEET_PULL_TIMEOUT:-2700}"
+# Whole-run budget, kept below the cron harness cap (3600s) so the script always
+# finishes on its own terms: it stops opening new pulls and reports what is left
+# instead of being killed mid-download and logged as a failure.
+RUN_BUDGET="${FLEET_RUN_BUDGET:-3300}"
+RUN_START=$(date +%s)
 DRY="${DRY:-0}"
 SSH_OPTS=(-i "$SSH_KEY" -o BatchMode=yes -o StrictHostKeyChecking=accept-new
           -o ConnectTimeout=10)
@@ -30,7 +41,18 @@ ts() { date '+%Y-%m-%d %H:%M:%S'; }
 log() { printf '%s %s\n' "$(ts)" "$*" | tee -a "$LOG" >&2; }
 [ "${1:-}" = "--quiet" ] || log "=== fleet-sync start (host $(hostname)) ==="
 
+# Single writer only: the job now runs hourly and a run can last ~55 min, so two
+# overlaps would fight over the same partial blob and halve the scarce bandwidth.
+# Fixed path: TMPDIR differs between cron and an interactive shell, which would
+# give the two contexts different locks and no exclusion at all.
+exec 9>"$HOME/.hermes/ollama-fleet-sync.lock"
+if ! flock -n 9; then
+  log "another fleet-sync is already running — skipping this cycle"
+  exit 0
+fi
+
 LOCAL_IPS="$(hostname -I 2>/dev/null)"
+DAEMON_DOWN=""
 is_local() { for ip in $LOCAL_IPS; do [ "$1" = "$ip" ] && return 0; done; return 1; }
 
 # rsync payload: code + units + fleet scripts, never the venv or live config
@@ -46,11 +68,29 @@ sync_host() {
   else
     log "[$h] remote: rsync code -> bootstrap"
     if [ "$DRY" = "1" ]; then return 0; fi
-    ssh "${SSH_OPTS[@]}" "$FLEET_USER@$h" "mkdir -p ~/$REMOTE_DIR ~/.hermes && chmod 700 ~/.hermes" 2>&1 | tee -a "$LOG" >&2 || { log "[$h] ERROR: ssh unreachable"; return 1; }
-    if ! rsync -az --delete "${RSYNC_EXCL[@]}" \
-         -e "ssh ${SSH_OPTS[*]}" "$REPO/" "$FLEET_USER@$h:$REMOTE_DIR/"; then
-      log "[$h] ERROR: rsync failed"; return 1
-    fi
+    # A twin that sleeps, reboots or drops Wi-Fi for a minute must not fail the
+    # whole run: retry a few times, and capture the real error text (the old code
+    # logged only "rsync failed", which made the exit-1 untraceable).
+    local try ok=0 err
+    for try in 1 2 3; do
+      # NB: `ssh ... | tee` would report tee's status, hiding an unreachable host.
+      if err="$(ssh "${SSH_OPTS[@]}" "$FLEET_USER@$h" "mkdir -p ~/$REMOTE_DIR ~/.hermes && chmod 700 ~/.hermes" 2>&1)"; then
+        ok=1; break
+      fi
+      log "[$h] ssh attempt $try/3 failed: $(printf '%s' "$err" | tail -1)"
+      [ "$try" -lt 3 ] && sleep 20
+    done
+    if [ "$ok" -ne 1 ]; then log "[$h] ERROR: ssh unreachable"; return 1; fi
+    ok=0
+    for try in 1 2 3; do
+      if err="$(rsync -az --delete "${RSYNC_EXCL[@]}" \
+           -e "ssh ${SSH_OPTS[*]}" "$REPO/" "$FLEET_USER@$h:$REMOTE_DIR/" 2>&1)"; then
+        ok=1; break
+      fi
+      log "[$h] rsync attempt $try/3 failed: $(printf '%s' "$err" | tail -2 | tr '\n' ' ')"
+      [ "$try" -lt 3 ] && sleep 20
+    done
+    if [ "$ok" -ne 1 ]; then log "[$h] ERROR: rsync failed"; return 1; fi
     # deliver the privilege helpers so the remote bootstrap can run root steps
     # unattended (password file 600 + askpass helper), never via the transcript.
     if [ -f "$HOME/.hermes/fleet_pass" ]; then
@@ -67,28 +107,125 @@ sync_host() {
   fi
 }
 
+_memo_skip() { # host model -> true when this pair failed inside MEMO_TTL
+  local host="$1" model="$2" now ts
+  [ -f "$FAIL_MEMO" ] || return 1
+  now="$(date +%s)"
+  ts="$(awk -F'\t' -v h="$host" -v m="$model" '$2==h && $3==m {print $1}' "$FAIL_MEMO" | tail -1)"
+  [ -n "$ts" ] || return 1
+  [ $(( now - ts )) -lt "$MEMO_TTL" ]
+}
+
+_memo_set() { # host model — remember a failure, keep the file bounded
+  printf '%s\t%s\t%s\n' "$(date +%s)" "$1" "$2" >> "$FAIL_MEMO"
+  tail -400 "$FAIL_MEMO" > "$FAIL_MEMO.tmp" && mv "$FAIL_MEMO.tmp" "$FAIL_MEMO"
+}
+
+_memo_clear() { # host model — installed, forget any past failure
+  [ -f "$FAIL_MEMO" ] || return 0
+  grep -qF "$1	$2" "$FAIL_MEMO" 2>/dev/null || return 0
+  awk -F'\t' -v h="$1" -v m="$2" '!($2==h && $3==m)' "$FAIL_MEMO" > "$FAIL_MEMO.tmp" && mv "$FAIL_MEMO.tmp" "$FAIL_MEMO"
+}
+
 converge_models() {
-  local h="$1" want have line
+  local h="$1" want have line skipped=0 pull_rc
   _sh() { # run a shell snippet either locally or over ssh
     if is_local "$h"; then bash -c "$1"; else ssh "${SSH_OPTS[@]}" "$FLEET_USER@$h" "$1"; fi
   }
-  have="$(_sh 'curl -s --max-time 10 http://127.0.0.1:11434/api/tags | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"')"
+  # Pulls must talk to the host's OWN daemon (:11435), never the :11434 balancer:
+  # the balancer routes a pull to whichever twin it likes and its request timeout
+  # kills long downloads, which is how big models used to restart from zero forever.
+  # Each pull also gets a bounded slice so one slow model cannot eat the whole
+  # cron budget; a killed pull keeps its partial blob and the next run resumes it.
+  _pull() { # model slice-seconds
+    if is_local "$h"; then
+      OLLAMA_HOST=127.0.0.1:11435 timeout --signal=TERM "$2" ollama pull "$1"
+    else
+      ssh "${SSH_OPTS[@]}" "$FLEET_USER@$h" \
+        "OLLAMA_HOST=127.0.0.1:11435 timeout --signal=TERM $2 ollama pull '$1'"
+    fi
+  }
+  _partial_mb() { # best-effort downloaded size of the model's biggest blob
+    _sh "du -sm /media/hazemhagrass/*/llm-models/blobs/*-partial 2>/dev/null | awk '{s+=\$1}END{print s+0}'" 2>/dev/null | tr -d '[:space:]'
+  }
+  _tags() { # tag list as the host itself sees it
+    _sh 'curl -s --max-time 10 http://127.0.0.1:11435/api/tags | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"'
+  }
+  # Preflight: a daemon that is down or wedged answers nothing, which made every
+  # model look "missing" — the run then burned its whole budget on pulls that hang
+  # at "pulling manifest" with 0 MB, and memoized healthy tags as dead. Probe first
+  # (generous timeout: NTFS-backed /api/tags is slow under load) and skip cleanly.
+  have="$( _sh 'curl -sf --max-time 60 http://127.0.0.1:11435/api/tags | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"' 2>/dev/null )"
+  if [ -z "$have" ]; then
+    log "[$h] WARN: ollama daemon on :11435 is down or not answering /api/tags — skipping model sync for this host (needs a daemon restart)"
+    DAEMON_DOWN="$DAEMON_DOWN $h"
+    return 0
+  fi
   while IFS= read -r line; do
     line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
     [ -z "$line" ] && continue
     if printf '%s\n' "$have" | grep -qxF "$line"; then
+      _memo_clear "$h" "$line"
       continue
     fi
-    log "[$h] pulling missing model: $line"
+    if _memo_skip "$h" "$line"; then
+      skipped=$((skipped + 1))
+      continue
+    fi
+    local rem slice
+    rem=$(( RUN_BUDGET - ( $(date +%s) - RUN_START ) ))
+    if [ "$rem" -lt 180 ]; then
+      log "[$h] run budget (${RUN_BUDGET}s) spent — deferring $line and the rest to the next run"
+      break
+    fi
+    slice=$PULL_TIMEOUT; [ "$slice" -gt "$rem" ] && slice=$rem
+    log "[$h] pulling missing model: $line (window ${slice}s, $(_partial_mb)MB of partial blobs on disk)"
     [ "$DRY" = "1" ] && continue
-    _sh "ollama pull '$line'" 2>&1 | sed "s/^/  [$h] /" | tee -a "$LOG" >&2 \
-      || log "[$h] WARN: pull failed for $line"
+    local _out; _out="$(mktemp)"
+    # ollama redraws a progress bar with cursor escapes: split frames, strip escapes, keep only real lines
+    _pull "$line" "$slice" >"$_out" 2>&1
+    pull_rc=$?
+    perl -pe 's/\e\[1G/\n/g; s/\e\[[0-9;?]*[A-Za-z]//g; s/\r/\n/g' <"$_out" \
+      | { grep -avE '[0-9]+%|pulling manifest|^[[:space:]]*$' || true; } \
+      | sed "s/^/  [$h] /" | tee -a "$LOG" >&2
+    rm -f "$_out"
+    if [ "$pull_rc" -eq 124 ] || [ "$pull_rc" -eq 143 ]; then
+      log "[$h] pull window (${slice}s) expired for $line — partial blobs kept ($(_partial_mb)MB on disk), resuming next run"
+      continue
+    fi
+    if [ "$pull_rc" -ne 0 ]; then
+      if [ "$pull_rc" -eq 255 ]; then
+        # rc=255 = ssh/connectivity (host down or mid-run outage). An outage is not a
+        # dead model: memoizing it froze every pull for 6h after the host came back.
+        log "[$h] WARN: pull failed for $line rc=255 (ssh/connectivity — will retry next run)"
+      else
+        log "[$h] WARN: pull failed for $line rc=$pull_rc (not retrying for ${MEMO_TTL}s)"
+        _memo_set "$h" "$line"
+      fi
+    fi
   done < "$MODELS_FILE"
+  [ "$skipped" -gt 0 ] && log "[$h] $skipped model(s) skipped — recent pull failure (memo: $FAIL_MEMO)"
+  local now_have missing_n=0
+  now_have="$(_tags)"
+  while IFS= read -r line; do
+    line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
+    [ -z "$line" ] && continue
+    printf '%s\n' "$now_have" | grep -qxF "$line" || missing_n=$((missing_n + 1))
+  done < "$MODELS_FILE"
+  log "[$h] still missing after this run: $missing_n model(s)"
+  return 0
 }
 
 update_ollama() {
-  local h="$1"
+  local h="$1" rem
   [ "$UPDATE_OLLAMA" = "1" ] || return 0
+  # The binary download is ~1.4 GB: never start it when the run budget is spent,
+  # or the harness kills the script and reports a failure.
+  rem=$(( RUN_BUDGET - ( $(date +%s) - RUN_START ) ))
+  if [ "$rem" -lt 600 ]; then
+    log "[$h] ollama-update deferred — run budget spent (models take priority)"
+    return 0
+  fi
   local out
   if is_local "$h"; then
     out="$(sudo -n /usr/local/sbin/ollama-update 2>&1)"
@@ -99,15 +236,29 @@ update_ollama() {
 }
 
 rc=0
+SYNC_FAILED=""
 for h in $FLEET_HOSTS; do
-  sync_host "$h" || rc=1
+  sync_host "$h" || SYNC_FAILED="$SYNC_FAILED $h"
 done
 for h in $FLEET_HOSTS; do
+  case " $SYNC_FAILED " in *" $h "*) log "[$h] WARN: host not synced this run — skipping model sync and ollama-update"; continue;; esac
   converge_models "$h"
 done
 for h in $FLEET_HOSTS; do
+  case " $SYNC_FAILED$DAEMON_DOWN " in *" $h "*) continue;; esac
   update_ollama "$h"
 done
+
+# Exit status: a twin that is off/asleep/offline is a degraded fleet (already
+# surfaced as ERROR/WARN lines, which the cron wrapper prints), not a failed job.
+# Fail (exit 1) only when NO host could be synced, i.e. the sync itself is broken.
+n_hosts=$(printf '%s\n' $FLEET_HOSTS | grep -c .)
+n_failed=$(printf '%s\n' $SYNC_FAILED | grep -c .)
+if [ "$n_failed" -gt 0 ]; then
+  log "WARN: fleet degraded — ${n_failed}/${n_hosts} host(s) not synced:${SYNC_FAILED}"
+fi
+[ "$n_hosts" -gt 0 ] && [ "$n_failed" -ge "$n_hosts" ] && rc=1
+[ -n "$DAEMON_DOWN" ] && log "WARN: ollama daemon not answering on:${DAEMON_DOWN}"
 
 [ "${1:-}" = "--quiet" ] || {
   log "=== fleet-sync done (rc=$rc) — model counts ==="

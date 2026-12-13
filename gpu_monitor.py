@@ -272,6 +272,7 @@ class FleetMonitor:
         self.max_req_seconds = float(os.environ.get("FLEET_MAX_REQ_SECONDS", "120"))
         self.upstream_url = upstream_url  # local Ollama, for self-models in routing
         self.local_yield_fn = None  # set by the front: () -> {"yielded":..,"yield_until":..,"yield_reason":..}
+        self.model_factor = None  # set by the front: (model, url) -> time-estimate multiplier >= 1 (model_stats)
         # Smart routing: per-host performance history (1 h rolling window) and a
         # model-size registry. tok_s = measured generation speed from proxied
         # completions; fb_ms = first-byte link latency per host. Feeds
@@ -279,7 +280,6 @@ class FleetMonitor:
         self.perf: dict[str, dict] = {}  # url -> {"tok_s": deque[(ts, v)], "fb_ms": deque[(ts, v)]}
         self.model_sizes: dict[str, float] = {}  # model name -> size GB (from /api/tags pushes)
         self.PERF_WINDOW = float(os.environ.get("FLEET_PERF_WINDOW_S", "3600"))
-        self.model_factor = None  # set by the front: (model, url) -> time-estimate multiplier >= 1 (model_stats)
         self._client = None
         self._task: Optional[asyncio.Task] = None
         self._local_ips = _local_ips()
@@ -312,19 +312,22 @@ class FleetMonitor:
                 continue
             for g in entry["gpus"]:
                 k = f"{name}·GPU{g.get('index', 0)}"
-                s = self.history.setdefault(k, {"t": [], "v": [], "u": []})
-                s.setdefault("u", [])  # history files written before util tracking
+                s = self.history.setdefault(k, {"t": [], "v": [], "u": [], "c": [], "measured": True})
+                if s.get("measured") is not True:
+                    for field in ("v", "u"):
+                        s[field] = [v if v else None for v in s.get(field, [])]
+                    s["measured"] = True
+                for field in ("v", "u", "c"):
+                    s.setdefault(field, [])
+                    s[field][:0] = [None] * (len(s["t"]) - len(s[field]))
                 s["t"].append(now_ms)
-                s["v"].append(round(g.get("memory_used_mb", 0) / 1024.0, 2))
-                s["u"].append(round(float(g.get("utilization_pct", 0) or 0), 1))
+                for field, source, scale in (("v", "memory_used_mb", 1024),
+                                             ("u", "utilization_pct", 1), ("c", "temperature_c", 1)):
+                    value = g.get(source)
+                    s[field].append(round(float(value) / scale, 2) if value is not None else None)
                 while s["t"] and now_ms - s["t"][0] > HISTORY_MS:
-                    s["t"].pop(0)
-                    s["v"].pop(0)
-                    if s["u"]:
-                        s["u"].pop(0)
-                # a restored file may predate util tracking: keep the arrays aligned
-                while len(s["u"]) < len(s["t"]):
-                    s["u"].insert(0, 0.0)
+                    for field in ("t", "v", "u", "c"):
+                        s[field].pop(0)
         # prune series not seen in the window
         for k in list(self.history.keys()):
             s = self.history[k]
@@ -872,13 +875,6 @@ class FleetMonitor:
             return est + gen, gen_c
 
         parts = {h["url"]: est_secs(h) for h in candidates}
-        est_best = min(p[0] for p in parts.values())
-        tol = self.FIT_TOLERANCE
-        # Quick-window: tiny jobs on the strongest GPU count as "quick" even
-        # when the weak GPU would take several times longer — spread them.
-        if est_best <= self.QUICK_WINDOW_S:
-            tol = max(tol, self.QUICK_WINDOW_S / max(est_best, 0.1))
-        eligible = [h for h in candidates if parts[h["url"]][0] <= est_best * tol]
         if model and self.model_factor is not None:
             # per-(model, host) success history: a host that keeps failing this model looks slower
             for _u, (_e, _g) in list(parts.items()):
@@ -886,6 +882,13 @@ class FleetMonitor:
                     parts[_u] = (_e * float(self.model_factor(model, _u)), _g)
                 except Exception:
                     pass
+        est_best = min(p[0] for p in parts.values())
+        tol = self.FIT_TOLERANCE
+        # Quick-window: tiny jobs on the strongest GPU count as "quick" even
+        # when the weak GPU would take several times longer — spread them.
+        if est_best <= self.QUICK_WINDOW_S:
+            tol = max(tol, self.QUICK_WINDOW_S / max(est_best, 0.1))
+        eligible = [h for h in candidates if parts[h["url"]][0] <= est_best * tol]
 
         def util_of(h: dict) -> float:
             return max((g.get("utilization_pct", g.get("util", 0)) or 0)

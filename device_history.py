@@ -1,0 +1,143 @@
+"""Read-only device history from recorded events and monitor samples."""
+import json
+import math
+import sqlite3
+import time
+from collections import deque
+from datetime import datetime, timezone
+
+RANGES = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
+UNITS = {"requests": "count", "errors": "count", "success_rate": "%", "gpu_temp_c": "°C",
+         "gpu_util_pct": "%", "vram_used_mb": "MB", "tokens_per_s": "tokens/s"}
+INFERENCE = {"/api/generate", "/api/chat", "/api/embed", "/api/embeddings",
+             "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses"}
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+def numeric(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def trace_of(event):
+    try:
+        value = json.loads(event.get("why") or "{}")
+        return value if isinstance(value, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def is_error(event):
+    status = event.get("status")
+    return event.get("kind") == "error" or (status is not None and status >= 400) or bool(trace_of(event).get("error"))
+
+
+def read_history(db_path, device, range_, gpu_history, name_of, now=None, gpu_index=None):
+    now = time.time() if now is None else now
+    since = now - RANGES[range_]
+    bucket_s = RANGES[range_] // 60
+    series = {k: {"unit": unit, "collected": False, "points": []} for k, unit in UNITS.items()}
+    per_gpu = {str(g["index"]): {k: {"unit": u, "collected": False, "points": []}
+                              for k, u in UNITS.items()} for g in device.get("gpus", []) if g.get("index") is not None}
+    buckets, speeds = {}, {}
+    recent, errors = deque(maxlen=100), deque(maxlen=100)
+    server = not device.get("controller") and device.get("kind") == "server"
+    indices = list(per_gpu)
+
+    def add(target, metric, ts, value):
+        if numeric(value):
+            target[metric]["collected"] = True
+            target[metric]["points"].append([iso(ts), value])
+
+    def count(target_key, ts, success, failed):
+        b = int((ts - since) // bucket_s)
+        cell = buckets.setdefault((target_key, b), [0, 0, 0, 0])
+        cell[0] += 1
+        cell[1] += int(failed)
+        if success is not None:
+            cell[2] += int(success)
+            cell[3] += 1
+
+    available = True
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            rows = conn.execute("SELECT ts,ts_iso,kind,path,model,chosen_upstream,status,duration_ms,why "
+                                "FROM events WHERE ts>=? AND ts<=? ORDER BY ts", (since, now))
+            for row in rows:
+                e = dict(row)
+                trace = trace_of(e)
+                actual = trace.get("actual") if isinstance(trace.get("actual"), dict) else {}
+                selected = trace.get("selected") if isinstance(trace.get("selected"), dict) else {}
+                confirmed = actual.get("confirmed") is True and actual.get("device") == device["id"]
+                direct = server and e.get("chosen_upstream") and name_of(e["chosen_upstream"]) == device["host_label"]
+                has_identity = bool(actual.get("device") or selected.get("device"))
+                attributed = confirmed or (direct and not has_identity)
+                attempted = e["kind"] == "test" and selected.get("device") == device["id"]
+                if not (attributed or attempted):
+                    continue
+                index = actual.get("gpu") if confirmed else indices[0] if attributed and len(indices) == 1 else None
+                index = str(index) if isinstance(index, (int, str)) else None
+                if gpu_index is None or index == str(gpu_index):
+                    recent.append(e)
+                    if is_error(e):
+                        errors.append(e)
+                ts, status = e["ts"], e["status"]
+                if e["kind"] == "test" or (e["kind"] in ("request", "error") and e["path"] in INFERENCE):
+                    success = (not is_error(e) and 200 <= status < 300) if status is not None else False if is_error(e) else None
+                    count(None, ts, success, is_error(e))
+                    if attributed and index in per_gpu:
+                        count(index, ts, success, is_error(e))
+                if attributed:
+                    speed = trace.get("tokens_per_s") if e["kind"] == "test" else trace.get("tok_s") if e["kind"] == "model_perf" else None
+                    if numeric(speed):
+                        for target_key in ([None, index] if index in per_gpu else [None]):
+                            cell = speeds.setdefault((target_key, int((ts - since) // bucket_s)), [0, 0])
+                            cell[0] += speed
+                            cell[1] += 1
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        available = False
+
+    for (index, bucket), (requests, failed, successes, completed) in sorted(buckets.items(), key=lambda item: item[0][1]):
+        target = series if index is None else per_gpu[index]
+        ts = since + bucket * bucket_s
+        add(target, "requests", ts, requests)
+        add(target, "errors", ts, failed)
+        if completed:
+            add(target, "success_rate", ts, round(100 * successes / completed, 2))
+    for (index, bucket), (total, count_) in sorted(speeds.items(), key=lambda item: item[0][1]):
+        add(series if index is None else per_gpu[index], "tokens_per_s",
+            since + bucket * bucket_s, round(total / count_, 2))
+    if server and available:
+        for metric in ("requests", "errors", "success_rate"):
+            series[metric]["collected"] = True
+
+    if server:
+        for index, target in per_gpu.items():
+            sample = gpu_history.get("series", {}).get(f"{device['host_label']}·GPU{index}", {})
+            for metric, field, scale in (("gpu_temp_c", "c", 1), ("gpu_util_pct", "u", 1), ("vram_used_mb", "v", 1024)):
+                times, values = sample.get("t", []), sample.get(field, [])
+                offset = len(times) - len(values)
+                for n, value in enumerate(values):
+                    pos = n + offset
+                    if pos < 0 or not numeric(value):
+                        continue
+                    if sample.get("measured") is not True and value == 0:
+                        continue
+                    ts = times[pos] / 1000
+                    if since <= ts <= now:
+                        add(target, metric, ts, round(value * scale, 2))
+                if len(per_gpu) == 1:
+                    series[metric] = {**target[metric], "points": list(target[metric]["points"])}
+
+    if gpu_index is not None:
+        series = per_gpu.get(str(gpu_index), {k: {"unit": u, "collected": False, "points": []} for k, u in UNITS.items()})
+    return {"range": range_, "since": iso(since), "until": iso(now), "bucket_s": bucket_s,
+            "series": series, "gpus": per_gpu, "events_available": available,
+            "gpu_retention_s": gpu_history.get("window_s", 0) / 1000,
+            "recent_events": list(reversed(recent)), "recent_errors": list(reversed(errors))}

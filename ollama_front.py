@@ -398,8 +398,12 @@ def _build_app() -> FastAPI:
 
     app = FastAPI(title="OpenJev-behind-Ollama", version="0.1.0")
     state: dict = {"model_affinity": {}}
-    from event_log import EventLog
-    events = EventLog()
+    from event_log import EventLog, DB_PATH
+    staging = os.environ.get("FLEET_STAGING") == "1"
+    staging_db = os.environ.get("FLEET_STAGING_EVENT_DB", "/tmp/openjev-staging-events.db")
+    if staging and os.path.realpath(staging_db) == os.path.realpath(DB_PATH):
+        raise ValueError("Staging event database must differ from production")
+    events = EventLog(staging_db) if staging else EventLog()
     # per (model, host) success rate / TTFT / tok-s (model_stats.py); fed by the events the front logs,
     # rebuilt from the events DB at start so scores survive restarts
     import model_stats as _ms
@@ -429,7 +433,7 @@ def _build_app() -> FastAPI:
     async def _up():
         state["client"] = httpx.AsyncClient(timeout=httpx.Timeout(600.0))
         state["sem"] = asyncio.Semaphore(int(os.environ.get("JEV_OLLAMA_CONCURRENCY", "4")))
-        if ENABLE_GPU_ROUTE:
+        if ENABLE_GPU_ROUTE and not staging:
             state["gpu"] = FleetMonitor(FLEET_HOSTS_FILE, self_name=FLEET_SELF_NAME,
                                          poll_interval=GPU_POLL_INTERVAL, stale_after=GPU_STALE_AFTER,
                                          upstream_url=UPSTREAM)
@@ -1297,6 +1301,83 @@ def _build_app() -> FastAPI:
         hosts = await _dash_hosts(_fleet_view())
         return build_nodes(hosts, getattr(app.state, "fleet", None), getattr(app.state, "tunnels", None))
 
+    import device_tests
+    import device_history
+
+    async def device_inventory():
+        if staging:
+            try:
+                r = await state["client"].get("http://127.0.0.1:" + os.environ.get("JEV_PORT", "11434") + "/gpu/devices", timeout=2)
+                if r.status_code == 200 and isinstance(r.json().get("devices"), list):
+                    return r.json()
+            except (httpx.HTTPError, ValueError):
+                pass
+            base = "http://127.0.0.1:" + os.environ.get("JEV_PORT", "11434")
+            nr, overview, catalog = await asyncio.gather(*(state["client"].get(base + path, timeout=10) for path in ("/gpu/nodes", "/gpu/overview", "/gpu/models")))
+            nr.raise_for_status()
+            hosts = overview.json().get("hosts", [])
+            by_name = {h["name"]: h for h in catalog.json().get("hosts", [])}
+            hosts = [{**h, "models": by_name.get(h["name"], {}).get("models", [])} for h in hosts]
+            return device_tests.inventory(hosts, nr.json(), {})
+        gpu = state.get("gpu")
+        hosts = gpu.snapshot() if gpu else []
+        for h in hosts:
+            sample = gpu.state.get(h["name"], {})
+            h["heartbeat_at"] = sample.get("ts")
+            h["user_active"] = (_yield_status() if h.get("is_self") else sample).get("user_active")
+        known = {h["name"] for h in hosts}
+        hosts += [{"name": h["name"], "url": h.get("url")} for h in (gpu.hosts.load() if gpu else []) if h["name"] not in known]
+        nodes = await gpu_nodes()
+        sessions = getattr(getattr(app.state, "tunnels", None), "sessions", {})
+        activity = {h["name"]: h.get("inflight") for h in nodes.get("home", [])}
+        hosts = [{**h, "inflight": activity.get(h["name"])} for h in hosts]
+        data = device_tests.inventory(hosts, nodes, sessions)
+        outcomes = await asyncio.to_thread(dash.gpu_outcomes, data["devices"], nodes.get("home", []), _dash_name_of())
+        for device in data["devices"]:
+            for g in device["gpus"]:
+                g["outcomes"] = outcomes.get(device["id"], {}).get(str(g["index"]))
+        return data
+
+    @app.get("/gpu/devices")
+    async def gpu_devices():
+        return await device_inventory()
+
+    @app.get("/gpu/devices/{device_id}/history")
+    async def gpu_device_history(device_id: str, range: str = "1h", gpu_index: str = None):
+        if range not in ("1h", "6h", "24h", "7d"):
+            return JSONResponse({"error": "invalid range"}, status_code=400)
+        data = await device_inventory()
+        d = next((d for d in data["devices"] if d["id"] == device_id), None)
+        if d is None:
+            return JSONResponse({"error": "device_unknown"}, status_code=404)
+        gpu = state.get("gpu")
+        samples = gpu.history_snapshot() if gpu else {}
+        return await asyncio.to_thread(device_history.read_history, events.db_path, d, range,
+                                       samples, _dash_name_of(), gpu_index=gpu_index)
+
+    @app.get("/gpu/devices/{device_id}")
+    async def gpu_device(device_id: str):
+        data = await device_inventory()
+        d = next((d for d in data["devices"] if d["id"] == device_id), None)
+        if d is None:
+            return JSONResponse({"error": "device_unknown"}, status_code=404)
+        history = await asyncio.to_thread(device_history.read_history, events.db_path, d, "7d", {}, _dash_name_of())
+        return {**d, "recent_events": history["recent_events"], "recent_errors": history["recent_errors"],
+                "events_available": history["events_available"]}
+
+    @app.middleware("http")
+    async def staging_guard(request, call_next):
+        if staging:
+            if request.method not in ("GET", "HEAD") and request.url.path != "/gpu/test":
+                return JSONResponse({"error": "staging is read-only except diagnostics"}, status_code=403)
+            if request.url.path in ("/gpu/overview", "/gpu/nodes", "/gpu/models", "/gpu/history", "/gpu/stats/models"):
+                try:
+                    r = await state["client"].get("http://127.0.0.1:" + os.environ.get("JEV_PORT", "11434") + request.url.path, timeout=10)
+                    return JSONResponse(r.json(), status_code=r.status_code)
+                except Exception:
+                    return JSONResponse({"error": "production telemetry unavailable"}, status_code=503)
+        return await call_next(request)
+
     @app.get("/gpu/feed")
     async def gpu_feed(cats: str = "", hours: float = 24, limit: int = 150, q: str = ""):
         """Filtered operational events (yield/resume, failover, circuit, shed, error, lease[, request])."""
@@ -1382,6 +1463,38 @@ def _build_app() -> FastAPI:
             p = await request.json()
         except Exception:
             return JSONResponse({"error": "bad json"}, status_code=400)
+        if not isinstance(p, dict):
+            return JSONResponse({"error": "JSON object required"}, status_code=400)
+        if p.get("device") is not None:
+            t0 = time.monotonic()
+
+            async def targeted():
+                data = await device_inventory()
+                gpu = state.get("gpu")
+                hosts = gpu.snapshot() if gpu else []
+                if staging:
+                    nodes = (await state["client"].get("http://127.0.0.1:" + os.environ.get("JEV_PORT", "11434") + "/gpu/nodes", timeout=5)).json()
+                    hosts = nodes.get("home", [])
+                return await device_tests.run(p, data, hosts, state["client"], UPSTREAM, staging)
+
+            try:
+                out = await asyncio.wait_for(targeted(), device_tests.timeout_s(p.get("timeout_s")))
+            except (asyncio.TimeoutError, httpx.TimeoutException):
+                out = device_tests.result(p)
+                out["error"] = {"code": "timeout", "message": "Device test timed out"}
+            except Exception:
+                out = device_tests.result(p)
+                out["error"] = {"code": "controller_unreachable", "message": "Device inventory unavailable"}
+            out["elapsed_ms"] = round((time.monotonic() - t0) * 1000, 1)
+            events.log("test", path="/gpu/test", model=p.get("model"),
+                       why=json.dumps({"selected": out["selected"], "actual": out["actual"], "error": out["error"], "tokens_per_s": out["tokens_per_s"]}),
+                       status=200 if out["ok"] else 502, duration_ms=out["elapsed_ms"],
+                       prompt=str(p.get("prompt") or "")[:2000], reply=out["response"])
+            return JSONResponse(out)
+        if staging:
+            out = device_tests.result(p)
+            out["error"] = {"code": "targeting_unsupported", "message": "Staging diagnostics require a device"}
+            return JSONResponse(out)
         host = p.get("host"); model = p.get("model")
         prompt = (p.get("prompt") or "Reply with exactly: OK")[:2000]
         if not host or not model:
@@ -2472,7 +2585,7 @@ def _build_app() -> FastAPI:
     # Must be registered before the catch-all proxy route below.
     try:
         import fleet_node
-        if fleet_node.enabled():
+        if fleet_node.enabled() and not staging:
             fleet_node.mount(app, lambda: [h.get("name") for h in (state["gpu"].hosts.load() if state.get("gpu") else [])], state)
     except Exception as e:  # never let the optional control channel stop the front
         print(f"fleet_node: control channel NOT mounted: {e}", flush=True)
@@ -2516,7 +2629,7 @@ if __name__ == "__main__":
 
     host = os.environ.get("JEV_HOST", "0.0.0.0")
     servers = [uvicorn.Config(app, host=host,
-                              port=int(os.environ.get("JEV_PORT", "11434")),
+                              port=int(os.environ.get("FRONT_PORT", os.environ.get("JEV_PORT", "11434"))),
                               log_level="warning",
                               timeout_graceful_shutdown=int(os.environ.get("JEV_SHUTDOWN_GRACE_S", "5")))]
 
@@ -2525,7 +2638,7 @@ if __name__ == "__main__":
     # pair auto-generated next to this file; agents use FLEET_TLS_INSECURE=1
     # (or FLEET_CA_FILE=<hub cert>) when pushing over https.
     tls_port = os.environ.get("JEV_TLS_PORT")
-    if tls_port:
+    if tls_port and os.environ.get("FLEET_STAGING") != "1":
         tls_cert = os.environ.get("JEV_TLS_CERT")
         tls_key = os.environ.get("JEV_TLS_KEY")
         if not (tls_cert and tls_key):

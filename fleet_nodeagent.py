@@ -106,6 +106,7 @@ class Agent:
                 "os": sys.platform, "gpus": json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus(), "serve_port": self.port, "persistent": False, "agent_version": VERSION}
         r = jpost(self.site + "/site/enroll", body)
         self.token, self.config, self.name = r["token"], r.get("config") or self.config, r["name"]
+        self.node_id = r.get("node_id") or mac
         self.approved = r["status"] == "approved"
         return r
 
@@ -260,6 +261,47 @@ class Agent:
             if self.approved:
                 self.warm()
 
+    def diagnostic(self, body):
+        from fleet_diagnostic import result, timeout_s, error_code
+        out = result(body)
+        start = time.monotonic()
+
+        def fail(code, message):
+            out["error"] = {"code": code, "message": message}
+            return out
+
+        out["actual"].update(device=getattr(self, "node_id", None), host=getattr(self, "name", None), confirmed=bool(getattr(self, "node_id", None)))
+        if body.get("device") != getattr(self, "node_id", None):
+            return fail("device_mismatch", "Selected identity differs from this worker")
+        if not self.approved:
+            return fail("device_offline", "Worker is not approved")
+        if (self.yielded or self.gizmo_yield) and body.get("manual") is not True:
+            return fail("reserved_for_user", "this host is reserved for its user's GPU use")
+        deadline = start + timeout_s(body.get("timeout_s"))
+        try:
+            tags = jget(self.ollama + "/api/tags", timeout=max(.01, deadline - time.monotonic()))
+            model = next((m for m in tags.get("models", []) if m.get("name") == body.get("model")), None)
+            if model is None:
+                return fail("model_unavailable", "Model is not installed on this worker")
+            out["digest"] = model.get("digest")
+            j = jpost(self.ollama + "/api/generate", {"model": body["model"], "prompt": str(body.get("prompt") or "Reply with exactly: OK")[:2000],
+                                                    "stream": False, "options": {"num_predict": 128}}, timeout=max(.01, deadline - time.monotonic()))
+            if j.get("error"):
+                return fail(error_code(j["error"]), str(j["error"]))
+            out.update(ok=True, response=j.get("response"), eval_count=j.get("eval_count"), prompt_eval_count=j.get("prompt_eval_count"))
+            if j.get("eval_duration") and j.get("eval_count") is not None:
+                out["tokens_per_s"] = j["eval_count"] * 1e9 / j["eval_duration"]
+        except TimeoutError:
+            fail("timeout", "Local inference timed out")
+        except urllib.error.HTTPError as exc:
+            message = exc.read().decode(errors="replace")[:2000]
+            fail(error_code(message, exc.code), message)
+        except Exception:
+            fail("controller_unreachable", "Local Ollama unavailable")
+        finally:
+            out["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)
+        return out
+
     # ---- locked-down proxy in front of local Ollama ----
     def serve(self):
         agent = self
@@ -275,6 +317,14 @@ class Agent:
                 if ip not in agent.allow or self.headers.get("X-Fleet-Token") != agent.token or not agent.token:
                     self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers(); return
                 path = self.path.split("?")[0]
+                if self.command == "POST" and path == "/gpu/test":
+                    try:
+                        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                        payload = json.dumps(agent.diagnostic(body)).encode()
+                    except (ValueError, TypeError):
+                        self.send_response(400); self.send_header("Content-Length", "0"); self.end_headers(); return
+                    self.send_response(200); self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload); return
                 if path.startswith(BLOCKED) or agent.yielded or agent.gizmo_yield:
                     code = 503 if (agent.yielded or agent.gizmo_yield) else 403
                     self.send_response(code); self.send_header("Retry-After", "30"); self.send_header("Content-Length", "0"); self.end_headers(); return

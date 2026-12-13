@@ -134,10 +134,34 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 | `JEV_OLLAMA_CONCURRENCY` | `4` | Questions answered in parallel |
 | `JEV_OLLAMA_TIMEOUT` | `180` | First-token read timeout (s) |
 | `JEV_OLLAMA_TOP_LOGPROBS` | `20` | Candidate tokens read per question |
+| `JEV_PROXY_CONCURRENCY` | VRAM-derived (2–4) | Max concurrent proxied inferences (0 disables admission control) |
+| `JEV_QUEUE_MAX_WAIT` | `20` | Max seconds a request may wait for a free proxy slot before shedding (0 = shed immediately) |
+| `JEV_BUSY_RETRY_AFTER` | Dynamic queue wait | `Retry-After` seconds advertised when shedding due to full concurrency |
+| `JEV_LEASE_RETRY_AFTER` | `60` | `Retry-After` seconds advertised when GPU is reserved for a render lease |
 
 Advertised model names (all answer via `JEV_OLLAMA_MODEL`): `openjev-latest`,
 `openjev-0.1`, `jev-latest`, `jev-preview`. `jev-latest` is the SDK's default, so
 a bare `TypeSafeClient()` works.
+
+## Request Headers & Fast-Fail Recipes
+
+### `X-Client-Max-Wait` Request Header
+Clients can override or bound the maximum time they are willing to wait in the admission queue for a free proxy slot by passing the `X-Client-Max-Wait` header (in seconds).
+- **Semantics**: Effective wait = `min(header value, JEV_QUEUE_MAX_WAIT)`.
+- If the header is absent, invalid, or negative, the server falls back to `JEV_QUEUE_MAX_WAIT`.
+
+### Fast-Fail Under 15 Seconds Recipe
+To ensure your client fails fast if the proxy is heavily loaded or congested (e.g. failing within 15 seconds instead of waiting the default 20 seconds), pass `X-Client-Max-Wait: 15` with your request:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'X-Client-Max-Wait: 15' \
+  -d '{
+    "model": "qwen2.5:7b",
+    "messages": [{"role": "user", "content": "Hello"}]
+  }'
+```
 
 ## Run as a service
 

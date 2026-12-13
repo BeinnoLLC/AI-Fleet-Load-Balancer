@@ -14,6 +14,7 @@ that proxies inference never waits on the dashboard.
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
 import subprocess
@@ -32,6 +33,7 @@ _CTX_SUFFIX = re.compile(r"-ctx\d+k$")
 
 # Feed categories -> SQL predicate (always combined with a ts lower bound).
 FEED_CATS = {
+    "test": "(+kind='test')",
     "yield": "(+kind='routing' AND chosen_upstream='yield')",
     "failover": "(+kind='routing' AND chosen_upstream='failover')",
     "circuit": "(+kind='health')",
@@ -40,7 +42,7 @@ FEED_CATS = {
     "lease": "(+kind='gpu_lease')",
     "request": "(+kind='request')",
 }
-DEFAULT_FEED = ("yield", "failover", "circuit", "shed", "error", "lease")
+DEFAULT_FEED = ("test", "yield", "failover", "circuit", "shed", "error", "lease")
 
 
 def model_key(name: Optional[str]) -> Optional[str]:
@@ -297,6 +299,61 @@ class DashboardData:
                 "models": model_rows, "hosts": host_rows, "matrix_24h": matrix_rows}
 
     # ------------------------------------------------------------ feed
+    def gpu_outcomes(self, devices, hosts, name_of):
+        now = time.time()
+        signature = tuple((d["id"], tuple(g.get("index") for g in d["gpus"])) for d in devices)
+        key = ("gpu_outcomes", signature)
+        hit = self._feed.get(key)
+        if hit and now - hit[0] < STATS_TTL:
+            return hit[1]
+        counts = {(d["id"], g["index"]): [0, 0] for d in devices for g in d["gpus"] if g.get("index") is not None}
+        by_host = {}
+        for d in devices:
+            if d.get("controller") or d["kind"] == "controller":
+                continue
+            h = next((h for h in hosts if h.get("name") == d["host_label"]), {})
+            indices = [g["index"] for g in d["gpus"] if g.get("index") is not None]
+            index = h.get("gpu_index")
+            if index is None and len(indices) == 1:
+                index = indices[0]
+            if (d["id"], index) in counts:
+                by_host[d["host_label"]] = (d["id"], index)
+        try:
+            c = self._conn()
+            try:
+                rows = c.execute("SELECT kind, chosen_upstream, status, why, path FROM events WHERE ts>=? "
+                                 "AND +kind IN ('request','error','test')", (now - 86400,)).fetchall()
+            finally:
+                c.close()
+        except sqlite3.Error:
+            rows = []
+        for kind, upstream, status, why, path in rows:
+            if kind != "test" and path not in ("/api/generate", "/api/chat", "/api/embed", "/api/embeddings", "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses"):
+                continue
+            target = None
+            if kind == "test":
+                try:
+                    actual = json.loads(why or "{}").get("actual") or {}
+                    if actual.get("confirmed") is True:
+                        target = (actual.get("device"), actual.get("gpu"))
+                        if not isinstance(target[1], (int, str, type(None))):
+                            target = None
+                except (ValueError, TypeError, AttributeError):
+                    pass
+            elif upstream:
+                target = by_host.get(name_of(upstream))
+            if target not in counts or (status is None and kind != "error"):
+                continue
+            counts[target][0] += 1
+            counts[target][1] += int(kind != "error" and status is not None and 200 <= status < 300)
+        out = {identity: {} for identity, _ in counts}
+        for (identity, index), (samples, successes) in counts.items():
+            out[identity][str(index)] = {"samples": samples, "successes": successes,
+                "success_rate": round(100 * successes / samples, 1) if samples else None,
+                "window": "24h", "since": now - 86400, "until": now}
+        self._feed[key] = (now, out)
+        return out
+
     def feed(self, cats: list[str], hours: float, limit: int, q: str,
              name_of: Callable[[Optional[str]], str]) -> dict:
         cats = [c for c in cats if c in FEED_CATS] or list(DEFAULT_FEED)
@@ -396,7 +453,7 @@ def perf_summary(perf: dict, url: str) -> dict:
 
 # ---------------------------------------------------------------------------- nodes
 TUNNEL_SUFFIX = ".tunnel.fleet"
-_SAFE_PC_KEYS = ("name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
+_SAFE_PC_KEYS = ("node_id", "heartbeat_at", "inventory_at", "gizmo_at", "installer_ok", "model_inventory", "name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
                  "gpus", "models", "loaded", "agent", "version", "last_seen_s_ago", "user", "customer_active",
                  "gizmo", "gizmo_user", "installed", "ollama_ok", "slots", "inflight")
 
@@ -415,7 +472,6 @@ def _pc_row(p: dict, site: str) -> dict:
         r["gpu"] = gpus[0].get("name") if isinstance(gpus[0], dict) else str(gpus[0])
     models = p.get("models") or []
     r["models"] = [m.get("name") if isinstance(m, dict) else str(m) for m in models][:60]
-    r.pop("gpus", None)
     r.setdefault("name", "?")
     r["site"] = site
     r["kind"] = "pc"
