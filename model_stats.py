@@ -199,6 +199,17 @@ class ModelStats:
             den += w
         return (num / den if den else None), len(items)
 
+    def device_metrics(self, model, url):
+        """Only trailing-window observations; absence is unknown, never success."""
+        rate, count = self.rate(model, url)
+        now = self._now()
+        with self._lock:
+            cell = self._cells.get((_model_key(model), self._canon(url)))
+            return dict(success_rate=rate, samples=count,
+                        error_count=sum(v == 0 for t, v in cell.hist if now - t <= WINDOW_S) if cell else 0,
+                        tok_s=_median([v for t, v in cell.tok_s if now - t <= WINDOW_S]) if cell else None,
+                        p50_latency=_median([v for t, v in cell.ttft if now - t <= WINDOW_S]) if cell else None)
+
     def demoted(self, model: Optional[str], url: str) -> bool:
         r, n = self.rate(model, url)
         return r is not None and n >= DEMOTE_MIN and r < DEMOTE_RATE

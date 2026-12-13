@@ -1,0 +1,215 @@
+import asyncio
+import inspect
+import json
+import os
+
+import httpx
+import pytest
+
+from device_select import select_device, slots_for, parse_hint, request_hint, infer_tier
+from fleet_lb import HealthRegistry, AdmissionQueue, QueueTimeout
+from model_stats import ModelStats
+from tests.test_placement import mk
+
+
+def device(name='weak', rank=1, **kw):
+    return dict(name=name, url='http://' + name, power_rank=rank,
+                vram_total_mb=24576, vram_free_mb=20000, slots=3, inflight=0,
+                has_model=True, success_rate=1, error_count=0, tok_s=50,
+                temp=40, util=0, **kw)
+
+
+def choose(ds, **kw):
+    return select_device(ds, 'tiny', 2, 'light', **kw)[0]
+
+
+def test_weakest_busy_and_deterministic():
+    a, b = device(), device('strong', 2)
+    assert choose([b, a]) == a
+    a['inflight'] = 3
+    assert choose([a, b]) == b
+
+
+@pytest.mark.parametrize('field,value', [('temp', 83), ('success_rate', .5), ('error_count', 3), ('tok_s', 29), ('yielded', True), ('circuit', 'open')])
+def test_skip_bad(field, value):
+    a, b = device(), device('strong', 2)
+    a[field] = value
+    assert choose([a, b]) == b
+
+
+def test_unknown_probe_only_after_known_unavailable():
+    a, b = device(), device('strong', 2)
+    a['success_rate'] = a['tok_s'] = None
+    assert choose([a, b], cfg={'request_index': 10}) == b
+    b['inflight'] = 3
+    picks = [choose([a, b], cfg={'request_index': n}) for n in range(1, 31)]
+    assert sum(p is not None for p in picks) == 3
+    assert picks[9] == a
+
+
+def test_reserve_heavy_headroom_and_pins():
+    a, r = device(), device('raider', 0, reserved_heavy=True)
+    assert choose([r, a]) == a
+    assert select_device([r, a], 'glm-4.7-flash', 2, 'light')[0] == r
+    a['inflight'] = 3
+    assert choose([r, a]) == r
+    r['inflight'] = 2
+    assert choose([r, a]) is None
+    assert select_device([r, a], 'big', 9, 'heavy')[0] == r
+    assert choose([r, a], pin='missing') is None
+    assert choose([r, device()], pin='raider') is None
+    r['inflight'] = 0
+    assert choose([r, device()], pin=r['url']) == r
+
+
+def test_slots_fit_cafe_and_configuration():
+    assert slots_for({'vram_total_mb': 24576}, 5) == 3
+    assert slots_for({'vram_total_mb': 24576}, 1) == 6
+    assert slots_for({'vram_total_mb': 1024}, 20) == 1
+    assert slots_for({'slots': 8}, 20) == 8
+    a, b = device(secondary=True, active_user=True), device('strong', 2)
+    assert choose([a, b]) == b
+    a['active_user'] = False
+    assert choose([a, b]) == a
+    a.update(has_model=False, vram_free_mb=100)
+    assert choose([a]) is None
+    a.update(has_model=True, tok_s=25)
+    assert choose([a], cfg={'targets': {'light': 24}}) == a
+
+
+@pytest.mark.parametrize('raw', [None, 'bad', '[]', '{"tier": []}', {'tier': {}}, 123])
+def test_bad_hints(raw):
+    assert parse_hint(raw) == {}
+    assert infer_tier('tiny', 2, raw) == 'light'
+
+
+def test_hint_inference_and_strip():
+    p = {'model': 'tiny', 'hermes_route': {'tier': 'trivial'}}
+    assert request_hint(p)['tier'] == 'trivial'
+    assert 'hermes_route' not in p
+    assert infer_tier('tiny', 2, {'tools': True}) == 'heavy'
+    assert infer_tier('tiny', 2, {'difficulty': 'review'}) == 'heavy'
+    assert infer_tier('tiny', 4) == 'standard'
+    assert infer_tier('tiny', 6) == 'heavy'
+    assert infer_tier('tiny', 9, {'tier': 'light'}) == 'heavy'
+    assert request_hint({'tools': [{}]}, '{"tier":"light"}')['tools']
+    assert infer_tier('tiny', 2, request_hint({'prompt': 'Review this code'})) == 'heavy'
+
+
+def test_monitor_metrics_health_and_flag(monkeypatch):
+    m, path = mk({}, {'tiny': 2})
+    try:
+        stats = ModelStats()
+        m.device_metrics = stats.device_metrics
+        assert stats.device_metrics('tiny', 'http://s:11435')['success_rate'] is None
+        monkeypatch.setenv('DEVICE_SELECT', 'weakest_capable')
+        assert m.pick_host(model='tiny') is None
+        for h in m.snapshot():
+            stats.record('tiny', h['url'], 'ok')
+            stats.note_perf('tiny', h['url'], tok_s=45)
+        assert m.pick_host(model='tiny') == 'http://s:11435'
+        m.health = HealthRegistry()
+        m.health.record_failure('http://s:11435', 'test', hard=True)
+        assert m.pick_host(model='tiny') == 'http://v:11434'
+        monkeypatch.delenv('DEVICE_SELECT')
+        monkeypatch.setattr(m, 'device_candidates', lambda _: pytest.fail('new policy called with flag off'))
+        assert m.pick_host(model='tiny') is not None
+    finally:
+        os.unlink(path)
+
+
+def test_metrics_expire():
+    now = [100000.]
+    stats = ModelStats(now=lambda: now[0])
+    stats.record('m', 'u', 'ok')
+    stats.note_perf('m', 'u', tok_s=45, ttft_ms=100)
+    assert stats.device_metrics('m', 'u')['tok_s'] == 45
+    now[0] += 86401
+    assert stats.device_metrics('m', 'u')['success_rate'] is None
+    assert stats.device_metrics('m', 'u')['tok_s'] is None
+    assert HealthRegistry().device_health('u')[:2] == ('UNKNOWN', 'closed')
+
+
+def test_admission_request_capacity():
+    async def run():
+        counts = {'u': 2}
+        def begin(u):
+            counts[u] += 1
+            return 1
+        q = AdmissionQueue(lambda: counts, lambda u: 6, begin, lambda u, t: None)
+        with pytest.raises(QueueTimeout):
+            await q.acquire('u', capacity=2, timeout=0)
+        await q.acquire('u', capacity=3, timeout=0)
+        assert counts['u'] == 3
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('path', ['/api/chat', '/api/generate', '/v1/chat/completions'])
+@pytest.mark.parametrize('enabled', [False, True])
+def test_front_forwarding(monkeypatch, path, enabled):
+    import ollama_front as front
+    import event_log
+    real_log = event_log.EventLog
+    monkeypatch.setattr(event_log, 'EventLog', lambda *a, **kw: real_log(':memory:'))
+    monkeypatch.delenv('FLEET_STAGING', raising=False)
+    monkeypatch.setenv('DEVICE_SELECT', 'weakest_capable' if enabled else '')
+    monkeypatch.setattr(front, '_read_lease', lambda: None)
+    app = front._build_app()
+    endpoint = next(r.endpoint for r in app.routes if r.path == path)
+    proxy = inspect.getclosurevars(endpoint).nonlocals['_proxy']
+    once = inspect.getclosurevars(proxy).nonlocals['_proxy_once']
+    closure = inspect.getclosurevars(once).nonlocals
+    state = closure['state']
+    picker = closure['_pick_upstream']
+    assert picker('tiny') is None if enabled else picker('tiny') == front.UPSTREAM
+    # A peer-hop request serves locally; exercise actual body forwarding without sockets.
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={'response': 'ok', 'done': True})
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as backend:
+            state['client'] = backend
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                r = await client.post(path, json={'model': 'tiny', 'hermes_route': 'malformed', 'stream': False},
+                                      headers={front.HOP_HEADER: '1'})
+                assert r.status_code == 200
+    asyncio.run(run())
+    assert seen and all('hermes_route' not in p for p in seen)
+
+
+@pytest.mark.parametrize('hint,header,tools,tier', [
+    ({'tier': 'trivial'}, None, None, 'trivial'),
+    ({'tier': 'trivial'}, '{"tier":"standard"}', None, 'standard'),
+    ('bad', 'malformed', None, 'light'),
+    ({'tier': 'light'}, None, [{'type': 'function'}], 'heavy'),
+])
+def test_front_hint_and_shed(monkeypatch, hint, header, tools, tier):
+    import event_log
+    import ollama_front as front
+    from types import SimpleNamespace
+    real_log = event_log.EventLog
+    monkeypatch.setattr(event_log, 'EventLog', lambda *a, **kw: real_log(':memory:'))
+    monkeypatch.delenv('FLEET_STAGING', raising=False)
+    monkeypatch.setenv('DEVICE_SELECT', 'weakest_capable')
+    monkeypatch.setattr(front, '_read_lease', lambda: None)
+    app = front._build_app()
+    endpoint = next(r.endpoint for r in app.routes if r.path == '/api/chat')
+    proxy = inspect.getclosurevars(endpoint).nonlocals['_proxy']
+    once = inspect.getclosurevars(proxy).nonlocals['_proxy_once']
+    state = inspect.getclosurevars(once).nonlocals['state']
+    seen = []
+    def pick(**kw):
+        seen.append(kw)
+        return None
+    state['gpu'] = SimpleNamespace(model_sizes={'tiny': 2}, pick_host=pick, _last_note='no capable device')
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            payload = {'model': 'tiny', 'hermes_route': hint}
+            if tools:
+                payload['tools'] = tools
+            r = await client.post('/api/chat', json=payload,
+                                  headers={'X-Hermes-Route': header} if header else {})
+            assert r.status_code == 503
+    asyncio.run(run())
+    assert seen[0]['tier'] == tier

@@ -272,6 +272,8 @@ class FleetMonitor:
         self.max_req_seconds = float(os.environ.get("FLEET_MAX_REQ_SECONDS", "120"))
         self.upstream_url = upstream_url  # local Ollama, for self-models in routing
         self.local_yield_fn = None  # set by the front: () -> {"yielded":..,"yield_until":..,"yield_reason":..}
+        self.device_metrics = None
+        self._device_request_index = 0
         self.model_factor = None  # set by the front: (model, url) -> time-estimate multiplier >= 1 (model_stats)
         # Smart routing: per-host performance history (1 h rolling window) and a
         # model-size registry. tok_s = measured generation speed from proxied
@@ -407,7 +409,8 @@ class FleetMonitor:
                                     "ts": time.time(), "reachable": True, "is_self": False,
                                     "models": data.get("models"),
                                     "yielded": bool(data.get("yielded")), "yield_until": data.get("yield_until"),
-                                    "yield_reason": data.get("yield_reason")}
+                                    "yield_reason": data.get("yield_reason"),
+                                    "active_user": bool(data.get("active_user"))}
                 for m in (data.get("models") or []):
                     try:
                         if m.get("name") and m.get("size"):
@@ -470,7 +473,8 @@ class FleetMonitor:
                             "ts": time.time(), "reachable": True, "is_self": False,
                             "mode": "push", "models": models if isinstance(models, list) else None,
                             **({"yielded": bool(yielded.get("yielded")), "yield_until": yielded.get("yield_until"),
-                                "yield_reason": yielded.get("yield_reason")} if isinstance(yielded, dict) else {})}
+                                "yield_reason": yielded.get("yield_reason"),
+                                "active_user": bool(yielded.get("active_user"))} if isinstance(yielded, dict) else {})}
         if isinstance(models, list):
             for m in models:
                 try:
@@ -502,6 +506,7 @@ class FleetMonitor:
                 "gpus": entry.get("gpus", []),
                 "score": score,
                 "leased": entry.get("leased", False),
+                "active_user": entry.get("active_user", False),
                 "models": entry.get("models"),
                 "yielded": bool(entry.get("yielded")) and (entry.get("yield_until") or 0) > time.time(),
                 "yield_until": entry.get("yield_until"),
@@ -660,9 +665,43 @@ class FleetMonitor:
                 return h
         return {}
 
+    def device_candidates(self, model):
+        """Adapt cached telemetry only. Never probe or expose host credentials."""
+        from fleet_lb import model_key
+        from device_select import power_rank
+        counts = self.inflight_counts()
+        rows = []
+        for h in self.snapshot():
+            url = (h.get("url") or "").rstrip("/")
+            cfg = self.host_cfg(url)
+            if cfg.get("route") is False:
+                continue
+            cards = h.get("gpus") or []
+            card = max(cards, key=lambda g: g.get("memory_total_mb", 0), default={})
+            status, circuit, loaded = self.health.device_health(url) if self.health else ("UNKNOWN", "closed", set())
+            metrics = self.device_metrics(model, url) if self.device_metrics else {}
+            names = {model_key(m.get("name") if isinstance(m, dict) else m) for m in h.get("models") or []}
+            row = dict(name=h["name"], url=url, is_self=h.get("is_self"), online=h.get("online"),
+                       gpu_name=card.get("name"), vram_total_mb=card.get("memory_total_mb", 0),
+                       vram_free_mb=card.get("memory_total_mb", 0) - card.get("memory_used_mb", 0),
+                       slots=cfg.get("slots"), inflight=counts.get(url, 0), loaded_models=sorted(loaded),
+                       has_model=bool(model and (model_key(model) in names or model_key(model) in loaded)),
+                       temp=max((g["temperature_c"] for g in cards if g.get("temperature_c") is not None), default=None), util=(h.get("score") or {}).get("avg_util"),
+                       yielded=h.get("yielded"), leased=h.get("leased"), circuit=circuit,
+                       active_user=h.get("active_user", cfg.get("active_user", False)),
+                       secondary=cfg.get("secondary", cfg.get("cafe", False)),
+                       reserved_heavy=cfg.get("reserved_heavy", "raider" in h["name"].lower()), **metrics)
+            # Successful model observations are also real health samples.
+            row["health"] = "KNOWN" if metrics.get("samples") else status
+            if not self._upstream_ok(url, time.time()) or not self._serve_probe_ok(url, time.time()):
+                row["circuit"] = "open"
+            row["power_rank"] = cfg.get("power_rank", power_rank(row))
+            rows.append(row)
+        return rows
+
     def pick_host(self, exclude_self: bool = False, model: Optional[str] = None,
                   expect_tokens: float = 250.0,
-                  exclude_urls: Optional[set] = None) -> Optional[str]:
+                  exclude_urls: Optional[set] = None, *, tier=None, hint=None, pin=None, cfg=None) -> Optional[str]:
         """Return the front URL of the host that should take the next job.
 
         Smart selection (user directive: never jump to the strongest GPU by
@@ -696,6 +735,26 @@ class FleetMonitor:
         faster est. Anti-flap: the previous pick is kept while it remains
         equally-weak (its gen_time within 15% of the chosen one).
         """
+        if os.environ.get("DEVICE_SELECT") == "weakest_capable":
+            from device_select import select_device
+            self._device_request_index += 1
+            size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
+            devices = [d for d in self.device_candidates(model)
+                       if not (exclude_self and d.get("is_self"))
+                       and d["url"] not in (exclude_urls or set())]
+            try:
+                env_cfg = json.loads(os.environ.get("DEVICE_SELECT_CONFIG", "{}"))
+                if not isinstance(env_cfg, dict):
+                    env_cfg = {}
+            except ValueError:
+                env_cfg = {}
+            chosen, self._last_note, self._device_scores = select_device(
+                devices, model, size, tier, hint, pin,
+                {"reserve_slots_self": int(os.environ.get("RESERVE_SLOTS_SELF", "1")),
+                 **env_cfg, **(cfg or {}), "request_index": self._device_request_index})
+            self._device_cap = next((r["slots"] for r in self._device_scores
+                                     if chosen and r["name"] == chosen["name"]), 0)
+            return chosen["url"] if chosen else None
         self._reap_inflight()
         # fleet_hosts.json escape hatch: entry with "route": false never takes
         # LLM traffic (keeps GPU-reporter/link roles). Lives in the hosts file

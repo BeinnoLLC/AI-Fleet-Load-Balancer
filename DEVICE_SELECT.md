@@ -1,0 +1,62 @@
+# Weakest capable routing
+
+Opt in with `DEVICE_SELECT=weakest_capable`. With the flag absent, the previous
+routing policy is retained. No services need changing to run the unit tests.
+
+The pure policy in `device_select.py` ranks eligible devices by reserve status,
+active-user secondary status, then ascending GPU power. The monitor adapts cached
+GPU readings, model inventory, model-specific request history and circuit state.
+Missing success or performance samples are UNKNOWN, not positive health evidence.
+An UNKNOWN candidate can receive a probe only when no proven candidate is free,
+on every tenth selection call. There is no local fallback in this mode: no
+candidate produces a retryable 503. Circuit-open, yielded, hot and measured-slow
+hosts cannot be recovery probes. The existing `/gpu/test` device pin path remains
+strict and independent of automatic routing; the pure selector also supports
+strict name/URL pins.
+
+`X-Hermes-Route` accepts JSON with tier, lang, tools, difficulty and conf. The body
+field `hermes_route` accepts the same object. Header precedence applies; malformed
+hints fall back to inference. Body metadata and the header are removed before
+forwarding. Tools, review difficulty, glm-4.7-flash and models larger than 8 GB
+force heavy. Otherwise the default size tiers are <=2 GB light, <=5 GB standard,
+and heavy. Explicit valid tier hints can refine that classification.
+
+`DEVICE_SELECT_CONFIG` accepts a JSON object overriding `device_select.DEFAULTS`:
+`targets` (per-tier tok/s), `max_temp`, `min_success_rate`, `max_errors`,
+`context_factor`, `context_gb`, `max_slots`, `reserve_slots_self`, and `probe_every`.
+Probe frequency is capped at one per ten calls even if configured more frequently.
+`RESERVE_SLOTS_SELF` defaults to 1; the JSON override takes precedence.
+Host configuration can set `power_rank`, `reserved_heavy`, `secondary`, `cafe`,
+and `slots`. Explicit host slots win; otherwise slots are
+floor((VRAM GB - 1.5)/(model GB * 1.2)), clamped to 1..6.
+Raider defaults to reserved-heavy. Non-heavy requests leave its reserved slots
+unused, including during admission. Heavy requests use its normal capacity.
+Routing events persist the reason and tier in `why`.
+
+## Validation record
+
+Baseline HEAD: `e0064c5` (another person's WIP snapshot; preserved).
+Interpreter: `/home/hazemhagrass/workspace/openjev-ollama/.venv/bin/python`.
+
+The required `-m pytest tests -q` command, run before edits and after changes,
+stops at collection with `PermissionError: Operation not permitted` from socket
+creation in `tests/test_yield_routing_e2e.py`.
+
+The supplemental run with `--ignore=tests/test_yield_routing_e2e.py` at HEAD had
+108 passed, 4 failed and 5 errors. After implementation it has 138 passed, the
+same 4 failures and the same 5 errors. All 30 new selector/integration cases pass.
+No new failures. Existing unsuccessful tests:
+
+- `test_fleet_site.py::GizmoAndCreds::test_connector_idempotent_enable_disable_hosts`
+- `test_fleet_site.py::LocalApi::test_lan_edge_requires_connector_ip_host_and_access_jwt`
+- `test_fleet_site.py::LocalApi::test_token_host_check_and_endpoints`
+- `test_load_fleet.py::test_load_against_mock_backend`
+- `test_fleet_control.py::E2E::test_full_flow`
+- `test_fleet_site.py::SiteSim::test_full_pc_lifecycle`
+- `test_fleet_tunnel.py::TunnelSim::test_request_routed_through_tunnel`
+- `test_fleet_tunnel.py::TunnelSim::test_state_frames_do_not_wipe_heartbeat_facts`
+- `test_fleet_tunnel.py::TunnelSim::test_unapproved_or_wrong_token_refused`
+
+New forwarding tests use ASGI and mock transports without opening sockets or
+contacting hosts. No services were restarted and no fleet configuration or
+credentials were edited.
