@@ -14,7 +14,8 @@ def test_shared_device_rendering_and_gpu_links(tmp_path):
     if not node:
         pytest.skip('Node.js is not installed')
     script = DASHBOARD_HTML.split('<script>')[-1].split('</script>')[0]
-    helpers = script[script.index('const stateLabels='):script.index('async function refreshDevices()')]
+    inventory_helpers = script[script.index('function inventoryVerified('):script.index('function modelChip(')]
+    helpers = inventory_helpers + script[script.index('const stateLabels='):script.index('async function refreshDevices()')]
     environment = r'''
 const element={setAttribute:()=>{},addEventListener:()=>{}};
 const document={createElement:()=>element,body:{append:()=>{}},addEventListener:()=>{}};

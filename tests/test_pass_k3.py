@@ -73,7 +73,7 @@ def test_events_history_filters_and_pagination(tmp_path):
 
 def test_k3_markup_and_gpu_short_name():
     for marker in ('id="ev-drawer-toggle"', 'id="ev-drawer" inert aria-hidden="true"',
-                   'id="rt-queue-list"', 'id="rt-wait"', 'data-tab="events"',
+                   'id="lb-queue"', 'id="lb-workers"', 'id="rt-wait"', 'data-tab="events"',
                    'data-model-row=', 'gpu-name', '/gpu/routing/live'):
         assert marker in DASHBOARD_HTML
     script = DASHBOARD_HTML.split("<script>")[-1].split("</script>")[0]

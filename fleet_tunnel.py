@@ -25,6 +25,7 @@ class Session:
         self.pending: dict[str, asyncio.Queue] = {}
         self.last_rx = time.time()
         self.state: dict = {}
+        self.state_received_monotonic = None
         self.lock = asyncio.Lock()
 
     async def send(self, obj) -> None:
@@ -192,6 +193,7 @@ def mount_tunnel(app, fst, state: dict | None):
                 t = d.get("t")
                 if t == "state":
                     sess.state = d
+                    sess.state_received_monotonic = time.monotonic()
                     gpu = (state or {}).get("gpu")
                     if gpu is not None:
                         gpu.ingest_sample(name, d.get("gpus") or [], d.get("models"), members=d.get("nodes"),
@@ -266,21 +268,37 @@ class TunnelClient(threading.Thread):
 
     def _one(self, ws, d):
         rid = d["id"]
+        body_iter = None
         try:
+            if rid in self.cancelled:
+                return
             status, hdrs, body_iter = self.handler(d["m"], d["p"], d.get("h") or {}, base64.b64decode(d.get("b64") or ""))
+            if rid in self.cancelled:
+                return
             ws.send_text(json.dumps({"t": "head", "id": rid, "status": status, "h": hdrs}))
-            for chunk in body_iter:
+            chunks = iter(body_iter)
+            while rid not in self.cancelled:
+                try:
+                    chunk = next(chunks)
+                except StopIteration:
+                    if rid not in self.cancelled:
+                        ws.send_text(json.dumps({"t": "end", "id": rid}))
+                    return
                 if rid in self.cancelled:
-                    self.cancelled.discard(rid)
-                    close = getattr(body_iter, "close", None)
-                    if close:
-                        close()
                     return
                 if chunk:
                     ws.send_text(json.dumps({"t": "chunk", "id": rid, "b64": base64.b64encode(chunk).decode()}))
-            ws.send_text(json.dumps({"t": "end", "id": rid}))
         except Exception as e:
             try:
                 ws.send_text(json.dumps({"t": "err", "id": rid, "msg": str(e)[:200]}))
             except Exception:
                 pass
+        finally:
+            try:
+                close = getattr(body_iter, "close", None)
+                if close:
+                    close()
+            except Exception:
+                log.warning("tunnel response cleanup failed")
+            finally:
+                self.cancelled.discard(rid)

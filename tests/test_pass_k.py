@@ -61,7 +61,8 @@ def test_route_feed_fields_and_transitions(tmp_path):
 def test_markup_and_badge_contracts():
     for id_ in ('live-routing', 'rt-queued', 'rt-active', 'rt-completed', 'rt-pause'):
         assert f'id="{id_}"' in DASHBOARD_HTML
-    assert "setAttribute('class','rt-particle')" in DASHBOARD_HTML
+    assert 'id="lb-queue"' in DASHBOARD_HTML and 'id="lb-workers"' in DASHBOARD_HTML
+    assert "card.className='lb-request'" in DASHBOARD_HTML
     assert not re.search(r'(?:src|href)=["\']https?://', DASHBOARD_HTML)
     assert 'role="menuitem"' in DASHBOARD_HTML and "rowPopover.role='menu'" in DASHBOARD_HTML
     assert 'aria-haspopup="menu"' in DASHBOARD_HTML and "cell.className='row-actions'" in DASHBOARD_HTML

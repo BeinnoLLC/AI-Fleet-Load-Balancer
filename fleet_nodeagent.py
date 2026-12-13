@@ -115,14 +115,26 @@ class Agent:
         return {"Authorization": f"Bearer {self.token}"}
 
     def status(self) -> dict:
+        collected_at, collected_mono, inventory_error = None, None, None
         try:
-            tags = jget(self.ollama + "/api/tags").get("models", [])
-            loaded = jget(self.ollama + "/api/ps").get("models", [])
+            tags = jget(self.ollama + "/api/tags")["models"]
+            if not isinstance(tags, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] for m in tags):
+                raise ValueError("Invalid Ollama model inventory")
+            collected_at = time.time()
+            collected_mono = time.monotonic()
             ok = True
+        except Exception as exc:
+            tags, ok = [], False
+            inventory_error = "Ollama /api/tags failed: " + type(exc).__name__
+        try:
+            loaded = jget(self.ollama + "/api/ps").get("models", [])
         except Exception:
-            tags, loaded, ok = [], [], False
-        local = [{"name": m["name"], "size": m.get("size", 0)} for m in tags] if ok else fm.local_models(self.store)
-        return {"models": local, "loaded": loaded, "gpus": json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus(), "yielded": self.yielded,
+            loaded = []
+        local = [{"name": m["name"], "size": m.get("size"), "digest": m.get("digest")} for m in tags]
+        gpus = json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus()
+        return {"models": local, "model_inventory_source": "own_ollama", "model_inventory_status": "verified" if ok else "unavailable",
+                "model_inventory_at": collected_at, "model_inventory_age_s": time.monotonic() - collected_mono if collected_mono is not None else None, "model_inventory_error": inventory_error,
+                "loaded": loaded, "gpus": gpus, "yielded": self.yielded,
                 "yield_reason": self.yield_reason, "yield_until": getattr(self, "yield_until", None), "version": VERSION, "uptime_s": uptime_s(), "ollama_ok": ok, "user": os.environ.get("USERNAME") or os.environ.get("USER")}
 
     def tick_yield(self):

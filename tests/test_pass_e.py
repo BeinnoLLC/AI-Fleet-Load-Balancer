@@ -1,6 +1,7 @@
 import asyncio
 import json
 import threading
+import time
 from unittest.mock import Mock, patch
 
 import httpx
@@ -120,7 +121,7 @@ def test_api_batch_logs_each_execution_and_staging_ready(monkeypatch, tmp_path):
             if req.url.path == '/gpu/devices':
                 return httpx.Response(200, json=data)
             if req.url.path == '/gpu/nodes':
-                return httpx.Response(200, json={'home': hosts, 'sites': [{'name': 'site', 'online': True, 'pcs': [{'node_id': 'enrolled-1', 'name': 'pc', 'online': True, 'models': [{'name': 'tiny', 'digest': 'sha256:real', 'size': 123}]}, {'node_id': 'enrolled-2', 'name': 'offline', 'online': False}]}]})
+                return httpx.Response(200, json={'home': hosts, 'sites': [{'name': 'site', 'online': True, 'tunnel': True, 'pcs': [{'node_id': 'enrolled-1', 'name': 'pc', 'online': True, 'model_inventory_source': 'own_ollama', 'model_inventory_status': 'verified', 'model_inventory_at': time.time(), 'model_inventory_age_s': 0, 'models': [{'name': 'tiny', 'digest': 'sha256:real', 'size': 123}]}, {'node_id': 'enrolled-2', 'name': 'offline', 'online': False}]}]})
             if req.url.host == 'home.invalid' and req.url.path == '/gpu/diagnostic/generate':
                 return httpx.Response(200,json={'model':'tiny','done':True,'response':'OK'})
             raise httpx.ConnectError('production unavailable')
@@ -134,7 +135,7 @@ def test_api_batch_logs_each_execution_and_staging_ready(monkeypatch, tmp_path):
             r = await client.post('/gpu/test/batch', json={'model': 'tiny', 'devices': ['enrolled-1', 'enrolled-2', 'server:home'], 'presets': ['ping', 'math'], 'manual': True})
             assert r.status_code == 200
             rows = r.json()['results']
-            assert [x['status'] for x in rows] == ['tunnel_error', 'tunnel_error', 'model_not_installed', 'model_not_installed', 'ok', 'ok']
+            assert [x['status'] for x in rows] == ['tunnel_error', 'tunnel_error', 'model_inventory_offline', 'model_inventory_offline', 'ok', 'ok']
         with patch('threading.Timer'):
             await app.router._shutdown()
     asyncio.run(scenario())

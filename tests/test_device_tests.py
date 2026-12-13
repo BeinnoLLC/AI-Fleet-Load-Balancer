@@ -19,9 +19,10 @@ def fixture_data(active=False):
               "online": True, "yielded": active, "models": [{"name": "tiny", "digest": "sha256:real"}]}]
     frame = {"supports_device_targeting": True, "nodes": [
         {"name": "pc", "node_id": "enrolled-1", "online": True, "customer_active": active,
+         "model_inventory_source": "own_ollama", "model_inventory_status": "verified", "model_inventory_at": time.time(), "model_inventory_age_s": 0, "_model_inventory_received_monotonic": time.monotonic(),
          "models": [{"name": "tiny", "digest": "sha256:real", "size": 123}]},
         {"name": "offline", "node_id": "enrolled-2", "online": False}]}
-    data = dt.inventory(hosts, {"sites": [{"name": "site", "online": True}]}, {"site": SimpleNamespace(state=frame)})
+    data = dt.inventory(hosts, {"sites": [{"name": "site", "online": True}]}, {"site": SimpleNamespace(state_received_monotonic=time.monotonic(), state=frame)})
     return data, hosts
 
 
@@ -69,6 +70,33 @@ def test_no_fallback_and_identity_mismatch():
     assert not out["ok"]
     assert len(calls) == 1
     assert str(calls[0].url) == "http://site.tunnel.fleet:11434/gpu/test"
+
+
+@pytest.mark.parametrize('raw', ['device busy (inflight>=1) - no fallback',
+    {'code': 'device_busy', 'message': 'device busy'}, '', {}, [], None])
+def test_controller_error_is_persistable_failure(raw, tmp_path):
+    from fleet_store import FleetStore
+    def send(request):
+        value = result(body())
+        value['error'] = raw
+        value['actual'].update(controller='site', device='enrolled-1')
+        return httpx.Response(409, json=value)
+    out = run(body(), send)
+    assert out['ok'] is False
+    assert isinstance(out['error']['code'], str)
+    assert isinstance(out['error']['message'], str)
+    store = FleetStore(str(tmp_path / 'records.db'))
+    try:
+        store.save_test(body(), out)
+        assert store.latest()[0]['ok'] is False
+    finally:
+        store.close()
+
+
+def test_controller_non_object_response_fails_closed():
+    out = run(body(), lambda request: httpx.Response(502, json=['failure']))
+    assert out['error']['code'] == 'invalid_response'
+    assert out['ok'] is False
 
 
 def test_confirmed_worker_success_and_manual_policy():
@@ -144,7 +172,7 @@ def test_worker_manual_bypass_keeps_identity_and_installed_model_checks():
 def test_controller_manual_bypass_does_not_change_scheduler():
     site = fleet_site.Site.__new__(fleet_site.Site)
     site.controller_id = "site"
-    site.pcs = {"pc": {"ts": time.time(), "models": [{"name": "tiny"}], "ip": "worker.invalid"}}
+    site.pcs = {"pc": {"ts": time.time(), "model_inventory_source": "own_ollama", "model_inventory_status": "verified", "model_inventory_at": time.time(), "model_inventory_age_s": 0, "_model_inventory_received_monotonic": time.monotonic(), "models": [{"name": "tiny"}], "ip": "worker.invalid"}}
     site.fst = SimpleNamespace(_read=lambda: {"nodes": {"pc": {"role": "pc", "node_id": "enrolled-1", "status": "approved", "token": "test-token"}}})
     site.effective_yield = lambda n, p: True
     assert site.pick("tiny") is None

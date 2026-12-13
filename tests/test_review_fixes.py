@@ -56,7 +56,7 @@ def test_controller_mid_diagnostic_yield(abort, raises, manual):
     site.controller_id = 'site'
     site.lock = threading.RLock()
     site.conns = {}
-    site.pcs = {'pc': {'ts': time.time(), 'models': [{'name': 'm'}], 'ip': 'worker.invalid'}}
+    site.pcs = {'pc': {'model_inventory_source': 'own_ollama', 'model_inventory_status': 'verified', 'model_inventory_age_s': 0, '_model_inventory_received_monotonic': time.monotonic(), 'ts': time.time(), 'models': [{'name': 'm'}], 'ip': 'worker.invalid'}}
     site.fst = SimpleNamespace(_read=lambda: {'nodes': {'pc': {'role': 'pc', 'node_id': 'worker', 'status': 'approved', 'token': 't'}}})
     active = False
     site.effective_yield = lambda *_: active
