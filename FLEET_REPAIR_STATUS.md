@@ -115,3 +115,33 @@ Tests-page snapshots, final devices snapshot and embedding result. Remote logs:
 existing VM swarm project `.scratchpad/accuracy-audit.log` and
 `.scratchpad/storage-proof.log`. Do not publish remote environment files or secrets.
 Queue-drop recovery remains unverified.
+
+
+## Model inventory provenance and routing policy (2026-12-13, follow-up to 05919a4)
+
+Every model list in the API says where it came from and when it was collected.
+Nothing is copied between devices; a missing or stale list shows as such.
+
+Home servers (Raider, Vulcan, Sonic, push-mode hosts):
+- Source of the list: the host's own Ollama daemon. fleet-agent.py reads `OLLAMA_URL`,
+  else `OLLAMA_UPSTREAM`, else the fleet-standard `http://127.0.0.1:11435`. It never reads
+  the :11434 front, whose /api/tags is cached up to 120 s and adds synthetic openjev/strata
+  entries (also dropped defensively, by digest, in the agent and on the hub).
+- The agent sends `model_inventory_source/_status/_age_s/_at`; the hub converts the age into a
+  hub-clock collection time (never in the future). Pull and self hosts are stamped at poll time.
+- Status shown by `/gpu/devices`: verified, stale (older than SERVER_INVENTORY_MAX_AGE_S, 180 s),
+  offline, unavailable, unverified, not_collected. Anything but verified shows no models, is not
+  testable and is refused by the test runner with `model_inventory_<status>`.
+- `pick_host` only treats a verified list younger than SERVER_INVENTORY_MAX_AGE_S as "declared".
+  A stale or unverified list is handled like no list: push hosts get no model-specific traffic,
+  pull hosts stay eligible as assumed pull-capable.
+
+Medianet PCs (controller fleet_site.py), what Hermes can rely on (`model_inventory_routing`):
+- verified: own-Ollama list received within 40 s. Routable, listed.
+- stale_grace: heartbeat online and the last verified own-Ollama list is older than 40 s but under
+  FLEET_INVENTORY_ROUTE_MAX_AGE_S (default 600 s). Still routable and listed by /api/tags with
+  `inventory_status: "stale"`; `model_inventory_status` stays "stale" and dashboards show no models.
+- blocked: unverified (old agent, wrong source), unavailable, offline or older than the grace window.
+  Never routed, never listed. An offline PC reports `ollama_ok` null, not true.
+So Hermes keeps Medianet capacity through a short controller/agent gap but loses a PC that has no
+verified own-Ollama list. PCs on the old agent stay blocked until they are updated.

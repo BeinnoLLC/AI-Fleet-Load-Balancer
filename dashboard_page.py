@@ -945,8 +945,8 @@ function renderHosts(d=OV){
   setText($('#hostsnote'),overviewHosts().length+' hosts');
 }
 function enrolledDevice(h){const ids=[h.device_id,h.node_id].filter(Boolean);if(ids.length)return DEV.devices.find(d=>ids.includes(d.id));const matches=DEV.devices.filter(d=>d.name===h.name&&(h.site?d.site===h.site:d.site==='home'));return matches.length===1?matches[0]:undefined}
-function inventoryVerified(d){if(d?.models_collected!==true||!Array.isArray(d.models))return false;if(d.kind!=='pc')return true;const age=d.model_inventory_age_s;return d.model_inventory_status==='verified'&&Number.isFinite(age)&&age>=0&&age+(performance.now()-(d._receivedAt??0))/1000<40}
-function inventoryLabel(d){return inventoryVerified(d)?d.models.length+' models':'Inventory '+(d?.model_inventory_status==='verified'?'stale':d?.model_inventory_status||'unverified')}
+function inventoryVerified(d){if(d?.models_collected!==true||!Array.isArray(d.models))return false;const age=d.model_inventory_age_s;return d.model_inventory_status==='verified'&&Number.isFinite(age)&&age>=0&&age+(performance.now()-(d._receivedAt??0))/1000<(d.kind==='pc'?40:180)}
+function inventoryLabel(d){return inventoryVerified(d)?d.models.length+' models':'Inventory '+String(d?.model_inventory_status==='verified'?'stale':d?.model_inventory_status||'unverified').replace(/_/g,' ')}
 function modelChip(h){const d=enrolledDevice(h);return `<a class="models-chip" href="#device/${encodeURIComponent(d?.id||'server:'+h.name)}">${esc(inventoryLabel(d))}</a>`}
 function hostAdditions(h){const d=enrolledDevice(h);return d?`<div class="device-states">${stateIcons(d)}</div><span class="sub">Heartbeat: ${d.states?.heartbeat_online===true?'online':d.states?.heartbeat_online===false?'offline':'unknown'} · inference: ${d.states?.inference_ready===true?'ready':d.states?.inference_ready===false?'not ready':'unknown'}</span>`:''}
 function hostSuccess(h,g){const d=enrolledDevice(h),gpu=d?.gpus.find(x=>x.index===g?.index);return successCell(gpu||{})}

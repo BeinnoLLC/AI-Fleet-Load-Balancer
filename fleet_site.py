@@ -33,6 +33,14 @@ DEFAULT_PROFILES = [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "
 FORBIDDEN = re.compile(r"^(glm|clef)", re.I)   # never on these 6-8 GB cards
 NODE_FILES = ["fleet_idle.py", "fleet_nodeagent.py", "fleet_diagnostic.py", "fleet_models.py", "fleet_platform.py", "user_gpu.py", "fleet_client.py", "fleet_sign.py", "VERSION"]
 ONLINE_S = 40.0
+# Routing policy for model inventory (what Hermes/Open WebUI traffic may rely on):
+#   verified    own-Ollama list received within ONLINE_S            -> routable, listed
+#   stale_grace last verified own-Ollama list, heartbeat still online,
+#               older than ONLINE_S but under ROUTE_STALE_MAX_S      -> routable, listed, status "stale"
+#   blocked     unverified / unavailable / offline / older than the grace window -> never routed, never listed
+# The grace window keeps Hermes' Medianet capacity through a short controller or
+# agent hiccup. The list is never copied between PCs and never relabelled verified.
+ROUTE_STALE_MAX_S = float(os.environ.get("FLEET_INVENTORY_ROUTE_MAX_AGE_S", "600"))
 SLUG = re.compile(r"[^a-z0-9_-]+")
 
 
@@ -346,6 +354,19 @@ class Site:
             return "unverified"
         return "verified"
 
+    def inventory_routing(self, p) -> str:
+        """'verified' | 'stale_grace' | 'blocked' (see ROUTE_STALE_MAX_S)."""
+        status = self.inventory_status(p)
+        if status == "verified":
+            return "verified"
+        rows = p.get("models")
+        if status == "stale" and p.get("model_inventory_status") == "verified" and isinstance(rows, list) \
+                and all(isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"].strip() for m in rows):
+            age = self.inventory_age(p)
+            if age is not None and age < ROUTE_STALE_MAX_S:
+                return "stale_grace"
+        return "blocked"
+
     def effective_yield(self, name, p) -> bool:
         return bool(p.get("yielded")) or not self.eligibility(name)[0]
 
@@ -379,7 +400,8 @@ class Site:
             out.append({"name": n, "node_id": v.get("node_id") or n, "heartbeat_at": p.get("ts"), "inventory_at": p.get("model_inventory_at"),
                         "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": self.inventory_status(p),
                         "model_inventory_at": p.get("model_inventory_at"), "model_inventory_age_s": self.inventory_age(p), "model_inventory_error": p.get("model_inventory_error"),
-                        "gizmo_at": self.gizmo_ok_ts or None, "gpus": p.get("gpus") or [], "ollama_ok": p.get("ollama_ok"),
+                        "model_inventory_routing": self.inventory_routing(p),
+                        "gizmo_at": self.gizmo_ok_ts or None, "gpus": p.get("gpus") or [], "ollama_ok": p.get("ollama_ok") if self.online(p) else None,
                         "model_inventory": (p.get("models") or []) if self.inventory_status(p) == "verified" else [], "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
@@ -390,7 +412,7 @@ class Site:
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
+    NODE_FIELDS = ("model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
 
     def _node_extra(self, n) -> dict:
         """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
@@ -406,7 +428,7 @@ class Site:
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
             nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")} | self._node_extra(n))
-            if not (on and p.get("ollama_ok") is True and self.inventory_status(p) == "verified"):
+            if not (on and p.get("ollama_ok") is True and self.inventory_routing(p) != "blocked"):
                 continue
             if y:
                 ygl += 1
@@ -434,7 +456,7 @@ class Site:
     def pick(self, model: str | None, exclude=()):
         now, best = time.time(), None
         for n, p in self.pcs.items():
-            if n in exclude or not self.online(p) or self.effective_yield(n, p) or (p.get("ollama_ok") is not True or self.inventory_status(p) != "verified") or p.get("open_until", 0) > now:
+            if n in exclude or not self.online(p) or self.effective_yield(n, p) or (p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked") or p.get("open_until", 0) > now:
                 continue
             if self.fst._read()["nodes"].get(n, {}).get("status") != "approved":
                 continue
@@ -455,10 +477,12 @@ class Site:
         if method == "GET" and pth in ("/api/tags", "/v1/models"):
             ms = {}
             for n, p in self.pcs.items():
-                if self.inventory_status(p) == "verified":
+                if self.online(p) and self.inventory_routing(p) != "blocked":
                     for m in p.get("models", []):
-                        ms[m["name"]] = m
-            payload = {"models": [{"name": k, "model": k, "size": v.get("size", 0)} for k, v in ms.items()]} if pth == "/api/tags" else \
+                        # a model any PC has only on a stale list is reported "stale"
+                        if ms.get(m["name"], {}).get("inventory_status") != "verified":
+                            ms[m["name"]] = {**m, "inventory_status": "verified" if self.inventory_routing(p) == "verified" else "stale"}
+            payload = {"models": [{"name": k, "model": k, "size": v.get("size", 0), "digest": v.get("digest"), "inventory_status": v["inventory_status"]} for k, v in ms.items()]} if pth == "/api/tags" else \
                 {"object": "list", "data": [{"id": k, "object": "model"} for k in ms]}
             return 200, {"content-type": "application/json"}, iter([json.dumps(payload).encode()])
         if method == "GET" and pth == "/api/ps":

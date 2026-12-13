@@ -184,22 +184,87 @@ def _url_port(url: str) -> int:
 
 
 INVENTORY_KEYS = ("model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error")
+# A home server's list is only routable/confirmed while younger than this (hub clock).
+SERVER_INVENTORY_MAX_AGE_S = float(os.environ.get("FLEET_SERVER_INVENTORY_MAX_AGE_S", "180"))
+# Agents report how old their list was when sent; anything beyond this is not believed.
+_MAX_REPORTED_AGE_S = 3600.0
+# Names the front adds to its own /api/tags; they are not installed models.
+SYNTHETIC_DIGESTS = frozenset({"strata0big0model0server", "openjev0system0one0decision0engine"})
 
 
-def _inventory_meta(models, source: str, received_at: float, reported: Optional[dict] = None) -> dict:
-    """Provenance for a host's model list: who produced it and when the hub received it.
+def _finite(v) -> Optional[float]:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    v = float(v)
+    return v if v == v and v not in (float("inf"), float("-inf")) else None
 
-    received_at is the hub clock, never the agent's. A missing list is
-    'unavailable', never filled from another host.
+
+def clean_models(models):
+    """(rows, error): a validated copy of a model list, or (None, reason). Never invents entries."""
+    if models is None:
+        return None, "inventory not reported"
+    if not isinstance(models, list):
+        return None, "inventory is not a list"
+    rows = []
+    for m in models:
+        if not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"].strip():
+            return None, "inventory has an entry without a model name"
+        if m.get("digest") in SYNTHETIC_DIGESTS:
+            continue
+        rows.append(m)
+    return rows, None
+
+
+def inventory_report(body: dict) -> dict:
+    """The inventory provenance an agent put in its heartbeat body (types checked, nothing trusted)."""
+    out = {k: body[k] for k in ("model_inventory_source", "model_inventory_status", "model_inventory_error")
+           if isinstance(body.get(k), str)}
+    out.update({k: _finite(body.get(k)) for k in ("model_inventory_at", "model_inventory_age_s")
+                if _finite(body.get(k)) is not None})
+    return out
+
+
+def _collected_at(reported: dict, received_at: float) -> float:
+    """When the list was read, on the hub clock and never in the future.
+
+    Prefer the agent's reported age (clock-skew free); else its reported time
+    clamped to now; else the receipt time (the agent did not say).
     """
+    age = _finite(reported.get("model_inventory_age_s"))
+    if age is not None and 0 <= age <= _MAX_REPORTED_AGE_S:
+        return received_at - age
+    at = _finite(reported.get("model_inventory_at"))
+    if at is not None:
+        return min(at, received_at)
+    return received_at
+
+
+def _inventory(models, source: str, received_at: float, reported: Optional[dict] = None):
+    """(rows, meta): validated list plus provenance. A missing/invalid list is 'unavailable', never filled in."""
     reported = reported or {}
-    if isinstance(models, list):
-        return {"model_inventory_source": reported.get("model_inventory_source") or source,
-                "model_inventory_status": "verified", "model_inventory_at": received_at,
-                "model_inventory_error": None}
-    return {"model_inventory_source": reported.get("model_inventory_source") or source,
-            "model_inventory_status": "unavailable", "model_inventory_at": None,
-            "model_inventory_error": reported.get("model_inventory_error") or "inventory not reported"}
+    src = reported.get("model_inventory_source") or source
+    rows, err = clean_models(models)
+    if rows is None:
+        return None, {"model_inventory_source": src, "model_inventory_status": "unavailable", "model_inventory_at": None,
+                      "model_inventory_error": reported.get("model_inventory_error") or err}
+    return rows, {"model_inventory_source": src, "model_inventory_status": "verified",
+                  "model_inventory_at": _collected_at(reported, received_at), "model_inventory_error": None}
+
+
+def usable_models(h: dict, now: Optional[float] = None):
+    """The host's model list when it may be routed on, else None (treated as 'not declared').
+
+    Routable = verified and collected within SERVER_INVENTORY_MAX_AGE_S. Entries
+    without any provenance keys (hand-built state) keep the old behaviour.
+    """
+    models = h.get("models")
+    if "model_inventory_status" not in h:
+        return models
+    at = _finite(h.get("model_inventory_at"))
+    if h.get("model_inventory_status") != "verified" or at is None or not isinstance(models, list):
+        return None
+    return models if (now if now is not None else time.time()) - at <= SERVER_INVENTORY_MAX_AGE_S else None
+
 
 class HostsFile:
     """Hot-reloading reader for the fleet host registry.
@@ -416,9 +481,9 @@ class FleetMonitor:
                     except Exception:
                         models = None
                 now_ts = time.time()
+                models, inv = _inventory(models, "own_ollama", now_ts)
                 self.state[name] = {"url": url, "gpus": gpus, "ts": now_ts,
-                                     "reachable": True, "is_self": True, "models": models,
-                                     **_inventory_meta(models, "own_ollama", now_ts),
+                                     "reachable": True, "is_self": True, "models": models, **inv,
                                      **(self.local_yield_fn() if self.local_yield_fn else {})}
                 for m in (models or []):
                     try:
@@ -432,15 +497,15 @@ class FleetMonitor:
                 data = r.json()
                 # A peer whose GPU is leased for a render serves no LLM traffic: never route to it.
                 now_ts = time.time()
+                peer_models, inv = _inventory(data.get("models"), "peer_own_ollama", now_ts)
                 self.state[name] = {"url": url, "gpus": data.get("gpus", []), "leased": bool(data.get("leased")),
                                     "ts": now_ts, "reachable": True, "is_self": False,
-                                    "models": data.get("models"),
-                                    **_inventory_meta(data.get("models"), "peer_own_ollama", now_ts),
+                                    "models": peer_models, **inv,
                                     **{k: data.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
                                     "yielded": bool(data.get("yielded")), "yield_until": data.get("yield_until"),
                                     "yield_reason": data.get("yield_reason"),
                                     "active_user": bool(data.get("active_user"))}
-                for m in (data.get("models") or []):
+                for m in (peer_models or []):
                     try:
                         if m.get("name") and m.get("size"):
                             self.model_sizes[m["name"]] = float(m["size"]) / 1e9
@@ -493,7 +558,11 @@ class FleetMonitor:
         Mirrors what _poll_once does for pull hosts: update state so routing,
         history and the dashboard see it exactly like a polled host. Rejects
         names not present in fleet_hosts.json with mode=push. Models (if provided)
-        are stored so routing can avoid hosts that don't have the requested model.
+        are validated, stored with their provenance (source, status, collection
+        time on the hub clock via the agent-reported age, clamped to now), and
+        used so routing can avoid hosts that lack the requested model. A list
+        that is invalid, unreported or older than SERVER_INVENTORY_MAX_AGE_S is
+        never routed on.
         """
         entry = next((h for h in self.hosts.load()
                       if h.get("name") == name and h.get("mode") == "push"), None)
@@ -501,21 +570,23 @@ class FleetMonitor:
             return False
         now_ts = time.time()
         prev = self.state.get(name) or {}
-        inv = _inventory_meta(models if isinstance(models, list) else None, "agent_push", now_ts, inventory)
-        if not isinstance(models, list) and (inventory or {}).get("model_inventory_status") is None                 and isinstance(prev.get("models"), list) and prev.get("model_inventory_at"):
-            # A heartbeat without an inventory keeps this host's own last list,
-            # with its original receipt time, so age/staleness stays honest.
+        not_reported = models is None
+        models, inv = _inventory(models, "agent_push", now_ts, inventory)
+        if not_reported and (inventory or {}).get("model_inventory_status") is None \
+                and isinstance(prev.get("models"), list) and prev.get("model_inventory_at"):
+            # A GPU-only heartbeat (no inventory fields at all) keeps this host's
+            # own last list with its original collection time, so it ages out.
             models = prev["models"]
             inv = {k: prev.get(k) for k in INVENTORY_KEYS}
         self.state[name] = {"url": entry.get("url"), "gpus": gpus if isinstance(gpus, list) else [],
                             "ts": now_ts, "reachable": True, "is_self": False,
-                            "mode": "push", "models": models if isinstance(models, list) else None, **inv,
+                            "mode": "push", "models": models, **inv,
                             **{k: (telemetry or {}).get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
                             "members": members,
                             **({"yielded": bool(yielded.get("yielded")), "yield_until": yielded.get("yield_until"),
                                 "yield_reason": yielded.get("yield_reason"),
                                 "active_user": bool(yielded.get("active_user"))} if isinstance(yielded, dict) else {})}
-        if isinstance(models, list):
+        if models is not None:
             for m in models:
                 try:
                     if m.get("name") and m.get("size"):
@@ -549,7 +620,7 @@ class FleetMonitor:
                 "leased": entry.get("leased", False),
                 "active_user": entry.get("active_user", False),
                 "models": entry.get("models"),
-                **{k: entry.get(k) for k in INVENTORY_KEYS},
+                **{k: entry[k] for k in INVENTORY_KEYS if k in entry},
                 "yielded": bool(entry.get("yielded")) and (entry.get("yield_until") or 0) > time.time(),
                 "yield_until": entry.get("yield_until"),
                 "yield_reason": entry.get("yield_reason"),
@@ -722,7 +793,7 @@ class FleetMonitor:
             card = max(cards, key=lambda g: g.get("memory_total_mb", 0), default={})
             status, circuit, loaded = self.health.device_health(url) if self.health else ("UNKNOWN", "closed", set())
             metrics = self.device_metrics(model, url) if self.device_metrics else {}
-            names = {model_key(m.get("name") if isinstance(m, dict) else m) for m in h.get("models") or []}
+            names = {model_key(m.get("name") if isinstance(m, dict) else m) for m in usable_models(h) or []}
             row = dict(name=h["name"], url=url, is_self=h.get("is_self"), online=h.get("online"),
                        gpu_name=card.get("name"), vram_total_mb=card.get("memory_total_mb", 0),
                        vram_free_mb=card.get("memory_total_mb", 0) - card.get("memory_used_mb", 0),
@@ -875,7 +946,9 @@ class FleetMonitor:
         if model:
             kept = []
             for h in candidates:
-                mlist = h.get("models") or []
+                # Only a verified, recent list counts as "declared"; a stale or
+                # unverified one is treated like no list (never routed on).
+                mlist = usable_models(h, time.time()) or []
                 names = {m.get("name") if isinstance(m, dict) else m for m in mlist}
                 names.discard(None)
                 # declared-but-lacking -> reject; undeclared/empty -> keep as
@@ -894,7 +967,7 @@ class FleetMonitor:
                 # Nobody declares the model: only fall back to hosts with NO
                 # declared list (assumed pull-capable). Never route to a push
                 # host that explicitly lacks the model — that 404s instantly.
-                candidates = [h for h in candidates if not h.get("models")]
+                candidates = [h for h in candidates if not usable_models(h, time.time())]
                 print(f"[pick_host] {model!r} nobody-declared fallback -> {[h['name'] for h in candidates]}", flush=True)
             if not candidates:
                 print(f"[pick_host] {model!r} raw={[h['name'] for h in candidates]} -> None", flush=True)
@@ -1007,7 +1080,7 @@ class FleetMonitor:
             est = (self.link_s(h["url"]) or 0.0) + queue_cost * counts.get(h["url"], 0)
             # Cold-load penalty: only if we know the size AND the host declares
             # a models list that lacks the model. DeclaredResidents skip it.
-            mlist = h.get("models")
+            mlist = usable_models(h)
             if size_gb and mlist is not None and model not in mlist:
                 est += size_gb * 2.0  # ~1.5 GB/s load → ~2 s per GB
             return est + gen, gen_c

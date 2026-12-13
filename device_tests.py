@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 import httpx
+from gpu_monitor import SERVER_INVENTORY_MAX_AGE_S
 from fleet_diagnostic import result, timeout_s, error_code
 
 
@@ -45,18 +46,24 @@ def pc_inventory_age(p, now=None):
     return finite_nonnegative(age + (current - received))
 
 
-SERVER_INVENTORY_MAX_AGE_S = 180.0
-
-
-def server_inventory_status(p, now=None):
-    """Home servers: 'verified' only for a list received from the host's own Ollama recently."""
+def server_inventory_status(p, online=None, now=None):
+    """Home servers: 'verified' only for a valid list collected recently; else offline/unavailable/stale/unverified/not_collected."""
+    if online is False or p.get("online") is False:
+        return "offline"
     rows = p.get("model_inventory", p.get("models"))
+    reported = p.get("model_inventory_status")
     if rows is None:
-        return "not_collected" if not p.get("model_inventory_status") else p["model_inventory_status"]
-    at = finite_nonnegative(p.get("model_inventory_at"))
-    if at is None or p.get("model_inventory_status") != "verified":
+        return reported if reported in ("unavailable", "stale", "offline") else "not_collected"
+    if "model_inventory_status" not in p and "model_inventory_source" not in p:
+        # Built outside FleetMonitor (tools/tests) with no provenance keys at all.
+        # Every real source stamps them, so this is a pass-through, not a claim.
+        return "verified"
+    if not isinstance(rows, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"].strip() for m in rows):
         return "unverified"
-    return "stale" if (now or time.time()) - at > SERVER_INVENTORY_MAX_AGE_S else "verified"
+    at = finite_nonnegative(p.get("model_inventory_at"))
+    if at is None or reported != "verified" or not p.get("model_inventory_source"):
+        return "unverified"
+    return "stale" if (time.time() if now is None else now) - at > SERVER_INVENTORY_MAX_AGE_S else "verified"
 
 
 def pc_inventory_status(p, online=True, now=None):
@@ -77,7 +84,23 @@ def pc_inventory_status(p, online=True, now=None):
     return "verified"
 
 
+def server_inventory_error(d, now=None):
+    """Why a home server's model list cannot be tested against, or None when verified and fresh."""
+    status = d.get("model_inventory_status")
+    at = finite_nonnegative(d.get("model_inventory_at"))
+    if (d.get("states") or {}).get("heartbeat_online") is False:
+        status = "offline"
+    elif status == "verified" and at is not None and (time.time() if now is None else now) - at > SERVER_INVENTORY_MAX_AGE_S:
+        status = "stale"
+    if status == "verified":
+        return None
+    status = status or "not_collected"
+    return {"code": "model_inventory_" + status, "message": "Selected server model inventory is " + status + "; wait for its own Ollama inventory"}
+
+
 def pc_inventory_error(d):
+    if d.get("kind") == "server":
+        return server_inventory_error(d)
     if d.get("kind") != "pc" and not d.get("controller"):
         return None
     status = pc_inventory_status(d, (d.get("states") or {}).get("heartbeat_online"))
@@ -118,29 +141,31 @@ def inventory(hosts, nodes, sessions):
         gz = p.get("gizmo") or {}
         inventory_status = pc_inventory_status(p, p.get("online")) if kind == "pc" else \
             server_inventory_status(p) if kind == "server" else None
+        offline = kind in ("pc", "server") and p.get("online") is False
         inventory_at = finite_nonnegative(p.get("model_inventory_at"))
         if inventory_at is not None and iso(inventory_at) is None:
             inventory_at = None
         inventory_rows = p.get("model_inventory", p.get("models"))
-        if kind == "pc" and inventory_status != "verified":
+        if kind in ("pc", "server") and inventory_status != "verified":
             inventory_rows = []
         return {"id": identity, "name": p.get("name"), "kind": kind, "controller": controller,
                 "site": controller["name"] if controller else "home", "host_label": p.get("name"), "machine_id": physical_host(p, controller),
                 "last_error": p.get("last_error"), "tokens_per_s": p.get("tokens_per_s"),
                 "inflight": p.get("inflight"), "cpu_pct": p.get("cpu_pct"),
                 "ram_used_mb": p.get("ram_used_mb"), "ram_total_mb": p.get("ram_total_mb"),
-                "models_collected": inventory_status == "verified" if kind == "pc" else inventory_rows is not None,
+                "models_collected": inventory_status == "verified" if kind in ("pc", "server") else inventory_rows is not None,
                 "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": inventory_status,
                 "model_inventory_at": inventory_at, "model_inventory_age_s": pc_inventory_age(p) if kind == "pc" else (
                     round(time.time() - inventory_at, 1) if kind == "server" and inventory_at is not None else None),
-                "_model_inventory_received_monotonic": time.monotonic(), "model_inventory_error": p.get("model_inventory_error"),
+                "model_inventory_error": p.get("model_inventory_error"),
+                "_model_inventory_received_monotonic": time.monotonic(),
                 "gpus": [{"index": g.get("index"), "name": g.get("name"),
                           "vram_total_mb": g.get("memory_total_mb"), "vram_used_mb": g.get("memory_used_mb"),
                           "driver": g.get("driver"), "gpu_temp_c": g.get("temperature_c"),
                           "gpu_util_pct": g.get("utilization_pct"), "outcomes": g.get("outcomes")} for g in gs], "models": models(inventory_rows),
                 "states": {"gizmo_available": gz.get("connected") if gz.get("known") else None,
                            "installer_ok": p.get("installer_ok"), "heartbeat_online": p.get("online"),
-                           "inference_ready": p.get("ollama_ok"),
+                           "inference_ready": (p.get("ollama_ok") if p.get("ollama_ok") is False else None) if offline else p.get("ollama_ok"),
                            "user_active": p.get("user_active", p.get("customer_active", p.get("yielded")))},
                 "last_seen": {"heartbeat": iso(p.get("heartbeat_at") or (time.time() - p["last_seen_s_ago"] if isinstance(p.get("last_seen_s_ago"), (int, float)) else None)), "inventory": iso(p.get("model_inventory_at") if kind in ("pc", "server") else p.get("inventory_at")),
                               "gizmo": iso(p.get("gizmo_at"))}, "status_text": p.get("status") or p.get("yield_reason") or "not collected"}

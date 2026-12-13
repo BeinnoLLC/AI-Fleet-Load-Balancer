@@ -32,7 +32,14 @@ class StagingSource:
             catalog = {h['name']: h for h in self.payloads['/gpu/models'].get('hosts', [])}
             names = set(overview) | {h['name'] for h in nodes.get('home', [])}
             home = {h['name']: h for h in nodes.get('home', [])}
-            self.hosts = [{**home.get(n, {}), **overview.get(n, {}), 'models': catalog.get(n, {}).get('models', home.get(n, {}).get('models'))} for n in sorted(names)]
+            probed_at = time.time()
+            def provenance(n):
+                # /gpu/models is a direct /api/tags probe made by production just now; the
+                # /gpu/nodes fallback keeps whatever provenance production stamped on it.
+                if catalog.get(n, {}).get('models') is not None:
+                    return {'model_inventory_source': 'gpu_models_probe', 'model_inventory_status': 'verified', 'model_inventory_at': probed_at}
+                return {}
+            self.hosts = [{**home.get(n, {}), **overview.get(n, {}), 'models': catalog.get(n, {}).get('models', home.get(n, {}).get('models')), **provenance(n)} for n in sorted(names)]
 
     async def inventory(self, client):
         await self.refresh(client)
