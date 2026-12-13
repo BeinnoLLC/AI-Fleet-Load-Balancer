@@ -96,3 +96,41 @@ No new failures. Existing unsuccessful tests:
 New forwarding tests use ASGI and mock transports without opening sockets or
 contacting hosts. No services were restarted and no fleet configuration or
 credentials were edited.
+
+## Fleet-wide admission (any model)
+
+The scheduler's pick is only the first choice. Admission (fleet_admission.py,
+AdmissionQueue.acquire_any) grants the first free slot on any host that can
+take the same request, and re-evaluates that set on every release and every
+0.5 s while the request is queued. A 503 "fleet busy" is returned only when no
+capable host had a free slot for the whole wait window; its why text (and the
+events row's scores) lists every host, and every Medianet PC, with its reason.
+Every re-pick is logged as a routing event whose why starts with "re-pick".
+
+Eligible: online, routable, not leased/yielded/user-active, not hot, not
+circuit-open, failing this model or already failed by this request, model on a
+verified inventory younger than FLEET_SERVER_INVENTORY_MAX_AGE_S, model fits
+(max_model_gb, per-GPU VRAM for PCs). Order: the scheduler's choice and hosts
+with the model resident first, then the weakest band (Medianet PCs, then
+Sonic/Vulcan by power rank), lowest load first. A cold host is used only when
+the best warm host's estimated wait exceeds the cold-load estimate or what is
+left of the window. Raider (reserved) is used only when every other eligible
+host is full, never for light work, and keeps FLEET_SELF_HERMES_RESERVE slots
+for Hermes on heavy work. Device pins (/gpu/test), peer hops and the num_ctx
+local pin stay strict. A Medianet controller counts one slot per PC that is
+online, approved, not yielded or leased, Ollama-ready, inventory routing
+verified or stale_grace, lists the model and fits it.
+
+Capacity per host: fleet_hosts.json "slots", else the num_parallel the host
+reports (peer /gpu/status or push heartbeat, from FLEET_NUM_PARALLEL or
+OLLAMA_NUM_PARALLEL in that host's environment), else the front default.
+
+| Env | Default | Meaning |
+| --- | --- | --- |
+| FLEET_WIDE_ADMISSION | 1 | 0 restores single-host admission |
+| FLEET_COLD_LOAD_S_PER_GB | 2.0 | cold-load estimate per GB of model |
+| FLEET_DEFAULT_HOLD_S | 30 | assumed slot hold time until measured (EWMA per host) |
+| FLEET_HOT_TEMP_C | 83 | GPU temperature that excludes a host or PC |
+| FLEET_SELF_HERMES_RESERVE | 1 | Raider slots kept for Hermes on heavy work |
+| FLEET_MEDIANET_PC_SLOTS | 1 | slots per Medianet PC when it reports none |
+| FLEET_NUM_PARALLEL | unset | overrides the reported daemon parallelism |

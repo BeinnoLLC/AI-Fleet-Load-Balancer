@@ -164,6 +164,19 @@ def read_local_ollama_models(cfg: dict | None = None) -> tuple:
     return models, error
 
 
+def num_parallel(cfg: dict | None = None) -> int | None:
+    """OLLAMA_NUM_PARALLEL configured for this host's daemon (conf/env), else None. Never guessed."""
+    cfg = cfg or {}
+    for key in ("FLEET_NUM_PARALLEL", "OLLAMA_NUM_PARALLEL"):
+        try:
+            value = int(str(cfg.get(key) or os.environ.get(key) or "").strip())
+        except ValueError:
+            continue
+        if value > 0:
+            return value
+    return None
+
+
 def inventory_fields(models, error, collected_at: float, collected_mono: float, now_mono: float | None = None) -> dict:
     """Heartbeat fields for the host's inventory, with the real fetch time and its age at send time."""
     if models is None:
@@ -223,7 +236,11 @@ def main() -> int:
                 models_at, models_mono = now, time.monotonic()
                 models_ttl = now + (30.0 if cached_models is not None else 15.0)
             # One heartbeat carries GPUs, yield state and this host's own inventory.
-            result = push(cfg, gpus, {**ystat, **inventory_fields(cached_models, models_error, models_at, models_mono)})
+            extra = {**ystat, **inventory_fields(cached_models, models_error, models_at, models_mono)}
+            parallel = num_parallel(cfg)
+            if parallel:
+                extra["num_parallel"] = parallel  # the daemon's configured slots, for front admission
+            result = push(cfg, gpus, extra)
             nxt = result.get("next_s")
             if isinstance(nxt, (int, float)) and nxt > 0:
                 interval = float(nxt)

@@ -251,6 +251,19 @@ def _inventory(models, source: str, received_at: float, reported: Optional[dict]
                   "model_inventory_at": _collected_at(reported, received_at), "model_inventory_error": None}
 
 
+def reported_num_parallel(env=None) -> Optional[int]:
+    """OLLAMA_NUM_PARALLEL as configured for THIS host's daemon (FLEET_NUM_PARALLEL wins), else None."""
+    env = os.environ if env is None else env
+    for key in ("FLEET_NUM_PARALLEL", "OLLAMA_NUM_PARALLEL"):
+        try:
+            v = int(str(env.get(key) or "").strip())
+        except ValueError:
+            continue
+        if v > 0:
+            return v
+    return None
+
+
 def usable_models(h: dict, now: Optional[float] = None):
     """The host's model list when it may be routed on, else None (treated as 'not declared').
 
@@ -331,6 +344,9 @@ class FleetMonitor:
         self.upstream_err: dict[str, float] = {}  # url -> last failure time.time()
         self.health = None      # fleet_lb.HealthRegistry, attached by the front
         self.on_release = None  # called after a slot is released (wakes the admission queue)
+        # How long a booked slot is usually held, per url (EWMA of begin->end),
+        # used to estimate the wait on a full host. Seeded by FLEET_DEFAULT_HOLD_S.
+        self.hold_s: dict[str, float] = {}
         self.FAIL_COOLDOWN_S = float(os.environ.get("FLEET_FAIL_COOLDOWN_S", "30"))
         # Resident-fit headroom: a model file of N GB needs ~2x that in free
         # VRAM once KV cache, context and CUDA workspace are added. Without
@@ -484,6 +500,7 @@ class FleetMonitor:
                 models, inv = _inventory(models, "own_ollama", now_ts)
                 self.state[name] = {"url": url, "gpus": gpus, "ts": now_ts,
                                      "reachable": True, "is_self": True, "models": models, **inv,
+                                     "num_parallel": reported_num_parallel(),
                                      **(self.local_yield_fn() if self.local_yield_fn else {})}
                 for m in (models or []):
                     try:
@@ -501,7 +518,7 @@ class FleetMonitor:
                 self.state[name] = {"url": url, "gpus": data.get("gpus", []), "leased": bool(data.get("leased")),
                                     "ts": now_ts, "reachable": True, "is_self": False,
                                     "models": peer_models, **inv,
-                                    **{k: data.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
+                                    **{k: data.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb", "num_parallel")},
                                     "yielded": bool(data.get("yielded")), "yield_until": data.get("yield_until"),
                                     "yield_reason": data.get("yield_reason"),
                                     "active_user": bool(data.get("active_user"))}
@@ -581,7 +598,7 @@ class FleetMonitor:
         self.state[name] = {"url": entry.get("url"), "gpus": gpus if isinstance(gpus, list) else [],
                             "ts": now_ts, "reachable": True, "is_self": False,
                             "mode": "push", "models": models, **inv,
-                            **{k: (telemetry or {}).get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
+                            **{k: (telemetry or {}).get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb", "num_parallel")},
                             "members": members,
                             **({"yielded": bool(yielded.get("yielded")), "yield_until": yielded.get("yield_until"),
                                 "yield_reason": yielded.get("yield_reason"),
@@ -615,7 +632,7 @@ class FleetMonitor:
                 "online": fresh,
                 "last_seen_s_ago": round(time.time() - entry["ts"], 1) if entry.get("ts") else None,
                 "gpus": entry.get("gpus", []),
-                **{k: entry.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
+                **{k: entry.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb", "num_parallel")},
                 "score": score,
                 "leased": entry.get("leased", False),
                 "active_user": entry.get("active_user", False),
@@ -665,6 +682,10 @@ class FleetMonitor:
             else:
                 try:
                     lst.remove(token)
+                    held = time.monotonic() - token
+                    if 0 <= held < 3600:
+                        old = self.hold_s.get(url)
+                        self.hold_s[url] = held if old is None else 0.7 * old + 0.3 * held
                 except ValueError:
                     pass  # already reaped by _reap_inflight — nothing to do
             if not lst:
@@ -723,6 +744,16 @@ class FleetMonitor:
                 self.inflight[url] = [t for t in self.inflight[url] if t >= cutoff]
                 if not self.inflight[url]:
                     del self.inflight[url]
+
+    def hold_estimate(self, url: str, default: float = 30.0) -> float:
+        """Typical seconds one request holds a slot on url (EWMA), else default."""
+        return self.hold_s.get(url, default)
+
+    def oldest_booking_age(self, url: str) -> float:
+        """Seconds the oldest current booking on url has been running (0 when idle)."""
+        with self._inflight_lock:
+            lst = self.inflight.get(url) or []
+            return max(0.0, time.monotonic() - min(lst)) if lst else 0.0
 
     def inflight_counts(self) -> dict[str, int]:
         """url -> number of requests currently executing (or queued) on it."""
@@ -821,7 +852,7 @@ class FleetMonitor:
                             or member.get("status") not in (None, "approved")):
                         continue
                     names = {model_key(m.get("name") if isinstance(m, dict) else m)
-                             for m in member.get("models") or []}
+                             for m in (member.get("routable_models") if isinstance(member.get("routable_models"), list) else member.get("models")) or []}
                     if model_key(model) not in names:
                         continue
                     for g in sorted(member.get("gpus") or [], key=lambda g: g.get("memory_total_mb", 0), reverse=True):

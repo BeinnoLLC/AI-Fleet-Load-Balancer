@@ -32,8 +32,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse, FileResponse, Response
 from pathlib import Path
 
-from gpu_monitor import FleetMonitor, read_local_gpus, DASHBOARD_HTML, inventory_report
+from gpu_monitor import FleetMonitor, read_local_gpus, DASHBOARD_HTML, inventory_report, reported_num_parallel
 import device_select
+import fleet_admission
 import fleet_lb
 
 # Ollama real server (the thing we front). The front owns :11434.
@@ -237,15 +238,30 @@ def _proxy_cap() -> int:
     return cap
 
 
-def _target_cap(gpu, queue_target) -> int:
-    """Admission slots for one upstream: fleet_hosts.json "slots" wins, else the VRAM-based default."""
+def _target_cap_info(gpu, queue_target) -> tuple:
+    """(slots, source) for one upstream: fleet_hosts.json "slots", else the daemon's reported
+    OLLAMA_NUM_PARALLEL (peer /gpu/status or push heartbeat), else this host's VRAM default."""
+    url = str(queue_target or "").rstrip("/")
     try:
         v = int((gpu.host_cfg(queue_target) or {}).get("slots") or 0)
         if v > 0:
-            return v
+            return v, "fleet_hosts slots"
     except Exception:
         pass
-    return _proxy_cap()
+    try:
+        for entry in list((getattr(gpu, "state", None) or {}).values()):
+            if (entry.get("url") or "").rstrip("/") == url:
+                np_ = entry.get("num_parallel")
+                if isinstance(np_, int) and not isinstance(np_, bool) and np_ > 0:
+                    return np_, "reported OLLAMA_NUM_PARALLEL"
+    except Exception:
+        pass
+    return _proxy_cap(), "front default"
+
+
+def _target_cap(gpu, queue_target) -> int:
+    """Admission slots for one upstream (see _target_cap_info for the order of sources)."""
+    return _target_cap_info(gpu, queue_target)[0]
 
 
 def _proxy_queue_wait(request: Request | None = None) -> float:
@@ -639,6 +655,73 @@ def _build_app() -> FastAPI:
             if best is None or key < best[0]:
                 best = (key, h["url"])
         return best[1] if best else None
+
+    def _fleet_chooser(model, primary, hint, hermes, deadline, primary_cap, box):
+        """choices() for AdmissionQueue.acquire_any: every host that may take this request now, best first.
+
+        Re-evaluated on each dispatch, so the eligible set (free slots, health,
+        inventory, Medianet PCs) stays current while the request is queued.
+        """
+        gpu, health, queue = state.get("gpu"), state.get("health"), state.get("queue")
+        size = (gpu.model_sizes.get(model) or gpu.model_sizes.get(f"{model}:latest")) if (gpu and model) else None
+        tier = device_select.infer_tier(model, size, hint)
+        failed = {u.rstrip("/") for u in _EXCLUDE_URLS.get()}  # captured now: dispatch runs outside this request
+        k = fleet_admission.knobs()
+        box.update(tier=tier, size_gb=size)
+        norm = lambda u: (u or "").rstrip("/")
+
+        def choose():
+            now = time.time()
+            rows = []
+            for h in gpu.snapshot():
+                url = h.get("url")
+                if not url:
+                    continue
+                cfg = gpu.host_cfg(url) or {}
+                cards = h.get("gpus") or []
+                card = max(cards, key=lambda g: g.get("memory_total_mb") or 0, default={})
+                temps = [g.get("temperature_c") for g in cards if isinstance(g.get("temperature_c"), (int, float))]
+                members = (gpu.state.get(h.get("name")) or {}).get("members")
+                rows.append({**h, "route": cfg.get("route"), "max_model_gb": cfg.get("max_model_gb"),
+                             "reserved_heavy": cfg.get("reserved_heavy"), "power_rank": cfg.get("power_rank"),
+                             "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
+                             "temp": max(temps) if temps else None, "cap": _target_cap(gpu, url),
+                             "members": members if isinstance(members, list) else None})
+            down = {norm(u) for u in (health.down_urls() if health is not None else set())}
+            excluded = {}
+            for r in rows:
+                u = norm(r["url"])
+                if u in failed:
+                    excluded[r["url"]] = "already failed this request"
+                elif u in down:
+                    excluded[r["url"]] = "circuit open (recent failures)"
+                elif r.get("is_self") and _read_lease():
+                    excluded[r["url"]] = "GPU leased for a render"
+                elif not gpu._upstream_ok(r["url"], now):
+                    excluded[r["url"]] = "cooling down after an upstream error"
+                elif not r.get("is_self") and not gpu._serve_probe_ok(r["url"], now):
+                    excluded[r["url"]] = "serving port unreachable"
+            try:
+                bad = {norm(u) for u in mstats.excluded_for(model, [norm(r["url"]) for r in rows if r["url"] not in excluded])}
+                for r in rows:
+                    if norm(r["url"]) in bad:
+                        excluded.setdefault(r["url"], "failing this model recently")
+            except Exception:
+                pass
+            loaded_n = {norm(u) for u in (health.loaded_on(model) if (health is not None and model) else set())}
+            urls = [r["url"] for r in rows]
+            p = fleet_admission.plan(
+                rows, model=model, primary=primary, tier=tier, size_gb=size, counts=gpu.inflight_counts(),
+                loaded={r["url"] for r in rows if norm(r["url"]) in loaded_n}, excluded=excluded,
+                remaining_s=deadline - time.monotonic(), hermes=hermes, primary_cap=primary_cap,
+                depth={u: queue.depth(u) for u in urls} if queue is not None else {},
+                hold={u: gpu.hold_estimate(u, k["default_hold_s"]) for u in urls},
+                oldest={u: gpu.oldest_booking_age(u) for u in urls}, k=k)
+            if primary not in p.report:
+                p.choices.insert(0, (primary, primary_cap))  # the scheduler's choice is always allowed
+            box["plan"] = p
+            return p.choices
+        return choose
 
     def _pick_upstream(model=None, expect_tokens=None, hint=None) -> str | None:
         """Which host's front should answer the next plain request.
@@ -1140,7 +1223,7 @@ def _build_app() -> FastAPI:
         except Exception:
             models = None  # local Ollama down: routing treats us as declarable-any
         return {"host": socket.gethostname(), "gpus": gpus, "leased": bool(_read_lease()),
-                "models": models, **_yield_status()}
+                "models": models, "num_parallel": reported_num_parallel(), **_yield_status()}
 
     @app.get("/gpu/lease")
     async def gpu_lease_get():
@@ -1232,7 +1315,7 @@ def _build_app() -> FastAPI:
         if not expected or token != expected:
             return JSONResponse({"ok": False, "error": "invalid token"}, status_code=401)
         ok = gpu.ingest_sample(name, gpus, models,
-                               telemetry={k: body.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
+                               telemetry={k: body.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb", "num_parallel")},
                                yielded={"yielded": body.get("yielded"), "yield_until": body.get("yield_until"),
                                         "yield_reason": body.get("yield_reason")} if "yielded" in body else None,
                                inventory=inventory_report(body))
@@ -2366,14 +2449,18 @@ def _build_app() -> FastAPI:
         if not isinstance(model, str):
             model = None
         hint = {}
+        hermes_req = False
         if routed and isinstance(with_suppress, dict):
             had_route = "hermes_route" in with_suppress
             hint = device_select.request_hint(with_suppress, request.headers.get("X-Hermes-Route"))
+            caller = (request.headers.get("user-agent", "") + " " + request.headers.get("x-fleet-client", "")).lower()
+            hermes_req = bool(had_route or request.headers.get("X-Hermes-Route") or "hermes" in caller)
             if had_route:
                 body = json.dumps(with_suppress).encode()
                 headers.pop("content-length", None)
         headers.pop("x-hermes-route", None)
         selection_cap = None
+        strict_target = False  # a deliberate single-host choice (num_ctx local pin): never re-picked
         route_reason = 'peer hop'
         target = None
         if routed:
@@ -2423,6 +2510,7 @@ def _build_app() -> FastAPI:
                 events.log("routing", chosen_upstream="local", model=model,
                            why=f"num_ctx {opts['num_ctx']} requested: only local can pin the window")
                 target = UPSTREAM
+                strict_target = True
         else:
             target = UPSTREAM
         gpu = state.get("gpu")
@@ -2468,35 +2556,39 @@ def _build_app() -> FastAPI:
                                                     if target == UPSTREAM else target),
                 "x-route-reason": route_reason.split(';', 1)[0][:120],
             }
-        if routed and with_suppress and not pinned:
-            patch = await _num_ctx_variant(path, with_suppress, target)
+        async def _shape_for(target, body, with_suppress):
+            """Per-target body (num_ctx variant / native /api/chat). Re-run when admission re-picks the host."""
             v1_native = None
-            if isinstance(patch, str):
-                body = json.dumps({**with_suppress, "model": patch}).encode()
-            elif isinstance(patch, dict) and "v1_native" in patch:
-                if path == "/v1/chat/completions":
-                    native = _openai_to_native_chat(with_suppress, patch["v1_native"],
-                                                    patch.get("model"))
-                    if native:
-                        v1_native = native
-                        body = json.dumps(native).encode()
-                        with_suppress = native
-                        key = (target, model, patch["v1_native"])
-                        if isinstance(key[1], str) and key not in _v1_native_logged:
-                            _v1_native_logged.add(key)
-                            events.log("routing", chosen_upstream=target, model=model,
-                                       why=(f"this host cannot store pinned variants — serving "
-                                            f"OpenAI shape via native /api/chat at num_ctx {patch['v1_native']}"))
-                else:
-                    # /v1/completions cannot map 1:1 onto /api/chat; degrade as
-                    # before (daemon default window) and keep OpenAI passthrough.
-                    events.log("routing", chosen_upstream=target, model=model,
-                               why=f"cannot pin on this host ({patch.get('model') or 'variant create failed'}); serving default window")
-            elif isinstance(patch, dict):
-                with_suppress = {**with_suppress, **patch}
-                body = json.dumps(with_suppress).encode()
-        else:
-            v1_native = None
+            if routed and with_suppress and not pinned:
+                patch = await _num_ctx_variant(path, with_suppress, target)
+                v1_native = None
+                if isinstance(patch, str):
+                    body = json.dumps({**with_suppress, "model": patch}).encode()
+                elif isinstance(patch, dict) and "v1_native" in patch:
+                    if path == "/v1/chat/completions":
+                        native = _openai_to_native_chat(with_suppress, patch["v1_native"],
+                                                        patch.get("model"))
+                        if native:
+                            v1_native = native
+                            body = json.dumps(native).encode()
+                            with_suppress = native
+                            key = (target, model, patch["v1_native"])
+                            if isinstance(key[1], str) and key not in _v1_native_logged:
+                                _v1_native_logged.add(key)
+                                events.log("routing", chosen_upstream=target, model=model,
+                                           why=(f"this host cannot store pinned variants — serving "
+                                                f"OpenAI shape via native /api/chat at num_ctx {patch['v1_native']}"))
+                    else:
+                        # /v1/completions cannot map 1:1 onto /api/chat; degrade as
+                        # before (daemon default window) and keep OpenAI passthrough.
+                        events.log("routing", chosen_upstream=target, model=model,
+                                   why=f"cannot pin on this host ({patch.get('model') or 'variant create failed'}); serving default window")
+                elif isinstance(patch, dict):
+                    with_suppress = {**with_suppress, **patch}
+                    body = json.dumps(with_suppress).encode()
+            return body, with_suppress, v1_native
+        _orig_body, _orig_ws = body, with_suppress
+        body, with_suppress, v1_native = await _shape_for(target, body, with_suppress)
         queue_target = _queue_key(target, gpu.snapshot()) if gpu is not None else target
         request.state.chosen_url = queue_target if target != UPSTREAM else None
         if routed and target != UPSTREAM:
@@ -2544,7 +2636,18 @@ def _build_app() -> FastAPI:
             prio = fleet_lb.classify_priority(request.headers, path)
             who = fleet_lb.client_key(request.headers, request.client.host if request.client else None)
             emit_route('queued')  # PASS K: entered real admission queue
-            acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s, capacity=selection_cap))
+            # Fleet-wide admission: wait for the first free slot on ANY capable host
+            # (re-evaluated while queued), not only on the scheduler's first choice.
+            fleet_wide = (fleet_admission.knobs()["enabled"] and not pinned and not strict_target
+                          and not request.headers.get(HOP_HEADER) and hasattr(queue, "acquire_any"))
+            admit_box: dict = {}
+            choose = None
+            if fleet_wide:
+                choose = _fleet_chooser(model, queue_target, hint, hermes_req, time.monotonic() + wait_s,
+                                        selection_cap or cap, admit_box)
+                acq = asyncio.ensure_future(queue.acquire_any(queue_target, choose, priority=prio, client=who, timeout=wait_s))
+            else:
+                acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s, capacity=selection_cap))
             gone = asyncio.ensure_future(_poll_client_disconnect(request))
             try:
                 await asyncio.wait({acq, gone}, return_when=asyncio.FIRST_COMPLETED)
@@ -2571,14 +2674,60 @@ def _build_app() -> FastAPI:
                 emit_route('error')  # PASS K: actual admission rejection
                 full = isinstance(qexc, fleet_lb.QueueFull)
                 ra = queue.retry_after(queue_target, _proxy_busy_retry_after())
-                why = (f"queue full ({qexc})" if full else
-                       f"{queue_target} at capacity {cap} for {wait_s:.0f}s (queue wait limit)")
-                events.log("routing", chosen_upstream="shed", model=model, client=who,
+                shed_scores = None
+                if fleet_wide and not full:
+                    try:
+                        choose()  # one fresh look so the reasons describe the moment of shedding
+                    except Exception:
+                        pass
+                    plan_now = admit_box.get("plan")
+                    shed_scores = fleet_admission.scores(plan_now) if plan_now else None
+                    why = (f"no capable host had a free slot for {wait_s:.0f}s (queue wait limit; "
+                           f"tier={admit_box.get('tier')}): " + (plan_now.why() if plan_now else f"{queue_target} at capacity {cap}"))
+                else:
+                    why = (f"queue full ({qexc})" if full else
+                           f"{queue_target} at capacity {cap} for {wait_s:.0f}s (queue wait limit)")
+                events.log("routing", chosen_upstream="shed", model=model, client=who, scores=shed_scores,
                            why=f"{why}; {queue.depth()} still queued; Retry-After {ra}s")
                 return JSONResponse(
                     {"error": f"fleet busy: {why}; retry in {ra}s",
                      "retry_after": ra, "queue_depth": queue.depth()},
                     status_code=503, headers={"Retry-After": str(ra)})
+            if fleet_wide:
+                granted_url, slot_token = slot_token
+                if granted_url != queue_target:
+                    plan_now = admit_box.get("plan")
+                    rep = plan_now.report if plan_now else {}
+                    def _desc(u):
+                        r = rep.get(u) or {}
+                        return f"{r.get('name', u)} ({r.get('reason') or 'n/a'})"
+                    events.log("routing", chosen_upstream=granted_url, model=model, client=who,
+                               scores=fleet_admission.scores(plan_now) if plan_now else None,
+                               why=(f"re-pick after {time.monotonic() - t0:.1f}s: first choice {_desc(queue_target)}; took "
+                                    f"{_desc(granted_url)}; cold-load est {plan_now.cold_load_s if plan_now else 'n/a'}s, "
+                                    f"best warm wait {plan_now.best_warm_wait_s if plan_now else 'n/a'}s; tier={admit_box.get('tier')}"))
+                    try:
+                        self_url = _queue_key(UPSTREAM, gpu.snapshot())
+                        target = UPSTREAM if granted_url == self_url else granted_url
+                        queue_target = granted_url
+                        request.state.chosen_url = queue_target if target != UPSTREAM else None
+                        if target != UPSTREAM:
+                            headers[HOP_HEADER] = "1"
+                        else:
+                            headers.pop(HOP_HEADER, None)
+                        route_cfg = (gpu.host_cfg(queue_target) or {}) if hasattr(gpu, 'host_cfg') else {}
+                        route_device = route_cfg.get('device_id') or ('server:' + route_cfg['name'] if route_cfg.get('name') and not route_cfg.get('tunnel') and '.tunnel.fleet' not in route_cfg.get('url', '') else None)
+                        body, with_suppress, v1_native = await _shape_for(target, _orig_body, _orig_ws)
+                        upstream_path = "/api/chat" if v1_native is not None else path
+                        url = f"{target}{upstream_path}"
+                        req = state["client"].build_request(
+                            request.method, url, headers=headers, content=body,
+                            params=dict(request.query_params),
+                            timeout=httpx.Timeout(_proxy_read_timeout(), connect=5.0),
+                        )
+                    except BaseException:
+                        gpu.end_request(granted_url, slot_token)
+                        raise
             emit_route('routed')  # LIVE ROUTING: slot acquired; chosen target is now admitted.
         else:
             slot_token = None

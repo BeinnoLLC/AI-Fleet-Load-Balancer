@@ -114,6 +114,9 @@ class _Waiter:
     seq: int
     fut: asyncio.Future
     capacity: Optional[int] = None
+    # Fleet-wide waiters: re-evaluated on every dispatch, returns the hosts this
+    # request may take right now as [(url, capacity or None)] in preference order.
+    choices: Optional[Callable[[], list]] = None
 
 
 @dataclass
@@ -181,27 +184,93 @@ class AdmissionQueue:
     def depth(self, url: Optional[str] = None) -> int:
         return sum(1 for w in self._waiters if url is None or w.url == url)
 
+    def _free_choice(self, w: "_Waiter", counts: dict) -> Optional[str]:
+        """The first host this waiter may take a slot on right now, or None."""
+        try:
+            options = w.choices() if w.choices is not None else [(w.url, w.capacity)]
+        except Exception:
+            log.exception("admission choices failed; falling back to the primary host")
+            options = [(w.url, w.capacity)]
+        for url, capacity in options:
+            cap = self._cap(url) if capacity is None else capacity
+            unlimited = capacity is None and cap <= 0
+            if unlimited or counts.get(url, 0) < cap:
+                return url
+        return None
+
     def dispatch(self) -> None:
-        """Grant free slots to the best waiters: priority, then the client served least recently, then FIFO."""
+        """Grant free slots to the best waiters: priority, then the client served least recently, then FIFO.
+
+        A fleet-wide waiter takes the first free slot on ANY of its current
+        choices, so a request never waits on one full host while another
+        capable host has a free slot.
+        """
         self._waiters = [w for w in self._waiters if not w.fut.done()]
         if not self._waiters:
             return
         now = time.monotonic()
         counts = dict(self._inflight())
-        for url in {w.url for w in self._waiters}:
-            cap = self._cap(url)
-            while True:
-                pending = [w for w in self._waiters if w.url == url and not w.fut.done()
-                           and ((cap <= 0 or counts.get(url, 0) < cap) if w.capacity is None
-                                else counts.get(url, 0) < w.capacity)]
-                if not pending:
-                    break
-                best = min(pending, key=lambda w: (w.priority, self._recent_grants(w.client, now), w.enq, w.seq))
-                self._waiters.remove(best)
-                token = self._begin(url)
-                counts[url] = counts.get(url, 0) + 1
-                self._note_grant(best.client, now)
-                best.fut.set_result(token)
+        while True:
+            ready = [(w, url) for w in self._waiters if not w.fut.done()
+                     for url in [self._free_choice(w, counts)] if url is not None]
+            if not ready:
+                break
+            best, url = min(ready, key=lambda p: (p[0].priority, self._recent_grants(p[0].client, now), p[0].enq, p[0].seq))
+            self._waiters.remove(best)
+            token = self._begin(url)
+            counts[url] = counts.get(url, 0) + 1
+            self._note_grant(best.client, now)
+            best.url = url  # the slot actually booked; _drop() releases this one
+            best.fut.set_result(token)
+
+    async def acquire_any(self, primary: str, choices: Callable[[], list], *, priority: int = 1,
+                          client: str = "?", timeout: float = 20.0) -> tuple:
+        """Return (url, token) for the first free slot on any host choices() allows, waiting up to timeout s.
+
+        choices() is called again on every dispatch (each release and every
+        0.5 s tick), so the eligible set and its order stay current while queued.
+        """
+        now = time.monotonic()
+        self._seq += 1
+        w = _Waiter(primary, priority, client, now, self._seq, asyncio.get_running_loop().create_future(), None, choices)
+        self.dispatch()  # waiters ahead get first pick of anything already free
+        direct = self._free_choice(w, dict(self._inflight()))
+        if direct is not None:
+            self.stats.admitted_direct += 1
+            self.stats.waits.append(0.0)
+            self._note_grant(client, now)
+            return direct, self._begin(direct)
+        if timeout <= 0:
+            self.stats.shed_timeout += 1
+            raise QueueTimeout(primary)
+        if self.depth() >= int(setting("FLEET_QUEUE_MAX")):
+            self.stats.shed_full += 1
+            raise QueueFull("queue full")
+        if sum(1 for x in self._waiters if x.client == client) >= int(setting("FLEET_QUEUE_MAX_PER_CLIENT")):
+            self.stats.shed_full += 1
+            raise QueueFull("per-client queue limit")
+        self._waiters.append(w)
+        self.dispatch()
+        try:
+            token = await asyncio.wait_for(asyncio.shield(w.fut), timeout)
+        except asyncio.TimeoutError:
+            if w.fut.done() and not w.fut.cancelled():
+                token = w.fut.result()
+            else:
+                self._drop(w)
+                self.stats.shed_timeout += 1
+                raise QueueTimeout(primary)
+        except BaseException:
+            self._drop(w)
+            self.stats.abandoned += 1
+            raise
+        waited = time.monotonic() - now
+        self.stats.admitted_queued += 1
+        self.stats.waits.append(waited)
+        if waited >= 1.0:
+            log.warning("queue: %s waited %.1fs, granted %s (primary %s, %d still queued)",
+                        client, waited, w.url, primary, self.depth())
+        return w.url, token
 
     async def acquire(self, url: str, *, priority: int = 1, client: str = "?",
                       timeout: float = 20.0, capacity: Optional[int] = None):

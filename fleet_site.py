@@ -401,6 +401,7 @@ class Site:
                         "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": self.inventory_status(p),
                         "model_inventory_at": p.get("model_inventory_at"), "model_inventory_age_s": self.inventory_age(p), "model_inventory_error": p.get("model_inventory_error"),
                         "model_inventory_routing": self.inventory_routing(p),
+                        "routable_models": (p.get("models") or []) if self.inventory_routing(p) != "blocked" else [],
                         "gizmo_at": self.gizmo_ok_ts or None, "gpus": p.get("gpus") or [], "ollama_ok": p.get("ollama_ok") if self.online(p) else None,
                         "model_inventory": (p.get("models") or []) if self.inventory_status(p) == "verified" else [], "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
@@ -412,7 +413,7 @@ class Site:
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
+    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
 
     def _node_extra(self, n) -> dict:
         """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
