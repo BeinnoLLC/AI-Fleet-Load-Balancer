@@ -26,11 +26,23 @@ def models(rows):
             if isinstance(m, dict) else {"name": m, "digest": None, "size": None} for m in rows or []]
 
 
-def pc_inventory_age(p, now=None):
-    age, received = p.get("model_inventory_age_s"), p.get("_model_inventory_received_monotonic")
-    if any(not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x) or x < 0 for x in (age, received)):
+def finite_nonnegative(value):
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
-    return age + max(0, (time.monotonic() if now is None else now) - received)
+    try:
+        value = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return value if math.isfinite(value) and value >= 0 else None
+
+
+def pc_inventory_age(p, now=None):
+    age = finite_nonnegative(p.get("model_inventory_age_s"))
+    received = finite_nonnegative(p.get("_model_inventory_received_monotonic"))
+    current = finite_nonnegative(time.monotonic() if now is None else now)
+    if age is None or received is None or current is None or received > current:
+        return None
+    return finite_nonnegative(age + (current - received))
 
 
 def pc_inventory_status(p, online=True, now=None):
@@ -46,7 +58,7 @@ def pc_inventory_status(p, online=True, now=None):
     if age >= 40:
         return "stale"
     rows = p.get("model_inventory", p.get("models"))
-    if not isinstance(rows, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] for m in rows):
+    if not isinstance(rows, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"].strip() for m in rows):
         return "unverified"
     return "verified"
 
@@ -91,8 +103,8 @@ def inventory(hosts, nodes, sessions):
                    "memory_total_mb": p["vram_gb"] * 1024 if p.get("vram_gb") is not None else None}]
         gz = p.get("gizmo") or {}
         inventory_status = pc_inventory_status(p, p.get("online")) if kind == "pc" else None
-        inventory_at = p.get("model_inventory_at")
-        if not isinstance(inventory_at, (int, float)) or isinstance(inventory_at, bool) or not math.isfinite(inventory_at):
+        inventory_at = finite_nonnegative(p.get("model_inventory_at"))
+        if inventory_at is not None and iso(inventory_at) is None:
             inventory_at = None
         inventory_rows = p.get("model_inventory", p.get("models"))
         if kind == "pc" and inventory_status != "verified":

@@ -166,3 +166,34 @@ def test_sync_requires_explicit_valid_models(models):
 def test_dashboard_sanitization_does_not_verify_invalid_models(models):
     sanitized = dashboard_api._pc_row(pc(models=models), "site", time.monotonic())
     assert inventory(sanitized)["devices"][1]["model_inventory_status"] == "unverified"
+
+
+@pytest.mark.parametrize("value", [True, False, "1", None, -1, 10**1000, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("field", ["model_inventory_age_s", "_model_inventory_received_monotonic"])
+def test_hub_invalid_numeric_inventory_is_unverified(field, value):
+    p = pc(**{field: value})
+    assert dt.pc_inventory_age(p) is None
+    assert dt.pc_inventory_status(p) == "unverified"
+    sanitized = dashboard_api._pc_row(p, "site", p["_model_inventory_received_monotonic"])
+    assert sanitized["model_inventory_age_s"] is None
+
+
+def test_hub_rejects_future_receipt_and_overflowed_elapsed_age():
+    assert dt.pc_inventory_age(pc(_model_inventory_received_monotonic=101), now=100) is None
+    assert dt.pc_inventory_age(pc(model_inventory_age_s=1e308, _model_inventory_received_monotonic=0), now=1e308) is None
+    assert dt.pc_inventory_age(pc(model_inventory_age_s=3, _model_inventory_received_monotonic=100), now=110) == 13
+    assert dt.pc_inventory_age(pc(), now=float("nan")) is None
+
+
+@pytest.mark.parametrize("stamp", [True, -1, 10**1000, 1e100, float("nan"), float("inf")])
+def test_hub_invalid_display_timestamp_does_not_break_inventory(stamp):
+    d = inventory(pc(model_inventory_at=stamp))["devices"][1]
+    assert d["model_inventory_status"] == "verified"
+    assert d["model_inventory_at"] is None
+
+
+@pytest.mark.parametrize("name", ["", " ", "\t\n", "\u00a0"])
+def test_hub_blank_model_names_are_unverified(name):
+    d = inventory(pc(models=[{"name": name}]))["devices"][1]
+    assert d["model_inventory_status"] == "unverified"
+    assert d["models"] == []
