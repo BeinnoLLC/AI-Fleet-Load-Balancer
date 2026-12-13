@@ -197,3 +197,32 @@ def test_hub_blank_model_names_are_unverified(name):
     d = inventory(pc(models=[{"name": name}]))["devices"][1]
     assert d["model_inventory_status"] == "unverified"
     assert d["models"] == []
+
+
+@pytest.mark.parametrize("value", [True, False, "1", None, -1, 10**1000, float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("field", ["model_inventory_age_s", "_model_inventory_received_monotonic"])
+def test_controller_invalid_numeric_inventory_is_unverified(field, value):
+    site = fleet_site.Site.__new__(fleet_site.Site)
+    p = pc(**{field: value})
+    assert site.inventory_age(p) is None
+    assert site.inventory_status(p) == "unverified"
+
+
+@pytest.mark.parametrize("age,received,now,expected", [
+    (0, 101, 100, None),
+    (1e308, 0, 1e308, None),
+    (3, 100, 110, 13),
+    (0, 100, 100, 0),
+    (0, 0, float("nan"), None),
+    (0, 0, 10**1000, None),
+])
+def test_controller_receipt_age_is_finite_and_never_future(age, received, now, expected):
+    site = fleet_site.Site.__new__(fleet_site.Site)
+    with patch.object(fleet_site.time, "monotonic", return_value=now):
+        assert site.inventory_age(pc(model_inventory_age_s=age, _model_inventory_received_monotonic=received)) == expected
+
+
+@pytest.mark.parametrize("name", ["", " ", "\t\n", "\u00a0"])
+def test_controller_blank_model_names_are_unverified(name):
+    site = fleet_site.Site.__new__(fleet_site.Site)
+    assert site.inventory_status(pc(models=[{"name": name}])) == "unverified"

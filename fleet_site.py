@@ -317,9 +317,17 @@ class Site:
 
     def inventory_age(self, p):
         age, received = p.get("model_inventory_age_s"), p.get("_model_inventory_received_monotonic")
-        if any(not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x) or x < 0 for x in (age, received)):
+        now = time.monotonic()
+        if any(not isinstance(x, (int, float)) or isinstance(x, bool) for x in (age, received, now)):
             return None
-        return age + max(0, time.monotonic() - received)
+        try:
+            age, received, now = float(age), float(received), float(now)
+        except (ValueError, OverflowError):
+            return None
+        if any(not math.isfinite(x) or x < 0 for x in (age, received, now)) or received > now:
+            return None
+        total = age + (now - received)
+        return total if math.isfinite(total) else None
 
     def inventory_status(self, p):
         if not self.online(p):
@@ -334,7 +342,7 @@ class Site:
         if age >= ONLINE_S:
             return "stale"
         rows = p.get("models")
-        if not isinstance(rows, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] for m in rows):
+        if not isinstance(rows, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"].strip() for m in rows):
             return "unverified"
         return "verified"
 
