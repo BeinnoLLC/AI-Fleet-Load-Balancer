@@ -134,3 +134,36 @@ OLLAMA_NUM_PARALLEL in that host's environment), else the front default.
 | FLEET_SELF_HERMES_RESERVE | 1 | Raider slots kept for Hermes on heavy work |
 | FLEET_MEDIANET_PC_SLOTS | 1 | slots per Medianet PC when it reports none |
 | FLEET_NUM_PARALLEL | unset | overrides the reported daemon parallelism |
+
+## Routing review fixes (0005)
+
+- **All-full queues fleet-wide under `weakest_capable`.** When `select_device` finds every capable host
+  full it returns None; the front now plans fleet-wide (`_fleet_fallback`) and queues on the best capable
+  host instead of answering 503 "no capable device available". 503 only when no host can run the model at
+  all, with per-host reasons in `alternatives`.
+- **The scheduler's pick is preferred only while eligible.** An offline, leased, hot, excluded, too-small,
+  model-less (declared inventory) or circuit-broken primary is never a choice. Primaries are matched to
+  snapshot rows by normalised URL (trailing slash), so one host is never counted twice.
+- **Broken circuits are never waited on.** A host whose circuit is `half_open`/`down` is skipped while any
+  other capable host exists; it is used only as a last-resort trial when nothing else can run the request.
+- **Yielded hub.** While this host is yielded to its user it is excluded from every plan; requests wait
+  fleet-wide on the next capable host. The yield 503 (`X-Fleet-Yielded`) is returned only when no other
+  host can run the model, listing each host's reason.
+- **Admission internals.** One plan per waiter per dispatch; a planner exception grants nothing; at the
+  queue deadline one fresh plan is tried (`AdmissionQueue.try_now`) before shedding. Per-target body
+  shaping (num_ctx variants, native /api/chat) runs once for the granted host. `x-served-by` /
+  `x-route-reason` name the granted host.
+- **Medianet PC fit** uses free VRAM (total - used) unless the model is already resident on that PC.
+- **Tunnel hosts** (`*.tunnel.fleet`) are not TCP-probed (no dialable port); their serving viability is the
+  tunnel's state-frame freshness (< 45 s). The old probe failed every 5 s, opened the controller's circuit
+  and dropped Medianet from every pick.
+- **Route events** always carry a device (`server:<name>`, `controller:<site>`, else `url:<url>`) and
+  every started request gets exactly one `finished` or `error`, including client disconnects before or
+  during the stream.
+- **Hermes detection is client-controlled** (`X-Hermes-Route`, a `hermes_route` body key, or "hermes" in
+  User-Agent / X-Fleet-Client). It only unlocks the Raider headroom slot; it is not access control.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY` | `1` | Accept an old controller's per-PC model list (no provenance keys at all) as `controller_legacy`, status `reported`: routable, listed in `/api/tags`, labelled "Reported by controller, not verified by agent", never `verified`. With no per-PC list, the controller-level list is used as `controller_aggregate`. An agent's `own_ollama` list always wins; a row carrying any provenance key is judged strictly. |
+| `FLEET_REMOTE_DEFAULT_SLOTS` | `1` | Capacity for a remote host that declares neither fleet_hosts `slots` nor `OLLAMA_NUM_PARALLEL` (it no longer inherits this host's VRAM default). |

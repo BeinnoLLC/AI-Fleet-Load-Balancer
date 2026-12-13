@@ -184,13 +184,23 @@ class AdmissionQueue:
     def depth(self, url: Optional[str] = None) -> int:
         return sum(1 for w in self._waiters if url is None or w.url == url)
 
+    def _options(self, w: "_Waiter") -> list:
+        """This waiter's current [(url, capacity)] choices; one planner run per call."""
+        if w.choices is None:
+            return [(w.url, w.capacity)]
+        try:
+            return list(w.choices())
+        except Exception:
+            # A broken planner grants nothing (never an unchecked, possibly unlimited
+            # primary that ignores exclusions); the waiter times out and sheds honestly.
+            log.exception("admission choices failed; granting nothing this round")
+            return []
+
     def _free_choice(self, w: "_Waiter", counts: dict) -> Optional[str]:
         """The first host this waiter may take a slot on right now, or None."""
-        try:
-            options = w.choices() if w.choices is not None else [(w.url, w.capacity)]
-        except Exception:
-            log.exception("admission choices failed; falling back to the primary host")
-            options = [(w.url, w.capacity)]
+        return self._pick_free(self._options(w), counts)
+
+    def _pick_free(self, options: list, counts: dict) -> Optional[str]:
         for url, capacity in options:
             cap = self._cap(url) if capacity is None else capacity
             unlimited = capacity is None and cap <= 0
@@ -210,9 +220,13 @@ class AdmissionQueue:
             return
         now = time.monotonic()
         counts = dict(self._inflight())
+        # Plan each waiter once per dispatch (not once per grant round): the
+        # planner walks every host, so re-planning inside the loop was
+        # O(waiters^2 x hosts) on every release/tick.
+        options = {id(w): self._options(w) for w in self._waiters if not w.fut.done()}
         while True:
             ready = [(w, url) for w in self._waiters if not w.fut.done()
-                     for url in [self._free_choice(w, counts)] if url is not None]
+                     for url in [self._pick_free(options.get(id(w), []), counts)] if url is not None]
             if not ready:
                 break
             best, url = min(ready, key=lambda p: (p[0].priority, self._recent_grants(p[0].client, now), p[0].enq, p[0].seq))
@@ -222,6 +236,16 @@ class AdmissionQueue:
             self._note_grant(best.client, now)
             best.url = url  # the slot actually booked; _drop() releases this one
             best.fut.set_result(token)
+
+    def try_now(self, choices: list) -> Optional[tuple]:
+        """Book a slot on the first free host of a fresh plan right now: (url, token) or None.
+
+        Used for one last look after a queue timeout so a request is never shed
+        while a capable host has just freed up."""
+        url = self._pick_free(list(choices or []), dict(self._inflight()))
+        if url is None:
+            return None
+        return url, self._begin(url)
 
     async def acquire_any(self, primary: str, choices: Callable[[], list], *, priority: int = 1,
                           client: str = "?", timeout: float = 20.0) -> tuple:

@@ -66,11 +66,45 @@ def server_inventory_status(p, online=None, now=None):
     return "stale" if (time.time() if now is None else now) - at > SERVER_INVENTORY_MAX_AGE_S else "verified"
 
 
+LEGACY_LABEL = {"controller_legacy": "Reported by controller, not verified by agent",
+                "controller_aggregate": "Controller-level list, not verified per PC"}
+
+
+def accept_legacy_inventory():
+    return os.environ.get("FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY", "1") != "0"
+
+
+PROVENANCE_KEYS = ("model_inventory_routing", "model_inventory_source", "model_inventory_status", "model_inventory_at")
+
+
+def is_legacy_row(p):
+    """A PC row from a controller that predates inventory provenance: it carries none of
+    the provenance keys. A row with any of them is judged by the strict rules (fail closed)."""
+    return all(p.get(k) is None for k in PROVENANCE_KEYS)
+
+
+def legacy_inventory(p):
+    """(rows, source) a pre-provenance controller reported for this PC, or (None, None).
+
+    Only for rows with no provenance at all (an old controller): a new controller
+    always sends model_inventory_routing, and an agent's own_ollama list always wins."""
+    if not accept_legacy_inventory() or not is_legacy_row(p):
+        return None, None
+    per_pc = [p.get(key) for key in ("model_inventory", "models") if isinstance(p.get(key), list)]
+    if per_pc:
+        rows = next((r for r in per_pc if r), [])
+        return (rows, "controller_legacy") if rows else (None, None)
+    if isinstance(p.get("_controller_models"), list) and p["_controller_models"]:
+        return p["_controller_models"], "controller_aggregate"
+    return None, None
+
+
 def pc_inventory_status(p, online=True, now=None):
+    """verified (own Ollama, fresh) | reported (old controller list, never verified) | offline/stale/unavailable/unverified."""
     if online is not True:
         return "offline"
     if p.get("model_inventory_source") != "own_ollama":
-        return "unverified"
+        return "reported" if legacy_inventory(p)[0] else "unverified"
     if p.get("model_inventory_status") != "verified":
         return p["model_inventory_status"] if p.get("model_inventory_status") in ("unavailable", "stale", "offline") else "unverified"
     age = pc_inventory_age(p, now)
@@ -104,6 +138,8 @@ def pc_inventory_error(d):
     if d.get("kind") != "pc" and not d.get("controller"):
         return None
     status = pc_inventory_status(d, (d.get("states") or {}).get("heartbeat_online"))
+    if status == "reported" and d.get("models"):
+        return None  # a real test request is itself the verification
     if status != "verified":
         return {"code": "model_inventory_" + status, "message": "Selected PC model inventory is " + status + "; refresh its own Ollama inventory"}
     return None
@@ -146,7 +182,10 @@ def inventory(hosts, nodes, sessions):
         if inventory_at is not None and iso(inventory_at) is None:
             inventory_at = None
         inventory_rows = p.get("model_inventory", p.get("models"))
-        if kind in ("pc", "server") and inventory_status != "verified":
+        inventory_source = p.get("model_inventory_source")
+        if kind == "pc" and inventory_status == "reported":
+            inventory_rows, inventory_source = legacy_inventory(p)
+        elif kind in ("pc", "server") and inventory_status != "verified":
             inventory_rows = []
         return {"id": identity, "name": p.get("name"), "kind": kind, "controller": controller,
                 "site": controller["name"] if controller else "home", "host_label": p.get("name"), "machine_id": physical_host(p, controller),
@@ -154,7 +193,8 @@ def inventory(hosts, nodes, sessions):
                 "inflight": p.get("inflight"), "cpu_pct": p.get("cpu_pct"),
                 "ram_used_mb": p.get("ram_used_mb"), "ram_total_mb": p.get("ram_total_mb"),
                 "models_collected": inventory_status == "verified" if kind in ("pc", "server") else inventory_rows is not None,
-                "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": inventory_status,
+                "model_inventory_source": inventory_source, "model_inventory_status": inventory_status,
+                "model_inventory_label": LEGACY_LABEL.get(inventory_source) if inventory_status == "reported" else None,
                 "model_inventory_at": inventory_at, "model_inventory_age_s": pc_inventory_age(p) if kind == "pc" else (
                     round(time.time() - inventory_at, 1) if kind == "server" and inventory_at is not None else None),
                 "model_inventory_error": p.get("model_inventory_error"),
@@ -188,10 +228,13 @@ def inventory(hosts, nodes, sessions):
         device["site"] = name
         device["gpus"], device["models"] = [], []
         devices.append(device)
+        aggregate = frame.get("models")
+        aggregate = list(aggregate.values()) if isinstance(aggregate, dict) else aggregate
         for p in frame.get("nodes", s.get("pcs", [])):
             identity = p.get("node_id") or p.get("name")
             if identity:
-                p = {**p, "_model_inventory_received_monotonic": getattr(session, "state_received_monotonic", None) if session else time.monotonic()}
+                p = {**p, "_controller_models": aggregate if isinstance(aggregate, list) else None,
+                     "_model_inventory_received_monotonic": getattr(session, "state_received_monotonic", None) if session else time.monotonic()}
                 if s.get("online") is not True or not (sessions.get(name) or s.get("tunnel") is True):
                     p = {**p, "online": False}
                 devices.append(row(p, identity, ctrl, "pc"))

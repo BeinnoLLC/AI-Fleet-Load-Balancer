@@ -56,33 +56,80 @@ def knobs() -> dict:
         "self_reserve": max(0, int(_num("FLEET_SELF_HERMES_RESERVE", 1))),
         "default_hold_s": _num("FLEET_DEFAULT_HOLD_S", 30.0),
         "pc_slots": max(1, int(_num("FLEET_MEDIANET_PC_SLOTS", 1))),
+        "accept_legacy": os.environ.get("FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY", "1") != "0",
     }
 
 
-def _fits(gpus: list, size_gb: Optional[float], hot_c: float):
-    """(best GPU dict, reason) for a PC: size x 1.2 + 1.5 GB must fit one card; unknown size fits."""
+def _fits(gpus: list, size_gb: Optional[float], hot_c: float, resident: bool = False):
+    """(best GPU dict, reason) for a PC. The model (size x 1.2 + 1.5 GB) must fit one card's
+    FREE memory (total - used) unless it is already resident there; unknown size fits."""
     cards = sorted([g for g in gpus or [] if isinstance(g, dict)], key=lambda g: g.get("memory_total_mb") or 0, reverse=True)
     if not cards:
         return None, "no GPU reported"
+    need_mb = (size_gb * 1.2 + 1.5) * 1024 if size_gb else 0.0
+    why = "hot"
     for g in cards:
         if isinstance(g.get("temperature_c"), (int, float)) and g["temperature_c"] >= hot_c:
             continue
-        if not size_gb or (g.get("memory_total_mb") or 0) >= (size_gb * 1.2 + 1.5) * 1024:
+        total = g.get("memory_total_mb") or 0
+        used = g.get("memory_used_mb") if isinstance(g.get("memory_used_mb"), (int, float)) else 0
+        if not need_mb or (resident and total >= need_mb) or total - used >= need_mb:
             return g, None
-    return None, (f"does not fit {size_gb:.1f} GB" if size_gb else "hot")
+        why = (f"does not fit {size_gb:.1f} GB" if total < need_mb
+               else f"{(total - used) / 1024:.1f} GB free of {total / 1024:.0f} GB, needs {need_mb / 1024:.1f} GB")
+    return None, why
 
 
-def controller_members(members: list, model: Optional[str], size_gb: Optional[float], k: dict):
-    """Medianet PCs behind one controller: (slots usable now, eligible GPUs, {pc: reason})."""
+def _names(rows) -> set:
+    return {model_key(x.get("name") if isinstance(x, dict) else x) for x in rows or []} - {None}
+
+
+def member_inventory(m: dict, aggregate=None, accept_legacy: bool = True):
+    """(model rows or None, source label, reason when None) for one Medianet PC.
+
+    new controller : model_inventory_routing verified / stale_grace -> its routable list
+    old controller : no provenance at all, but the PC's own row lists models
+                     -> "controller_legacy" (reported, never verified)
+    old controller, no per-PC list: the controller-level list -> "controller_aggregate"
+    """
+    routing = m.get("model_inventory_routing")
+    if routing is not None:
+        if routing in ("verified", "stale_grace"):
+            rows = m.get("routable_models") if isinstance(m.get("routable_models"), list) else m.get("models")
+            return rows or [], routing, None
+        return None, routing, f"inventory {routing}"
+    if m.get("model_inventory_source") == "own_ollama":
+        # New agent behind an old-ish controller without routing: only a verified list counts.
+        if m.get("model_inventory_status") == "verified":
+            return m.get("model_inventory") or m.get("models") or [], "verified", None
+        return None, "unverified", "inventory " + str(m.get("model_inventory_status") or "unverified")
+    if any(m.get(key) is not None for key in ("model_inventory_source", "model_inventory_status", "model_inventory_at")):
+        # Carries provenance but no routing verdict and no own_ollama list: fail closed.
+        return None, "unverified", "inventory unverified"
+    if not accept_legacy:
+        return None, "unverified", "inventory unverified (legacy controller lists not accepted)"
+    per_pc = [m.get(key) for key in ("model_inventory", "models") if isinstance(m.get(key), list)]
+    if per_pc:
+        # The controller reported a list for THIS PC; an empty one means no models
+        # (never widened to the controller-level list).
+        rows = next((r for r in per_pc if r), [])
+        return (rows, "controller_legacy", None) if rows else (None, "controller_legacy", "controller reported no models for this PC")
+    if isinstance(aggregate, list) and aggregate:
+        return aggregate, "controller_aggregate", None
+    return None, "none", "no model list from controller or agent"
+
+
+def controller_members(members: list, model: Optional[str], size_gb: Optional[float], k: dict, aggregate=None):
+    """Medianet PCs behind one controller: (slots usable now, eligible PC dicts, {pc: reason})."""
     want = model_key(model) if model else None
     slots, gpus, skipped = 0, [], {}
     for m in members or []:
+        if not isinstance(m, dict):
+            continue
         name = m.get("name") or m.get("node_id") or "?"
-        routing = m.get("model_inventory_routing")
-        rows = m.get("routable_models") if isinstance(m.get("routable_models"), list) else m.get("models")
-        why = None
+        rows, source, why = member_inventory(m, aggregate, k.get("accept_legacy", True))
         if m.get("online") is not True:
-            why = "offline"
+            why = "offline" if m.get("online") is False else "heartbeat not reported online"
         elif m.get("status") not in (None, "approved"):
             why = f"not approved ({m.get('status')})"
         elif m.get("yielded") or m.get("user_active") or m.get("customer_active"):
@@ -91,20 +138,18 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = "leased"
         elif m.get("ollama_ok") is False:
             why = "Ollama not ready"
-        elif routing is not None and routing not in ("verified", "stale_grace"):
-            why = f"inventory {routing}"
-        elif want and not any(model_key(x.get("name") if isinstance(x, dict) else x) == want for x in rows or []):
+        elif why is None and want and want not in _names(rows):
             why = "model not on its inventory"
         card = None
         if why is None:
-            card, why = _fits(m.get("gpus"), size_gb, k["hot_c"])
+            card, why = _fits(m.get("gpus"), size_gb, k["hot_c"], resident=bool(want and want in _names(m.get("loaded"))))
         if why:
             skipped[name] = why
             continue
         per = m.get("slots") if isinstance(m.get("slots"), int) and m.get("slots") > 0 else k["pc_slots"]
         slots += per
         gpus.append({"name": name, "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
-                     "temp": card.get("temperature_c"), "routing": routing or "verified"})
+                     "temp": card.get("temperature_c"), "routing": source})
     return slots, gpus, skipped
 
 
@@ -115,14 +160,14 @@ def is_reserved(row: dict) -> bool:
 def has_model(row: dict, model: Optional[str]) -> bool:
     if not model:
         return True
-    want = model_key(model)
-    return any(model_key(m.get("name") if isinstance(m, dict) else m) == want for m in (usable_models(row) or []))
+    return model_key(model) in _names(usable_models(row))
 
 
 @dataclass
 class Plan:
-    choices: list = field(default_factory=list)   # [(url, capacity)] allowed right now, best first
-    report: dict = field(default_factory=dict)    # url -> {name, reason, inflight, cap, est_wait_s, band, warm}
+    choices: list = field(default_factory=list)     # [(url, capacity)] allowed right now, best first
+    report: dict = field(default_factory=dict)      # url -> {name, reason, inflight, cap, est_wait_s, band, warm}
+    candidates: list = field(default_factory=list)  # every capable url in policy order, busy or not
     cold_load_s: float = 0.0
     best_warm_wait_s: Optional[float] = None
 
@@ -139,11 +184,20 @@ class Plan:
         return "; ".join(parts) or "no hosts"
 
 
-def plan(rows: list, *, model: Optional[str], primary: str, tier: str, size_gb: Optional[float],
+_LABEL = {"verified": "", "stale_grace": " (stale inventory)", "controller_legacy": " (reported by controller)",
+          "controller_aggregate": " (controller-level list)"}
+
+
+def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str, size_gb: Optional[float],
          counts: dict, loaded: set, excluded: dict, remaining_s: float, hermes: bool,
          primary_cap: Optional[int] = None, depth: Optional[dict] = None,
          hold: Optional[dict] = None, oldest: Optional[dict] = None, k: Optional[dict] = None) -> Plan:
-    """Which hosts may take this request right now. rows: snapshot rows + registry fields + 'cap'."""
+    """Which hosts may take this request right now. rows: snapshot rows + registry fields + 'cap'.
+
+    primary (the scheduler's pick) is preferred only while it is itself eligible;
+    an offline, hot, circuit-open, excluded or too-small primary is never waited on.
+    primary=None plans without a preference (used when the scheduler found nothing free).
+    """
     k = k or knobs()
     depth, hold, oldest = depth or {}, hold or {}, oldest or {}
     members_of = {}
@@ -151,7 +205,7 @@ def plan(rows: list, *, model: Optional[str], primary: str, tier: str, size_gb: 
     for r in rows:
         if isinstance(r.get("members"), list):
             # A Medianet controller is one queue key whose capacity is its free-capable PCs.
-            slots, gpus, skipped = controller_members(r["members"], model, size_gb, k)
+            slots, gpus, skipped = controller_members(r["members"], model, size_gb, k, aggregate=r.get("models"))
             members_of[r["url"]] = (slots, gpus, skipped)
             r["cap"] = slots
             ranks = sorted(device_select.power_rank(g) for g in gpus)
@@ -163,7 +217,7 @@ def plan(rows: list, *, model: Optional[str], primary: str, tier: str, size_gb: 
     for r in rows:
         url = r["url"]
         reserved = is_reserved(r)
-        cap = primary_cap if (url == primary and primary_cap) else int(r.get("cap") or 0)
+        cap = primary_cap if (url == primary and primary_cap and url not in members_of) else int(r.get("cap") or 0)
         eff = cap
         if reserved and tier == "heavy" and not hermes and cap > 0:
             eff = max(0, cap - k["self_reserve"])
@@ -175,6 +229,14 @@ def plan(rows: list, *, model: Optional[str], primary: str, tier: str, size_gb: 
             h = hold.get(url, k["default_hold_s"])
             est = max(1.0, h - oldest.get(url, 0.0)) + depth.get(url, 0) / max(1, eff or 1) * h
         why = None
+        # A broken circuit (down / half_open) is held apart: such a host is never
+        # waited on while any other capable host exists, but it is the last-resort
+        # trial when nothing else can run the request (that trial is how it recovers).
+        circuit_block = None
+        if url in excluded and str(excluded[url]).startswith("circuit"):
+            circuit_block = excluded[url]
+        elif r.get("circuit") not in (None, "closed"):
+            circuit_block = f"circuit {r['circuit']}"
         if r.get("route") is False:
             why = "routing disabled"
         elif r.get("online") is False:
@@ -183,24 +245,30 @@ def plan(rows: list, *, model: Optional[str], primary: str, tier: str, size_gb: 
             why = "GPU leased for a render"
         elif r.get("yielded") or r.get("active_user"):
             why = "yielded to its user"
-        elif url in excluded:
+        elif url in excluded and not circuit_block:
             why = excluded[url]
         elif isinstance(temp, (int, float)) and temp >= k["hot_c"]:
             why = f"hot {temp:.0f}C"
         elif url in members_of and members_of[url][0] <= 0:
             why = "no Medianet PC can take it (" + (", ".join(f"{n}: {w}" for n, w in members_of[url][2].items()) or "no PCs") + ")"
-        elif url not in members_of and url != primary and not has_model(r, model):
+        elif url not in members_of and not has_model(r, model) and not (
+                url == primary and (r.get("is_self") or usable_models(r) is None)):
+            # The scheduler's pick is exempt only where the list cannot say no: this
+            # host's own daemon (aliases / pinned variants) or an undeclared inventory.
             why = "model not on its verified inventory"
         elif size_gb and r.get("max_model_gb") and size_gb > float(r["max_model_gb"]):
             why = f"too small for {size_gb:.0f} GB (max_model_gb {r['max_model_gb']})"
         elif reserved and tier != "heavy" and url != primary:
             why = "reserved for heavy jobs"
+        trial = False
+        if why is None and circuit_block:
+            why, trial = circuit_block, True
         band = (bands.get(url) or (reserved, 0))[1]
         row = {"name": r.get("name") or url, "url": url, "inflight": inflight, "cap": cap, "eff_cap": eff,
                "est_wait_s": round(est, 1), "band": band, "warm": url == primary or url in loaded,
-               "reserved": reserved, "reason": why}
+               "reserved": reserved, "reason": why, "trial": trial}
         if url in members_of:
-            row["pcs"] = {"eligible": [g["name"] + ("" if g["routing"] == "verified" else " (stale inventory)") for g in members_of[url][1]],
+            row["pcs"] = {"eligible": [g["name"] + _LABEL.get(g["routing"], "") for g in members_of[url][1]],
                           "skipped": members_of[url][2]}
         out.report[url] = row
         if why is None:
@@ -219,6 +287,8 @@ def plan(rows: list, *, model: Optional[str], primary: str, tier: str, size_gb: 
         order += sorted([e for e in normal if not e["warm"]], key=key)
     if reserved_ok:
         order += sorted([e for e in eligible if e["reserved"]], key=key)
+    out.candidates = [e["url"] for e in sorted(normal, key=key) + sorted([e for e in eligible if e["reserved"]], key=key)
+                      if e["eff_cap"] > 0 or e["cap"] <= 0]
     for e in eligible:
         full = e["cap"] > 0 and e["inflight"] >= e["eff_cap"]
         if full:
@@ -231,16 +301,13 @@ def plan(rows: list, *, model: Optional[str], primary: str, tier: str, size_gb: 
         else:
             e["reason"] = f"free {e['inflight']}/{e['eff_cap']}" + (" (warm)" if e["warm"] else " (cold)")
     out.choices = [(e["url"], e["eff_cap"] if e["cap"] > 0 else None) for e in order]
-    # The scheduler's own choice stays allowed (that is what the old code waited on),
-    # but a reserved primary (Raider) is held back while any non-reserved capable host has a free slot.
-    if primary in out.report and primary not in [u for u, _ in out.choices]:
-        p = out.report[primary]
-        entry = (primary, primary_cap or (p["eff_cap"] if p["cap"] > 0 else None))
-        free_normal = any(e["eff_cap"] <= 0 or e["inflight"] < e["eff_cap"] for e in normal)
-        if not (p["reserved"] and free_normal):
-            out.choices.insert(0, entry)
-        if p["reason"] and not p["reason"].startswith(("free", "full")):
-            p["reason"] += " (scheduler's choice, still allowed)"
+    if not eligible:
+        trials = sorted([r for r in out.report.values() if r["trial"]], key=lambda e: (e["url"] != primary, e["band"], e["name"]))
+        if trials:
+            t = trials[0]
+            t["reason"] += " - last-resort trial: no other capable host"
+            out.choices = [(t["url"], t["eff_cap"] if t["cap"] > 0 else None)]
+            out.candidates = [t["url"]]
     return out
 
 

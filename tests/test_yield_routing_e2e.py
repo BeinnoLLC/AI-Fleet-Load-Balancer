@@ -102,13 +102,15 @@ class YieldRouting(unittest.TestCase):
         posts["local"] = posts["peer"] = 0
         code, hdr, body, _ = self.chat()
         self.assertEqual(code, 200); self.assertIn("PEER-OK", body); self.assertEqual(posts["local"], 0)
-        # 2. peer gone: wait up to the caller's limit (V1: 4 s), then 503 + Retry-After, never local
+        # 2. peer gone (serving port dead): no other host can run it, so an immediate
+        #    503 + Retry-After naming why per host, never local. (Busy peers are waited
+        #    on fleet-wide instead: tests/test_fleet_admission_e2e.py YieldedHub.)
         self.peer.shutdown(); self.peer.server_close()
         time.sleep(4)
         t0 = time.time(); code, hdr, body, dt = self.chat()
         self.assertEqual(code, 503); self.assertTrue(any(k.lower() == "retry-after" for k in hdr))
         self.assertTrue(any(k.lower() == "x-fleet-yielded" for k in hdr))
-        self.assertGreaterEqual(dt, 3.0); self.assertEqual(posts["local"], 0)
+        self.assertIn("peer", body); self.assertEqual(posts["local"], 0)
         # 3. forwarded by a peer (hop header): immediate 503, never local
         code, hdr, body, dt = self.chat(headers={"X-Fleet-Hop": "1"})
         self.assertEqual(code, 503); self.assertLess(dt, 3.0); self.assertEqual(posts["local"], 0)

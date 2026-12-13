@@ -540,6 +540,12 @@ class FleetMonitor:
         # poll cycle; pick_host() drops hosts with a fresh failing probe.
         remote = [(n, str(u)) for n, e in self.state.items()
                   if (u := e.get("url")) and not e.get("is_self")]
+        # A tunnel host (Medianet controller, http://<name>.tunnel.fleet:11434) has no
+        # TCP port the hub can dial: requests ride the controller's own websocket. The
+        # TCP probe always failed for it, opened its circuit and dropped it from every
+        # pick, so Medianet was never routed. Its serving viability is the tunnel
+        # session's freshness (state frames arrive every few seconds while connected).
+        remote = self._tunnel_serving(remote, time.time())
 
         async def _probe(url: str):
             hn, pn = _url_host(url), _url_port(url)
@@ -775,6 +781,13 @@ class FleetMonitor:
                             "age_ms": round((now - min(lst)) * 1000, 1)})
         return sorted(out, key=lambda q: q["count"], reverse=True)
 
+    def _tunnel_serving(self, remote: list, now_t: float) -> list:
+        """Record tunnel hosts' serving viability from tunnel freshness; return the hosts to TCP-probe."""
+        for n, u in remote:
+            if ".tunnel.fleet" in u:
+                self.serve_probe[u] = (now_t, now_t - float(self.state.get(n, {}).get("ts") or 0.0) < 45.0)
+        return [(n, u) for n, u in remote if ".tunnel.fleet" not in u]
+
     def _serve_probe_ok(self, url: str, now_t: float) -> bool:
         pb = self.serve_probe.get(url)
         if pb is None:
@@ -843,28 +856,18 @@ class FleetMonitor:
             if isinstance(members, list):
                 # These are the same state-frame nodes exposed as controller members
                 # by /gpu/devices. Never treat their combined VRAM as one GPU.
+                # One rule for both schedulers: fleet_admission.controller_members checks
+                # online, approval, yield, lease, Ollama, inventory routing (verified /
+                # stale_grace / honest legacy controller list) and free VRAM per PC.
+                from fleet_admission import controller_members, knobs as _fa_knobs
                 size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
-                eligible = []
-                for member in members:
-                    if (member.get("online") is not True or member.get("ollama_ok") is False
-                            or member.get("yielded") or member.get("leased")
-                            or member.get("user_active") or member.get("customer_active")
-                            or member.get("status") not in (None, "approved")):
-                        continue
-                    names = {model_key(m.get("name") if isinstance(m, dict) else m)
-                             for m in (member.get("routable_models") if isinstance(member.get("routable_models"), list) else member.get("models")) or []}
-                    if model_key(model) not in names:
-                        continue
-                    for g in sorted(member.get("gpus") or [], key=lambda g: g.get("memory_total_mb", 0), reverse=True):
-                        if (size and g.get("memory_total_mb", 0) >= (size * 1.2 + 1.5) * 1024
-                                and (g.get("temperature_c") or 0) < 83):
-                            eligible.append(dict(gpu_name=g.get("name"), vram_total_mb=g.get("memory_total_mb", 0), temp=g.get("temperature_c")))
-                            break
-                row.update(controller=True, cafe=True, slots=len(eligible), has_model=bool(eligible))
+                slots, eligible, _skipped = controller_members(members, model, size, _fa_knobs(),
+                                                               aggregate=h.get("models"))
+                row.update(controller=True, cafe=True, slots=slots, has_model=bool(eligible))
                 ranks = sorted(power_rank(g) for g in eligible)
                 row["power_rank"] = ranks[len(ranks) // 2] if ranks else 0
                 # Unavailable members must not make the whole controller hot.
-                row["temp"] = max((g["temp"] for g in eligible if g["temp"] is not None), default=None)
+                row["temp"] = max((g["temp"] for g in eligible if g.get("temp") is not None), default=None)
             else:
                 row["power_rank"] = cfg.get("power_rank", power_rank(row))
             row["cafe"] = row.get("cafe", cfg.get("cafe", False))

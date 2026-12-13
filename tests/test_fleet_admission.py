@@ -1,6 +1,5 @@
 """Fleet-wide admission: free capacity anywhere beats waiting on the warm host."""
 import asyncio
-import inspect
 import time
 
 import pytest
@@ -115,9 +114,8 @@ def test_pinned_device_stays_strict():
         await q.acquire(url("sonic", rows), timeout=0.2)   # the single-host path pins use
     with pytest.raises(fleet_lb.QueueTimeout):
         asyncio.run(go())
-    src = inspect.getsource(ollama_front._build_app)
-    assert "fleet_wide = (fleet_admission.knobs()[\"enabled\"] and not pinned and not strict_target" in src
-    assert "not request.headers.get(HOP_HEADER)" in src
+    # A real pinned request through the hub is covered end to end by
+    # tests/test_fleet_admission_e2e.py::test_pinned_test_request_stays_on_its_host.
 
 
 def test_raider_used_last_for_glm_and_never_for_light():

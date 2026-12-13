@@ -61,7 +61,7 @@ class TunnelSim(unittest.TestCase):
 
         gpus = [{"index": 0, "name": "NVIDIA GeForce RTX 3070", "utilization_pct": 3.0, "memory_used_mb": 500.0, "memory_total_mb": 8192.0, "temperature_c": 45.0}]
         cls.tc = ft.TunnelClient(f"ws://127.0.0.1:{cls.port}/fleet/tunnel", {"Authorization": f"Bearer {cls.tok}"}, handler,
-                                 lambda: {"gpus": gpus, "models": [{"name": "qwen2.5:3b", "size": 1900000000}], "slots": 2, "yielded": False, "nodes": [{"name": "pc1"}]},
+                                 lambda: {"gpus": gpus, "models": [{"name": "qwen2.5:3b", "size": 1900000000}], "slots": 2, "yielded": False, "nodes": [{"name": "pc1", "online": True, "ollama_ok": True, "gpus": gpus}]},
                                  state_every=1.0)
         cls.tc.start()
 
