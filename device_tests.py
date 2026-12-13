@@ -1,6 +1,7 @@
 """Device inventory and strictly pinned dashboard diagnostics."""
 import asyncio
 import json
+import math
 import os
 import re
 import time
@@ -14,12 +15,49 @@ from fleet_diagnostic import result, timeout_s, error_code
 def iso(value):
     if isinstance(value, str):
         return value
-    return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else None
+    try:
+        return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else None
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
 
 
 def models(rows):
     return [{"name": m.get("name"), "digest": m.get("digest"), "size": m.get("size")}
             if isinstance(m, dict) else {"name": m, "digest": None, "size": None} for m in rows or []]
+
+
+def pc_inventory_age(p, now=None):
+    age, received = p.get("model_inventory_age_s"), p.get("_model_inventory_received_monotonic")
+    if any(not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x) or x < 0 for x in (age, received)):
+        return None
+    return age + max(0, (time.monotonic() if now is None else now) - received)
+
+
+def pc_inventory_status(p, online=True, now=None):
+    if online is not True:
+        return "offline"
+    if p.get("model_inventory_source") != "own_ollama":
+        return "unverified"
+    if p.get("model_inventory_status") != "verified":
+        return p["model_inventory_status"] if p.get("model_inventory_status") in ("unavailable", "stale", "offline") else "unverified"
+    age = pc_inventory_age(p, now)
+    if age is None:
+        return "unverified"
+    if age >= 40:
+        return "stale"
+    rows = p.get("model_inventory", p.get("models"))
+    if not isinstance(rows, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] for m in rows):
+        return "unverified"
+    return "verified"
+
+
+def pc_inventory_error(d):
+    if d.get("kind") != "pc" and not d.get("controller"):
+        return None
+    status = pc_inventory_status(d, (d.get("states") or {}).get("heartbeat_online"))
+    if status != "verified":
+        return {"code": "model_inventory_" + status, "message": "Selected PC model inventory is " + status + "; refresh its own Ollama inventory"}
+    return None
 
 
 def physical_host(p, controller=None):
@@ -52,21 +90,31 @@ def inventory(hosts, nodes, sessions):
             gs = [{"index": None, "name": p["gpu"],
                    "memory_total_mb": p["vram_gb"] * 1024 if p.get("vram_gb") is not None else None}]
         gz = p.get("gizmo") or {}
+        inventory_status = pc_inventory_status(p, p.get("online")) if kind == "pc" else None
+        inventory_at = p.get("model_inventory_at")
+        if not isinstance(inventory_at, (int, float)) or isinstance(inventory_at, bool) or not math.isfinite(inventory_at):
+            inventory_at = None
+        inventory_rows = p.get("model_inventory", p.get("models"))
+        if kind == "pc" and inventory_status != "verified":
+            inventory_rows = []
         return {"id": identity, "name": p.get("name"), "kind": kind, "controller": controller,
                 "site": controller["name"] if controller else "home", "host_label": p.get("name"), "machine_id": physical_host(p, controller),
                 "last_error": p.get("last_error"), "tokens_per_s": p.get("tokens_per_s"),
                 "inflight": p.get("inflight"), "cpu_pct": p.get("cpu_pct"),
                 "ram_used_mb": p.get("ram_used_mb"), "ram_total_mb": p.get("ram_total_mb"),
-                "models_collected": p.get("model_inventory", p.get("models")) is not None,
+                "models_collected": inventory_status == "verified" if kind == "pc" else inventory_rows is not None,
+                "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": inventory_status,
+                "model_inventory_at": inventory_at, "model_inventory_age_s": pc_inventory_age(p) if kind == "pc" else None,
+                "_model_inventory_received_monotonic": time.monotonic(), "model_inventory_error": p.get("model_inventory_error"),
                 "gpus": [{"index": g.get("index"), "name": g.get("name"),
                           "vram_total_mb": g.get("memory_total_mb"), "vram_used_mb": g.get("memory_used_mb"),
                           "driver": g.get("driver"), "gpu_temp_c": g.get("temperature_c"),
-                          "gpu_util_pct": g.get("utilization_pct"), "outcomes": g.get("outcomes")} for g in gs], "models": models(p.get("model_inventory", p.get("models"))),
+                          "gpu_util_pct": g.get("utilization_pct"), "outcomes": g.get("outcomes")} for g in gs], "models": models(inventory_rows),
                 "states": {"gizmo_available": gz.get("connected") if gz.get("known") else None,
                            "installer_ok": p.get("installer_ok"), "heartbeat_online": p.get("online"),
                            "inference_ready": p.get("ollama_ok"),
                            "user_active": p.get("user_active", p.get("customer_active", p.get("yielded")))},
-                "last_seen": {"heartbeat": iso(p.get("heartbeat_at") or (time.time() - p["last_seen_s_ago"] if isinstance(p.get("last_seen_s_ago"), (int, float)) else None)), "inventory": iso(p.get("inventory_at")),
+                "last_seen": {"heartbeat": iso(p.get("heartbeat_at") or (time.time() - p["last_seen_s_ago"] if isinstance(p.get("last_seen_s_ago"), (int, float)) else None)), "inventory": iso(p.get("model_inventory_at") if kind == "pc" else p.get("inventory_at")),
                               "gizmo": iso(p.get("gizmo_at"))}, "status_text": p.get("status") or p.get("yield_reason") or "not collected"}
 
     for h in hosts:
@@ -78,7 +126,8 @@ def inventory(hosts, nodes, sessions):
         devices.append(device)
     for s in nodes.get("sites", []):
         name = s["name"]
-        frame = getattr(sessions.get(name), "state", {}) or {}
+        session = sessions.get(name)
+        frame = getattr(session, "state", {}) or {}
         ctrl = {"id": name, "name": name}
         controllers.append({**ctrl, "site": name, "online": s.get("online"),
                             "supports_device_targeting": frame.get("supports_device_targeting") is True})
@@ -89,6 +138,9 @@ def inventory(hosts, nodes, sessions):
         for p in frame.get("nodes", s.get("pcs", [])):
             identity = p.get("node_id") or p.get("name")
             if identity:
+                p = {**p, "_model_inventory_received_monotonic": getattr(session, "state_received_monotonic", None) if session else time.monotonic()}
+                if s.get("online") is not True or not (sessions.get(name) or s.get("tunnel") is True):
+                    p = {**p, "online": False}
                 devices.append(row(p, identity, ctrl, "pc"))
     return {"devices": devices, "controllers": controllers}
 
@@ -119,6 +171,9 @@ async def run(body, data, hosts, client, upstream, staging=False, *, local_resps
             return fail("reserved_for_user", "Device is reserved for its user")
         if d.get("kind") == "controller":
             return fail("device_unknown", "Controllers are not testable devices")
+        inventory_error = pc_inventory_error(d)
+        if inventory_error:
+            return fail(inventory_error["code"], inventory_error["message"])
         model = next((m for m in d["models"] if m["name"] == body.get("model")), None)
         if model is None:
             return fail("model_unavailable", "Model is not installed on this device")
@@ -224,6 +279,8 @@ async def run(body, data, hosts, client, upstream, staging=False, *, local_resps
             return out
         r = await client.post(h["url"].rstrip("/") + "/gpu/test", json=payload, timeout=payload["timeout_s"])
         j = r.json()
+        if not isinstance(j, dict):
+            return fail("invalid_response", "Controller returned a non-object diagnostic response")
         if not isinstance(j.get("actual"), dict):
             return fail("targeting_unsupported", "Endpoint did not return an answering device identity")
         out["actual"].update({k: j["actual"].get(k) for k in out["actual"]})
@@ -235,9 +292,16 @@ async def run(body, data, hosts, client, upstream, staging=False, *, local_resps
             return fail("device_mismatch", "Answering worker differs from selected device")
         if out["actual"].get("controller") not in (None, cid) and cid:
             return fail("device_mismatch", "Answering controller differs from selected controller")
-        if j.get("error"):
-            out["error"] = j["error"]
-            return out
+        if j.get("error") is not None or r.status_code >= 400:
+            raw = j.get("error")
+            message = raw.get("message") if isinstance(raw, dict) else raw
+            if not isinstance(message, str) or not message.strip():
+                message = "Controller rejected the selected-device test"
+            code = raw.get("code") if isinstance(raw, dict) else None
+            if not isinstance(code, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", code):
+                code = "device_busy" if "device busy" in message.lower() else error_code(message, r.status_code)
+            message = re.sub(r"(?i)(bearer\s+|(?:token|password|secret|api[_-]?key)\s*[=:]\s*)[^\s,;]+", r"\1[REDACTED]", message)
+            return fail(code, message[:2000])
         if not ((out["actual"].get("confirmed") is True and out["actual"].get("confirmation") == "worker-reported" and out["actual"].get("device") == d["id"]) or
                 (not cid and out["actual"].get("confirmation") == "registered-endpoint" and out["actual"].get("device") == d["id"])):
             return fail("targeting_unsupported", "Answering device was not confirmed")
@@ -357,9 +421,10 @@ async def batch(body, data, execute, save_skipped=None):
             d = next((d for d in data['devices'] if d['id'] == id_), {})
             p = {**p, 'device': id_, 'controller': (d.get('controller') or {}).get('id'), 'gpu': d.get('gpus')}
             async with slots:
-                if d and not any(m['name'] == body['model'] for m in d.get('models', [])):
+                inventory_error = pc_inventory_error(d)
+                if inventory_error or (d and not any(m['name'] == body['model'] for m in d.get('models', []))):
                     out = result(p)
-                    out['error'] = {'code': 'model_not_installed', 'message': 'Model not installed on this device'}
+                    out['error'] = inventory_error or {'code': 'model_not_installed', 'message': 'Model not installed on this device'}
                     if save_skipped:
                         save_skipped(p, out)
                 else:

@@ -11,6 +11,7 @@ import base64
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -280,9 +281,11 @@ class Site:
         v = self.fst._read()["nodes"][name]
         with self.lock:
             p = self.pcs.setdefault(name, {"inflight": 0, "fails": 0, "open_until": 0})
-            p.update(ts=time.time(), models=status.get("models") or [], gpus=status.get("gpus") or [], loaded=status.get("loaded") or [],
+            p.update(ts=time.time(), models=status.get("models"), gpus=status.get("gpus") or [], loaded=status.get("loaded") or [],
                      yielded=bool(status.get("yielded")), yield_reason=status.get("yield_reason"), yield_until=status.get("yield_until"), version=status.get("version"),
-                     ollama_ok=status.get("ollama_ok", True), user=status.get("user"), uptime_s=status.get("uptime_s"))
+                     ollama_ok=status.get("ollama_ok") is True, user=status.get("user"), uptime_s=status.get("uptime_s"))
+            p.update({key: status.get(key) for key in ("model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_age_s", "model_inventory_error")})
+            p["_model_inventory_received_monotonic"] = time.monotonic()
             vram = max([g.get("memory_total_mb", 0) for g in p["gpus"]] + [0]) / 1024.0 or p.get("vram_gb", 0)
             p["vram_gb"] = round(vram, 1)
         jobs = [j for j in self.jobs.values() if j["node"] == name and j["status"] == "queued"]
@@ -311,6 +314,29 @@ class Site:
     # ---- views ----
     def online(self, p):
         return time.time() - p.get("ts", 0) < ONLINE_S
+
+    def inventory_age(self, p):
+        age, received = p.get("model_inventory_age_s"), p.get("_model_inventory_received_monotonic")
+        if any(not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(x) or x < 0 for x in (age, received)):
+            return None
+        return age + max(0, time.monotonic() - received)
+
+    def inventory_status(self, p):
+        if not self.online(p):
+            return "offline"
+        if p.get("model_inventory_source") != "own_ollama":
+            return "unverified"
+        if p.get("model_inventory_status") != "verified":
+            return p["model_inventory_status"] if p.get("model_inventory_status") in ("unavailable", "stale", "offline") else "unverified"
+        age = self.inventory_age(p)
+        if age is None:
+            return "unverified"
+        if age >= ONLINE_S:
+            return "stale"
+        rows = p.get("models")
+        if not isinstance(rows, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] for m in rows):
+            return "unverified"
+        return "verified"
 
     def effective_yield(self, name, p) -> bool:
         return bool(p.get("yielded")) or not self.eligibility(name)[0]
@@ -342,19 +368,21 @@ class Site:
             if v.get("role") != "pc":
                 continue
             p = self.pcs.get(n, {})
-            out.append({"name": n, "node_id": v.get("node_id") or n, "heartbeat_at": p.get("ts"), "inventory_at": p.get("ts"),
+            out.append({"name": n, "node_id": v.get("node_id") or n, "heartbeat_at": p.get("ts"), "inventory_at": p.get("model_inventory_at"),
+                        "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": self.inventory_status(p),
+                        "model_inventory_at": p.get("model_inventory_at"), "model_inventory_age_s": self.inventory_age(p), "model_inventory_error": p.get("model_inventory_error"),
                         "gizmo_at": self.gizmo_ok_ts or None, "gpus": p.get("gpus") or [], "ollama_ok": p.get("ollama_ok"),
-                        "model_inventory": p.get("models") or [], "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
+                        "model_inventory": (p.get("models") or []) if self.inventory_status(p) == "verified" else [], "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
                         "gizmo": self._gizmo_view(n), "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
-                        "models": [m.get("name") for m in p.get("models", [])], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
+                        "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
                         "boot_id": int((p.get("ts", 0) - (p.get("uptime_s") or 0)) // 30) if p.get("uptime_s") else None,
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
+    NODE_FIELDS = ("model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
 
     def _node_extra(self, n) -> dict:
         """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
@@ -370,7 +398,7 @@ class Site:
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
             nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")} | self._node_extra(n))
-            if not (on and p.get("ollama_ok", True)):
+            if not (on and p.get("ollama_ok") is True and self.inventory_status(p) == "verified"):
                 continue
             if y:
                 ygl += 1
@@ -398,7 +426,7 @@ class Site:
     def pick(self, model: str | None, exclude=()):
         now, best = time.time(), None
         for n, p in self.pcs.items():
-            if n in exclude or not self.online(p) or self.effective_yield(n, p) or not p.get("ollama_ok", True) or p.get("open_until", 0) > now:
+            if n in exclude or not self.online(p) or self.effective_yield(n, p) or (p.get("ollama_ok") is not True or self.inventory_status(p) != "verified") or p.get("open_until", 0) > now:
                 continue
             if self.fst._read()["nodes"].get(n, {}).get("status") != "approved":
                 continue
@@ -419,7 +447,7 @@ class Site:
         if method == "GET" and pth in ("/api/tags", "/v1/models"):
             ms = {}
             for n, p in self.pcs.items():
-                if self.online(p):
+                if self.inventory_status(p) == "verified":
                     for m in p.get("models", []):
                         ms[m["name"]] = m
             payload = {"models": [{"name": k, "model": k, "size": v.get("size", 0)} for k, v in ms.items()]} if pth == "/api/tags" else \
@@ -511,6 +539,9 @@ class Site:
         p = self.pcs.get(n, {})
         if v.get("status") != "approved" or not self.online(p):
             return finish("device_offline", "Worker is not approved and online")
+        inventory_status = self.inventory_status(p)
+        if inventory_status != "verified":
+            return finish("model_inventory_" + inventory_status, "Selected PC model inventory is " + inventory_status)
         if not any(m.get("name") == body.get("model") for m in p.get("models", [])):
             return finish("model_unavailable", "Model is not installed on selected worker")
         conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=timeout_s(body.get("timeout_s")))

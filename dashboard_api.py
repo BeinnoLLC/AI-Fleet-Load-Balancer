@@ -453,7 +453,7 @@ def perf_summary(perf: dict, url: str) -> dict:
 
 # ---------------------------------------------------------------------------- nodes
 TUNNEL_SUFFIX = ".tunnel.fleet"
-_SAFE_PC_KEYS = ("node_id", "heartbeat_at", "inventory_at", "gizmo_at", "installer_ok", "model_inventory", "name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
+_SAFE_PC_KEYS = ("model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "installer_ok", "model_inventory", "name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
                  "gpus", "models", "loaded", "agent", "version", "last_seen_s_ago", "user", "customer_active",
                  "gizmo", "gizmo_user", "installed", "ollama_ok", "slots", "inflight", "cpu_pct", "ram_used_mb", "ram_total_mb")
 
@@ -464,13 +464,17 @@ def _host_of(url: Optional[str]) -> Optional[str]:
     return url.split("//", 1)[-1].split("/", 1)[0].rsplit(":", 1)[0] or None
 
 
-def _pc_row(p: dict, site: str) -> dict:
+def _pc_row(p: dict, site: str, received=None) -> dict:
     """One machine behind a site controller, from the tunnel state frame (tolerant of missing fields)."""
     r = {k: p.get(k) for k in _SAFE_PC_KEYS if k in p}
+    from device_tests import pc_inventory_age
+    r["model_inventory_age_s"] = pc_inventory_age({**p, "_model_inventory_received_monotonic": received})
     gpus = p.get("gpus") or []
     if not r.get("gpu") and gpus:
         r["gpu"] = gpus[0].get("name") if isinstance(gpus[0], dict) else str(gpus[0])
-    models = p.get("models") or []
+    models = p.get("models") if isinstance(p.get("models"), list) else []
+    if "model_inventory" not in r:
+        r["model_inventory"] = p.get("models")
     r["models"] = [m.get("name") if isinstance(m, dict) else str(m) for m in models][:60]
     r.setdefault("name", "?")
     r["site"] = site
@@ -519,7 +523,7 @@ def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
         st = (getattr(sess, "state", None) or {}) if sess else {}
         stats = n.get("stats") or {}
         mem = stats.get("mem_mb") or {}
-        pcs = [_pc_row(p, name) for p in (st.get("nodes") or n.get("reachable_nodes") or []) if isinstance(p, dict)]
+        pcs = [_pc_row(p, name, getattr(sess, "state_received_monotonic", None)) for p in (st.get("nodes") or n.get("reachable_nodes") or []) if isinstance(p, dict)]
         tr = tunnel_rows.pop(name, None)
         sites.append({"kind": "site", "name": name, "site": name, "role": n.get("role") or "site-controller",
                       "status": n.get("status"), "online": n.get("online"), "tunnel": sess is not None,
@@ -541,7 +545,7 @@ def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
                       "models": [m.get("name") if isinstance(m, dict) else str(m) for m in (st.get("models") or [])][:60],
                       "slots": st.get("slots"), "yielded": st.get("yielded"), "yield_reason": st.get("yield_reason"),
                       "router": tunnel_rows.pop(name, None),
-                      "pcs": [_pc_row(p, name) for p in (st.get("nodes") or []) if isinstance(p, dict)]})
+                      "pcs": [_pc_row(p, name, getattr(sess, "state_received_monotonic", None)) for p in (st.get("nodes") or []) if isinstance(p, dict)]})
     for name, row in tunnel_rows.items():  # router knows a tunnel host but the hub registry is not mounted here
         sites.append({"kind": "site", "name": name, "site": name, "role": "site-controller", "status": None,
                       "online": row.get("online"), "tunnel": True, "router": row, "gpus": row.get("gpus"),

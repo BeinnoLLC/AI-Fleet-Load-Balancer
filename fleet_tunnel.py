@@ -25,6 +25,7 @@ class Session:
         self.pending: dict[str, asyncio.Queue] = {}
         self.last_rx = time.time()
         self.state: dict = {}
+        self.state_received_monotonic = None
         self.lock = asyncio.Lock()
 
     async def send(self, obj) -> None:
@@ -192,6 +193,7 @@ def mount_tunnel(app, fst, state: dict | None):
                 t = d.get("t")
                 if t == "state":
                     sess.state = d
+                    sess.state_received_monotonic = time.monotonic()
                     gpu = (state or {}).get("gpu")
                     if gpu is not None:
                         gpu.ingest_sample(name, d.get("gpus") or [], d.get("models"),
