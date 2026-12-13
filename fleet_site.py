@@ -44,6 +44,48 @@ def slug(s: str) -> str:
     return SLUG.sub("-", (s or "").lower()).strip("-")[:40] or "pc"
 
 
+class _SiteResponse:
+    """Own one reserved worker and its connection, even before iteration."""
+
+    def __init__(self, site, name, worker):
+        self.site, self.name, self.worker = site, name, worker
+        self.conn = None
+        self.response = None
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        if self.closed:
+            raise StopIteration
+        try:
+            chunk = self.response.read(4096)
+        except BaseException:
+            self.close()
+            raise
+        if chunk:
+            return chunk
+        with self.site.lock:
+            self.worker["fails"] = 0
+        self.close()
+        raise StopIteration
+
+    def close(self):
+        with self.site.lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.worker["inflight"] -= 1
+            self.site.conns.get(self.name, set()).discard(self.conn)
+        for resource in (self.response, self.conn):
+            if resource is not None:
+                try:
+                    resource.close()
+                except Exception:
+                    log.warning("worker response cleanup failed")
+
+
 class Site:
     def __init__(self, data_dir: str | None = None, cache_dir: str | None = None):
         self.dir = data_dir or os.path.join(fp.DATA_DIR, "site")
@@ -402,39 +444,33 @@ class Site:
             tok = self.fst._read()["nodes"][n]["token"]
             with self.lock:
                 p["inflight"] += 1
+            owner = _SiteResponse(self, n, p)
             try:
                 conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=300)
-                self.conns.setdefault(n, set()).add(conn)
+                owner.conn = conn
+                with self.lock:
+                    self.conns.setdefault(n, set()).add(conn)
                 hdr = {k: v for k, v in headers.items() if k.lower() in ("content-type", "accept")}
                 hdr["X-Fleet-Token"] = tok
                 conn.request(method, path, body=body or None, headers=hdr)
                 r = conn.getresponse()
+                owner.response = r
                 if r.status >= 500 and r.status != 503:
                     raise ConnectionError(f"PC answered {r.status}")
-            except Exception as e:
+                response_headers = {k: v for k, v in r.getheaders() if k.lower() in ("content-type",)}
+            except BaseException as e:
+                owner.close()
+                if not isinstance(e, Exception):
+                    raise
                 with self.lock:
-                    self.conns.get(n, set()).discard(conn)
-                    p["inflight"] -= 1
                     p["fails"] = p.get("fails", 0) + 1
                     if p["fails"] >= 3:
                         p["open_until"] = time.time() + 30
                 log.warning("route %s via %s failed: %s", path, n, e)
                 continue
 
-            def gen(r=r, conn=conn, p=p, n=n):
-                try:
-                    while True:
-                        c = r.read(4096)
-                        if not c:
-                            break
-                        yield c
-                    p["fails"] = 0
-                finally:
-                    with self.lock:
-                        p["inflight"] -= 1
-                        self.conns.get(n, set()).discard(conn)
-                    conn.close()
-            return r.status, {k: v for k, v in r.getheaders() if k.lower() in ("content-type",)}, gen()
+            return r.status, response_headers, owner
+
         retry = "3" if model and any(self.online(p) for p in self.pcs.values()) else "10"
         return 503, {"content-type": "application/json", "retry-after": retry}, iter([json.dumps({"error": "no PC available for this request"}).encode()])
 
