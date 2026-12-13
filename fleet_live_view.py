@@ -44,6 +44,30 @@ _SECRETISH = re.compile(
 _IPV4 = re.compile(r"\b(\d{1,3}\.\d{1,3}\.\d{1,3})\.\d{1,3}\b")
 
 
+UNNAMED = "unnamed host"
+
+
+def host_label(value: Any) -> Optional[str]:
+    """A display name that never carries a raw address: URLs / host:port become a generic label."""
+    if value is None:
+        return None
+    s = str(value)
+    if s.startswith("url:") or "://" in s or re.search(r"\b\d{1,3}(\.\d{1,3}){3}\b", s) or re.search(r":\d{2,5}\b", s):
+        return UNNAMED
+    return s
+
+
+def safe_names(name_of: Callable) -> Callable:
+    """Wrap a url -> name lookup so an unknown host comes back as a generic label, not its URL."""
+    def f(u):
+        try:
+            return host_label(name_of(u)) or UNNAMED
+        except Exception:
+            return UNNAMED
+    f.__wrapped__ = name_of
+    return f
+
+
 def scrub(text: Any, name_of: Optional[Callable] = None, limit: int = 300) -> Optional[str]:
     """Free text safe to show: URLs become host names, token-like runs vanish, length is capped."""
     if text is None:
@@ -137,6 +161,11 @@ def read_routes(db_path: str, now: float, limit: int = 4000) -> list[dict]:
     return out[:limit]
 
 
+def _device_id(dev: Any) -> Any:
+    """Route device ids of the form url:<url> carry a raw address: show them as url:unnamed."""
+    return "url:unnamed" if isinstance(dev, str) and dev.startswith("url:") else dev
+
+
 def _decorate_route(item: dict, device_names: dict, now: float) -> dict:
     state = item.get("state")
     outcome = "error" if state == "error" else ("rerouted" if item.get("fallback_from") else "routed")
@@ -145,9 +174,9 @@ def _decorate_route(item: dict, device_names: dict, now: float) -> dict:
         outcome = "not_reported"
     return {"request_id": item["request_id"], "short_id": _short(item["request_id"]), "model": item.get("model"),
             "state": state, "outcome": outcome, "stale": stale,
-            "device": item.get("device"), "device_name": device_names.get(item.get("device")),
+            "device": _device_id(item.get("device")), "device_name": device_names.get(item.get("device")),
             "gpu_index": item.get("gpu_index"),
-            "from_device": item.get("fallback_from"),
+            "from_device": _device_id(item.get("fallback_from")),
             "from_device_name": device_names.get(item.get("fallback_from")),
             "ts": item["ts"], "queued_at": item.get("queued_at"), "started_at": item.get("started_at"),
             "finished_at": item.get("finished_at"), "wait_ms": item.get("wait_ms"),
@@ -186,8 +215,22 @@ def _wait_s(now_mono: float, enq: float) -> float:
     return round(max(0.0, now_mono - enq), 1)
 
 
+def _waiter_urls(w: Any) -> list:
+    """Hosts a queued request may take: its fleet-wide choices right now, else its single host."""
+    choices = getattr(w, "choices", None)
+    if choices is not None:
+        try:
+            urls = [u for u, _cap in choices() if u]
+            if urls:
+                return urls
+        except Exception:
+            pass
+    return [w.url] if getattr(w, "url", None) else []
+
+
 def collect(gpu: Any, queue: Any, view: dict, name_of: Callable) -> dict:
     """Pull plain data out of the live objects; the only place that touches their internals."""
+    name_of = safe_names(name_of)
     now_wall, now_mono = time.time(), time.monotonic()
     cfg_by_url = {}
     if gpu is not None:
@@ -226,11 +269,11 @@ def collect(gpu: Any, queue: Any, view: dict, name_of: Callable) -> dict:
             for w in list(getattr(queue, "_waiters", [])):
                 if getattr(w, "fut", None) is not None and w.fut.done():
                     continue
-                urls = getattr(w, "urls", None)
+                urls = _waiter_urls(w)
                 waiters.append({"enq_wall": w.enq + WALL_OFFSET, "wait_s": _wait_s(now_mono, w.enq),
                                 "priority": getattr(w, "priority", None), "client": getattr(w, "client", None),
-                                "targets": [name_of(u) for u in urls] if urls else ([name_of(w.url)] if getattr(w, "url", None) else []),
-                                "any_capable": bool(urls and len(urls) > 1) or not getattr(w, "url", None)})
+                                "targets": list(dict.fromkeys(name_of(u) for u in urls)),
+                                "any_capable": not urls or (getattr(w, "choices", None) is not None and len(urls) > 1)})
             waiters.sort(key=lambda w: (w["priority"] if w["priority"] is not None else 9, w["enq_wall"]))
         except Exception:
             waiters = None
@@ -249,6 +292,7 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
     """Assemble the JSON payload from collect() output plus the events SQLite."""
     now = now if now is not None else time.time()
     limit = max(1, min(int(limit), 200))
+    name_of = safe_names(name_of)
     hosts = collected.get("hosts") or []
     device_names = {h["device_id"]: h["name"] for h in hosts if h.get("device_id")}
     decisions = read_decisions(db_path, name_of, limit, now)
@@ -256,7 +300,7 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
     for r in raw_routes:  # names for devices only seen in events (PCs, retired hosts)
         for key in ("device", "fallback_from"):
             if r.get(key) and r[key] not in device_names:
-                device_names[r[key]] = str(r[key]).split(":", 1)[-1][:40]
+                device_names[r[key]] = host_label(str(r[key]).split(":", 1)[-1][:40]) if not str(r[key]).startswith("url:") else UNNAMED
     routes = [_decorate_route(r, device_names, now) for r in raw_routes]
     _label_sheds(routes, decisions)
     _label_cold(routes, decisions, device_names)

@@ -35,6 +35,7 @@ def free_port():
 class Peer:
     def __init__(self, name, models=(MODEL,)):
         self.name, self.delay, self.served, self.posts = name, 0.2, [], []
+        self.broken = False   # True: send half a stream, then drop the connection
         self.active = self.max_active = 0
         self.lock = threading.Lock()
         outer = self
@@ -75,6 +76,13 @@ class Peer:
                         outer.max_active = max(outer.max_active, outer.active)
                     try:
                         time.sleep(outer.delay)
+                        if outer.broken:
+                            self.send_response(200); self.send_header("content-type", "application/x-ndjson")
+                            self.send_header("content-length", "4096"); self.end_headers()
+                            self.wfile.write(b'{"message": {"content": "par'); self.wfile.flush()
+                            self.close_connection = True
+                            self.connection.shutdown(socket.SHUT_RDWR)
+                            return
                         return self._json(json.dumps({"message": {"role": "assistant", "content": outer.name}, "done": True}).encode() + b"\n",
                                           "application/x-ndjson")
                     finally:
@@ -193,6 +201,10 @@ class FleetWideAdmission(HubCase):
             self.assertIn(fast.name, body)                    # served by the peer that freed first
             self.assertLess(took, 4.5, results)              # did not wait for the 6 s peer
         self.assertLessEqual(self.a.max_active, 1)           # one slot each: never double-booked
+        if self.ENV.get("DEVICE_SELECT") == "weakest_capable":
+            ups = [u for (u,) in sqlite3.connect(self.db).execute("SELECT chosen_upstream FROM events WHERE kind='routing'")]
+            self.assertNotIn("shed", ups)                    # a request that queues is logged as queued
+            self.assertIn("queued", ups)
         self.assertLessEqual(self.b.max_active, 1)
         rows = sqlite3.connect(self.db).execute("SELECT why FROM events WHERE kind='routing' AND why LIKE 're-pick%'").fetchall()
         self.assertTrue(rows, "one of the rounds must have re-picked away from the scheduler's first choice")
@@ -300,6 +312,29 @@ class LocalServes(HubCase):
         return [{"name": "home", "url": f"http://127.0.0.1:{cls.port}", "slots": 2},
                 {"name": "peer-a", "url": cls.a.url, "route": False},
                 {"name": "peer-b", "url": cls.b.url, "route": False}]
+
+    def events_of(self, kind):
+        return sqlite3.connect(self.db).execute("SELECT status, why FROM events WHERE kind=? AND path='/api/chat'", (kind,)).fetchall()
+
+    def test_streamed_success_logs_one_request_and_mid_stream_error_logs_error(self):
+        before_req, before_err = len(self.events_of("request")), len(self.events_of("error"))
+        status, body, _ = self.chat()
+        self.assertEqual(status, 200, body)
+        time.sleep(0.5)
+        self.assertEqual(len(self.events_of("request")), before_req + 1)
+        self.local.broken = True
+        try:
+            try:
+                self.chat()
+            except Exception:
+                pass                                   # the client may see the truncated stream as an error
+            time.sleep(1.0)
+        finally:
+            self.local.broken = False
+        errs = self.events_of("error")[before_err:]
+        self.assertTrue(errs, "a mid-stream upstream failure must log an error event")
+        self.assertTrue(any("upstream stream failed" in (w or "") or "disconnected" in (w or "") for _, w in errs), errs)
+        self.assertEqual(len(self.events_of("request")), before_req + 1)
 
     def test_local_route_rows_name_the_device_and_finish(self):
         status, body, _ = self.chat()

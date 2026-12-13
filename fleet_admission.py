@@ -101,7 +101,8 @@ def member_inventory(m: dict, aggregate=None, accept_legacy: bool = True):
     if m.get("model_inventory_source") == "own_ollama":
         # New agent behind an old-ish controller without routing: only a verified list counts.
         if m.get("model_inventory_status") == "verified":
-            return m.get("model_inventory") or m.get("models") or [], "verified", None
+            rows = m.get("model_inventory") if isinstance(m.get("model_inventory"), list) else m.get("models")
+            return rows if isinstance(rows, list) else [], "verified", None
         return None, "unverified", "inventory " + str(m.get("model_inventory_status") or "unverified")
     if any(m.get(key) is not None for key in ("model_inventory_source", "model_inventory_status", "model_inventory_at")):
         # Carries provenance but no routing verdict and no own_ollama list: fail closed.
@@ -233,8 +234,11 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         # waited on while any other capable host exists, but it is the last-resort
         # trial when nothing else can run the request (that trial is how it recovers).
         circuit_block = None
-        if url in excluded and str(excluded[url]).startswith("circuit"):
-            circuit_block = excluded[url]
+        if url in excluded:
+            # Only a circuit reason can become a trial; e.g. "already failed this
+            # request" stays excluded whatever the circuit says.
+            if str(excluded[url]).startswith("circuit"):
+                circuit_block = excluded[url]
         elif r.get("circuit") not in (None, "closed"):
             circuit_block = f"circuit {r['circuit']}"
         if r.get("route") is False:

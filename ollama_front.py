@@ -757,6 +757,14 @@ def _build_app() -> FastAPI:
             return p.choices
         return choose
 
+    class _PlanFailed:
+        """Stands in for a Plan when the planner itself crashed: no claim about capability."""
+        def __init__(self, err):
+            self.error, self.report, self.candidates, self.choices = err, {}, [], []
+
+        def why(self):
+            return f"fleet planner error ({self.error}); host capability could not be determined"
+
     def _fleet_fallback(model, hint, hermes, wait_s=20.0):
         """(url or None, plan) for a request no host can start right now.
 
@@ -770,8 +778,10 @@ def _build_app() -> FastAPI:
         try:
             _fleet_chooser(model, None, hint, hermes, time.monotonic() + wait_s, None, box)()
         except Exception as exc:
-            print(f"[fleet] fallback plan failed: {type(exc).__name__}: {exc}", flush=True)
-            return None, None
+            err = f"{type(exc).__name__}: {exc}"
+            print(f"[fleet] fallback plan failed: {err}", flush=True)
+            events.log("error", model=model, why=f"fleet planner error: {err}")
+            return None, _PlanFailed(err)
         p = box.get("plan")
         return ((p.candidates[0] if p and p.candidates else None), p)
 
@@ -810,7 +820,8 @@ def _build_app() -> FastAPI:
             best = gpu.pick_host(model=model, tier=tier, hint=hint,
                                  exclude_self=bool(_read_lease()), exclude_urls=set(_EXCLUDE_URLS.get())) if gpu else None
             reason = gpu._last_note if gpu else "no telemetry monitor"
-            events.log("routing", chosen_upstream=best or "shed", model=model, tier=tier, why=f"{reason}; tier={tier}")
+            events.log("routing", chosen_upstream=best or ("queued" if _fleet_wide_on() else "shed"), model=model, tier=tier,
+                       why=f"{reason}; tier={tier}" + ("" if best or not _fleet_wide_on() else "; every capable host busy: queueing fleet-wide"))
             if best is None:
                 return None
             return UPSTREAM if any(h.get("is_self") and h.get("url") == best for h in gpu.snapshot()) else best
@@ -2609,7 +2620,8 @@ def _build_app() -> FastAPI:
                     else:
                         why = fb_plan.why() if fb_plan else "no hosts"
                         events.log("routing", chosen_upstream="refused", model=model, why=f"no capable device: {why}")
-                        return JSONResponse({"error": f"no capable device available: {why}",
+                        return JSONResponse({"error": (f"routing failed: {why}" if isinstance(fb_plan, _PlanFailed)
+                                                       else f"no capable device available: {why}"),
                                              "alternatives": fleet_admission.scores(fb_plan) if fb_plan else {}},
                                             status_code=503, headers={"Retry-After": "3"})
                 if target is None:
@@ -3127,10 +3139,10 @@ def _build_app() -> FastAPI:
                             _remember_model(state["model_affinity"], model, queue_target, time.monotonic())
                         elif (state["model_affinity"].get(model) or {}).get("url") == queue_target:
                             state["model_affinity"].pop(model, None)
-                    if routed:
-                        emit_route('finished' if completed and status and 200 <= status < 400 else 'error')  # PASS K
                     if routed and not completed and not err_why:
                         err_why = "client disconnected mid-stream"
+                    if routed:
+                        emit_route('finished' if completed and status and 200 <= status < 400 else 'error')  # PASS K
                         extra = {"why": err_why} if err_why else {}
                         events.log("request" if completed else "error", path=path, model=model, stream=stream,
                                    client=request.client.host if request.client else None,

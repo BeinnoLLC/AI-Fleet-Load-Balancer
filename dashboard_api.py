@@ -107,7 +107,15 @@ def route_event(events, request_id, model, state, *, device=None, gpu_index=None
 
 # A route that logged queued/routed/started but never finished or errored is shown as "outcome not
 # reported" after this long instead of running forever (10 min default).
-ROUTE_EXPIRE_S = float(os.environ.get("FLEET_ROUTE_EXPIRE_S", "600"))
+def _route_expire_s(default: float = 600.0) -> float:
+    try:
+        v = float(os.environ.get("FLEET_ROUTE_EXPIRE_S", default))
+    except (TypeError, ValueError):
+        return default
+    return v if v > 0 and v != float("inf") else default
+
+
+ROUTE_EXPIRE_S = _route_expire_s()
 
 
 def route_fields(eid, ts, kind, why, status, duration):
