@@ -1,0 +1,504 @@
+"""Windows (or Linux) PC node agent - stdlib only. Everything here is rebuilt on every boot (the PCs revert their
+drives on reboot): enroll with the site VM, serve a locked-down proxy in front of local Ollama, report state,
+copy the model files from the VM's LAN cache (smallest first, throttled, paused while a customer is active),
+obey signed-by-the-VM jobs, and give the GPU back to humans (15 min yield).
+"""
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import socket
+import select
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import fleet_models as fm
+import fleet_platform as fp
+
+BLOCKED = ("/api/pull", "/api/push", "/api/create", "/api/delete", "/api/copy", "/api/blobs")
+VERSION = "node-1"
+
+
+def log(m):
+    print(f"nodeagent: {m}", file=sys.stderr, flush=True)
+
+
+def smi_gpus() -> list:
+    exe = "nvidia-smi"
+    if fp.IS_WIN:
+        for p in (r"C:\Windows\System32\nvidia-smi.exe", r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"):
+            if os.path.exists(p):
+                exe = p
+                break
+    try:
+        o = subprocess.run([exe, "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    g = []
+    for row in o.strip().splitlines():
+        p = [x.strip() for x in row.split(",")]
+        try:
+            g.append({"index": int(p[0]), "name": p[1], "utilization_pct": float(p[2]), "memory_used_mb": float(p[3]), "memory_total_mb": float(p[4]), "temperature_c": float(p[5])})
+        except (ValueError, IndexError):
+            pass
+    return g
+
+
+def uptime_s() -> float:
+    try:
+        if fp.IS_WIN:
+            import ctypes
+            return ctypes.windll.kernel32.GetTickCount64() / 1000.0
+        return float(open("/proc/uptime").read().split()[0])
+    except Exception:
+        return 0.0
+
+
+def jget(url, headers=None, timeout=8):
+    return json.loads(urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=timeout).read() or b"{}")
+
+
+def jpost(url, body, headers=None, timeout=15):
+    h = {"Content-Type": "application/json", **(headers or {})}
+    return json.loads(urllib.request.urlopen(urllib.request.Request(url, data=json.dumps(body).encode(), headers=h, method="POST"), timeout=timeout).read() or b"{}")
+
+
+class Agent:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.site = cfg["FLEET_SITE_URL"].rstrip("/")
+        self.work = cfg.get("FLEET_NODE_DIR") or os.path.join(os.environ.get("TEMP", "/tmp"), "openjev-node")
+        self.store = cfg.get("OLLAMA_MODELS") or os.path.join(self.work, "models")
+        self.ollama = cfg.get("OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
+        self.port = int(cfg.get("FLEET_SERVE_PORT", "11434"))
+        self.allow = {x for x in (cfg.get("FLEET_ALLOW_FROM", "") or "").split(",") if x} | {"127.0.0.1", "::1"}
+        self.token = ""
+        self.config: dict = {"models": [], "ctx": 8192}
+        self.yielded = False
+        self.yield_reason = None
+        self.approved = False
+        self.gizmo_yield = False            # site says: not eligible (Gizmo session / unlocked / unknown / settling)
+        self.inflight: set = set()
+        self.inflight_lock = threading.Lock()
+        self.stop = threading.Event()
+        self.kbps = int(cfg.get("FLEET_COPY_KBPS", "0") or 0)    # 0 = unlimited; set on the VM via config for slow LANs
+        self.booted = time.time()
+        self.first_model_at = None
+        self.removed = False
+        os.makedirs(self.work, exist_ok=True)
+        self.ystate = None
+        try:
+            import user_gpu
+            self.ystate = user_gpu.YieldState({"force_file": os.path.join(self.work, "force-yield"), "forced_only": True, **({"minutes": float(cfg["YIELD_MINUTES"])} if "YIELD_MINUTES" in cfg else {})})
+        except Exception as e:
+            log(f"yield disabled: {e}")
+
+    # ---- site API ----
+    def enroll(self):
+        mac = "%012x" % uuid.getnode()
+        body = {"hostname": socket.gethostname(), "mac": mac, "user": os.environ.get("FLEET_FAKE_USER") or os.environ.get("USERNAME") or os.environ.get("USER"),
+                "os": sys.platform, "gpus": json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus(), "serve_port": self.port, "persistent": False, "agent_version": VERSION}
+        r = jpost(self.site + "/site/enroll", body)
+        self.token, self.config, self.name = r["token"], r.get("config") or self.config, r["name"]
+        self.node_id = r.get("node_id") or mac
+        self.approved = r["status"] == "approved"
+        return r
+
+    def auth(self):
+        return {"Authorization": f"Bearer {self.token}"}
+
+    def status(self) -> dict:
+        try:
+            tags = jget(self.ollama + "/api/tags").get("models", [])
+            loaded = jget(self.ollama + "/api/ps").get("models", [])
+            ok = True
+        except Exception:
+            tags, loaded, ok = [], [], False
+        local = [{"name": m["name"], "size": m.get("size", 0)} for m in tags] if ok else fm.local_models(self.store)
+        return {"models": local, "loaded": loaded, "gpus": json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus(), "yielded": self.yielded,
+                "yield_reason": self.yield_reason, "yield_until": getattr(self, "yield_until", None), "version": VERSION, "uptime_s": uptime_s(), "ollama_ok": ok, "user": os.environ.get("USERNAME") or os.environ.get("USER")}
+
+    def tick_yield(self):
+        if not self.ystate:
+            return
+        ev = self.ystate.tick()
+        st = self.ystate.status()
+        self.yielded, self.yield_reason, self.yield_until = bool(st["yielded"]), st.get("yield_reason"), st.get("yield_until")
+        if ev in ("yield", "extend"):
+            log(f"yield: {self.yield_reason}")
+            self.stop_work(self.yield_reason)
+
+    def abort_inflight(self):
+        """Cut every running proxied request now (the upstream socket closes, Ollama cancels the generation)."""
+        with self.inflight_lock:
+            conns = list(self.inflight)
+        for c in conns:
+            c.fleet_cancelled = True
+            try:
+                if c.sock:
+                    c.sock.shutdown(2)
+                c.close()
+            except OSError:
+                pass
+        return len(conns)
+
+    def stop_work(self, why):
+        """Customer activity: abort in-flight AI work and unload the models right away."""
+        n = self.abort_inflight()
+        self.unload_all()
+        log(f"stopped for customer ({why}); aborted {n} request(s), models unloaded")
+
+    def unload_all(self):
+        try:
+            for m in jget(self.ollama + "/api/ps").get("models", []):
+                jpost(self.ollama + "/api/generate", {"model": m.get("name"), "keep_alive": 0})
+        except Exception as e:
+            log(f"unload failed: {e}")
+
+    # ---- model copy: smallest first, throttled, paused while a customer is active ----
+    def pace(self, n):
+        while (self.yielded or self.gizmo_yield) and not self.stop.is_set():
+            time.sleep(2)
+        if self.kbps:
+            time.sleep(n / (self.kbps * 1024.0))
+
+    def copier(self):
+        while not self.stop.is_set():
+            want = list(self.config.get("models") or [])
+            todo = [m for m in want if not fm.have(self.store, m)]
+            for m in todo:
+                if self.stop.is_set():
+                    break
+                try:
+                    fm.pull_site(self.store, m, self.site, self.token, log, self.pace)
+                    if self.first_model_at is None:
+                        self.first_model_at = time.time() - self.booted
+                        log(f"first model ready after {self.first_model_at:.1f}s")
+                except Exception as e:
+                    log(f"copy {m} failed: {e}")
+                    time.sleep(10)
+            self.stop.wait(15)
+
+    def warm(self):
+        ms = [m for m in (self.config.get("models") or []) if fm.have(self.store, m)]
+        if not ms or self.yielded or self.gizmo_yield:
+            return
+        try:
+            if not jget(self.ollama + "/api/ps").get("models"):
+                jpost(self.ollama + "/api/generate", {"model": ms[0], "keep_alive": -1, "options": {"num_ctx": int(self.config.get("ctx", 8192))}}, timeout=300)
+        except Exception as e:
+            log(f"warm failed: {e}")
+
+    # ---- jobs ----
+    def run_job(self, j):
+        t, res = j["type"], {"ok": True}
+        try:
+            if t == "diagnostic":
+                res["status"] = self.status()
+            elif t == "collect_logs":
+                res["log"] = open(os.path.join(self.work, "agent.log"), errors="replace").read()[-20000:] if os.path.exists(os.path.join(self.work, "agent.log")) else ""
+            elif t == "sync_models":
+                res["missing"] = [m for m in self.config.get("models", []) if not fm.have(self.store, m)]
+            elif t == "restart_services":
+                open(os.path.join(self.work, "restart.flag"), "w").write("1")
+            elif t == "update_agent":
+                open(os.path.join(self.work, "update.flag"), "w").write("1")
+            elif t == "remove":
+                self.removed = True
+                open(os.path.join(self.work, "remove.flag"), "w").write("1")
+                self.stop.set()
+            else:
+                res = {"ok": False, "error": "unknown job"}
+        except Exception as e:
+            res = {"ok": False, "error": str(e)[:300]}
+        try:
+            jpost(self.site + "/site/job_result", {"id": j["id"], "result": res}, self.auth())
+        except Exception as e:
+            log(f"job result not delivered: {e}")
+
+    # ---- loops ----
+    def sync_loop(self):
+        interval = float(self.cfg.get("FLEET_SYNC_S", "3"))
+        while not self.stop.is_set():
+            try:
+                self.tick_yield()
+                r = jpost(self.site + "/site/sync", {"status": self.status()}, self.auth())
+                self.approved = bool(r.get("approved"))
+                if r.get("config"):
+                    self.config = r["config"]
+                was = self.gizmo_yield
+                st = r.get("settings") or {}
+                if self.ystate:
+                    self.ystate.cfg["forced_only"] = not st.get("gpu_check", False)
+                    if "minutes" in st:
+                        self.ystate.cfg["minutes"] = float(st["minutes"])
+                self.gizmo_yield = (not r["eligible"]) if "eligible" in r else bool(r.get("customer_active"))
+                if self.gizmo_yield and not was:
+                    self.stop_work("Gizmo: not eligible")
+                if r.get("install") is False and getattr(self, "was_installed", False):
+                    self.removed = True
+                    self.stop.set()
+                self.was_installed = bool(r.get("install"))
+                for j in r.get("jobs", []):
+                    threading.Thread(target=self.run_job, args=(j,), daemon=True).start()
+            except urllib.error.HTTPError as e:
+                if e.code == 401:   # token rotated (site restarted) -> enroll again
+                    try:
+                        self.enroll()
+                    except Exception as e2:
+                        log(f"re-enroll failed: {e2}")
+            except Exception as e:
+                log(f"sync failed: {e}")
+            self.stop.wait(interval)
+
+    def warm_loop(self):
+        while not self.stop.wait(60):
+            if self.approved:
+                self.warm()
+
+    def _diagnostic_generate(self, body, out, start, deadline, peer=None):
+        """Only explicitly manual diagnostics are exempt from activity cancellation."""
+        u = urllib.parse.urlparse(self.ollama)
+        conn = http.client.HTTPConnection(u.hostname, u.port, timeout=max(.01, deadline - time.monotonic()))
+        payload = {"model": body["model"], "prompt": str(body.get("prompt") or "Reply with OK")[:32000],
+                   "stream": True, "options": {"num_predict": 128}}
+        j = {}
+        manual = body.get("manual") is True
+        conn.fleet_cancelled = False
+        finished = threading.Event()
+        disconnected = threading.Event()
+
+        def watch_peer():
+            while not finished.wait(.05):
+                try:
+                    if not select.select([peer], [], [], 0)[0] or peer.recv(1, socket.MSG_PEEK):
+                        continue
+                except OSError:
+                    pass
+                disconnected.set()
+                try:
+                    if conn.sock:
+                        conn.sock.shutdown(socket.SHUT_RDWR)
+                    conn.close()
+                except OSError:
+                    pass
+                return
+
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError()
+            conn.connect()
+            conn.auto_open = 0
+            if not manual:
+                with self.inflight_lock:
+                    self.inflight.add(conn)
+                if self.yielded or self.gizmo_yield:
+                    raise ConnectionAbortedError("reserved for user")
+            if peer is not None:
+                threading.Thread(target=watch_peer, daemon=True).start()
+            conn.request("POST", u.path.rstrip("/") + "/api/generate", json.dumps(payload), {"Content-Type": "application/json"})
+            response = conn.getresponse()
+            if response.status >= 400:
+                message = response.read().decode(errors="replace")[:2000]
+                return {"error": message or "Local Ollama unavailable"}
+            while True:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError()
+                if conn.sock:
+                    conn.sock.settimeout(max(.01, deadline - time.monotonic()))
+                line = response.readline()
+                if not line:
+                    break
+                part = json.loads(line)
+                if (part.get("response") or part.get("thinking")) and out["ttft_ms"] is None:
+                    out["ttft_ms"] = round((time.monotonic() - start) * 1000, 1)
+                text = j.get("response", "") + part.get("response", "")
+                j.update(part)
+                j["response"] = text
+                if part.get("done") is True or part.get("error"):
+                    break
+            if not manual and (conn.fleet_cancelled or self.yielded or self.gizmo_yield):
+                raise ConnectionAbortedError("reserved for user")
+            if disconnected.is_set():
+                raise ConnectionAbortedError("Diagnostic client disconnected")
+            return j
+        finally:
+            finished.set()
+            if not manual:
+                with self.inflight_lock:
+                    self.inflight.discard(conn)
+            conn.close()
+
+    def diagnostic(self, body, peer=None):
+        # A controller timeout may close its socket before this handler finishes
+        # cancelling local inference. Serialize through that cleanup as well.
+        from fleet_diagnostic import result, timeout_s
+        lock = self.__dict__.setdefault("_diagnostic_lock", threading.Lock())
+        if not lock.acquire(timeout=timeout_s(body.get("timeout_s"))):
+            out = result(body)
+            out["error"] = {"code": "timeout", "message": "Previous diagnostic is still running"}
+            return out
+        try:
+            return self._diagnostic_locked(body, peer)
+        finally:
+            lock.release()
+
+    def _diagnostic_locked(self, body, peer=None):
+        from fleet_diagnostic import result, timeout_s, error_code
+        out = result(body)
+        start = time.monotonic()
+        out["user_active"] = bool(self.yielded or self.gizmo_yield)
+
+        def fail(code, message):
+            out["error"] = {"code": code, "message": message}
+            return out
+
+        out["actual"].update(device=getattr(self, "node_id", None), host=getattr(self, "name", None), confirmed=bool(getattr(self, "node_id", None)), confirmation="worker-reported" if getattr(self, "node_id", None) else "none")
+        if body.get("device") != getattr(self, "node_id", None):
+            return fail("device_mismatch", "Selected identity differs from this worker")
+        if not self.approved:
+            return fail("device_offline", "Worker is not approved")
+        if body.get("manual") is not True and out["user_active"]:
+            return fail("reserved_for_user", "Worker is reserved for its user")
+        deadline = start + timeout_s(body.get("timeout_s"))
+        try:
+            tags = jget(self.ollama + "/api/tags", timeout=max(.01, deadline - time.monotonic()))
+            model = next((m for m in tags.get("models", []) if m.get("name") == body.get("model")), None)
+            if model is None:
+                return fail("model_unavailable", "Model is not installed on this worker")
+            out["digest"] = model.get("digest")
+            j = self._diagnostic_generate(body, out, start, deadline, peer=peer) if peer is not None else self._diagnostic_generate(body, out, start, deadline)
+            out["actual"]["model"] = j.get("model")
+            out["actual"]["digest"] = j.get("digest")
+            if j.get("error"):
+                return fail(error_code(j["error"]), str(j["error"]))
+            if j.get("done") is not True:
+                return fail("incomplete_stream", "Inference stream ended before done: true")
+            if j.get("model") != body.get("model"):
+                return fail("model_mismatch", "Executed model is missing or differs from selection")
+            out.update(ok=True, response=j.get("response"), eval_count=j.get("eval_count"), prompt_eval_count=j.get("prompt_eval_count"))
+            if j.get("eval_duration") and j.get("eval_count") is not None:
+                out["tokens_per_s"] = j["eval_count"] * 1e9 / j["eval_duration"]
+        except ConnectionAbortedError as exc:
+            fail("reserved_for_user" if "reserved" in str(exc) else "controller_unreachable", str(exc))
+        except TimeoutError:
+            fail("timeout", "Local inference timed out")
+        except urllib.error.HTTPError as exc:
+            message = exc.read().decode(errors="replace")[:2000]
+            fail(error_code(message, exc.code), message)
+        except Exception as exc:
+            fail("controller_unreachable", f"{urllib.parse.urlsplit(self.ollama).hostname}: {type(exc).__name__}: {exc}")
+        finally:
+            out["elapsed_ms"] = round((time.monotonic() - start) * 1000, 1)
+        return out
+
+    # ---- locked-down proxy in front of local Ollama ----
+    def serve(self):
+        agent = self
+
+        class P(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *a):
+                pass
+
+            def handle_any(self):
+                ip = self.client_address[0]
+                if ip not in agent.allow or self.headers.get("X-Fleet-Token") != agent.token or not agent.token:
+                    self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers(); return
+                path = self.path.split("?")[0]
+                if self.command == "POST" and path == "/gpu/test":
+                    try:
+                        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+                        payload = json.dumps(agent.diagnostic(body, peer=self.connection)).encode()
+                    except (ValueError, TypeError):
+                        self.send_response(400); self.send_header("Content-Length", "0"); self.end_headers(); return
+                    self.send_response(200); self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload); return
+                if path.startswith(BLOCKED) or agent.yielded or agent.gizmo_yield:
+                    code = 503 if (agent.yielded or agent.gizmo_yield) else 403
+                    self.send_response(code); self.send_header("Retry-After", "30"); self.send_header("Content-Length", "0"); self.end_headers(); return
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if body and path in ("/api/chat", "/api/generate"):
+                    try:
+                        d = json.loads(body)
+                        cap = int(agent.config.get("ctx", 8192))
+                        o = d.setdefault("options", {})
+                        o["num_ctx"] = min(int(o.get("num_ctx") or cap), cap)
+                        body = json.dumps(d).encode()
+                    except (ValueError, TypeError):
+                        pass
+                u = urllib.parse.urlparse(agent.ollama)
+                conn = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
+                try:
+                    with agent.inflight_lock:
+                        agent.inflight.add(conn)
+                    conn.request(self.command, self.path, body=body or None, headers={"Content-Type": self.headers.get("Content-Type", "application/json")})
+                    r = conn.getresponse()
+                except Exception:
+                    with agent.inflight_lock:
+                        agent.inflight.discard(conn)
+                    self.send_response(502); self.send_header("Content-Length", "0"); self.end_headers(); return
+                self.send_response(r.status)
+                self.send_header("Content-Type", r.getheader("Content-Type", "application/json"))
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                try:
+                    while True:
+                        c = r.read(4096)
+                        if not c:
+                            break
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(c), c))
+                    self.wfile.write(b"0\r\n\r\n")
+                except OSError:
+                    pass
+                finally:
+                    with agent.inflight_lock:
+                        agent.inflight.discard(conn)
+                    conn.close()
+
+            do_GET = do_POST = handle_any
+
+        srv = ThreadingHTTPServer(("0.0.0.0", self.port), P)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def run(self):
+        import urllib.parse  # noqa: F401
+        for _ in range(60):
+            try:
+                self.enroll()
+                break
+            except Exception as e:
+                log(f"enroll failed: {e}")
+                time.sleep(5)
+        self.serve()
+        for t in (self.sync_loop, self.copier, self.warm_loop):
+            threading.Thread(target=t, daemon=True).start()
+        while not self.stop.is_set():
+            time.sleep(1)
+        return 90 if self.removed else 0
+
+
+import urllib.parse  # noqa: E402
+import urllib.error  # noqa: E402
+
+
+def main() -> int:
+    cfg = fp.load_conf(os.environ.get("FLEET_NODE_CONF") or os.path.join(os.environ.get("TEMP", "/tmp"), "openjev-node", "node.env"))
+    cfg.update({k: v for k, v in os.environ.items() if k.startswith(("FLEET_", "OLLAMA_", "YIELD_"))})
+    if not cfg.get("FLEET_SITE_URL"):
+        print("FLEET_SITE_URL missing", file=sys.stderr)
+        return 2
+    return Agent(cfg).run()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

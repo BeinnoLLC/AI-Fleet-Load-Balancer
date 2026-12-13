@@ -1,0 +1,143 @@
+"""Append-only dashboard records, sharing the app event database."""
+import hashlib
+import json
+import sqlite3
+import threading
+import time
+from datetime import datetime
+
+class FleetStore:
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA journal_mode=WAL')
+        with self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            self.db.execute('CREATE TABLE IF NOT EXISTS schema_version(version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)')
+            if not self.db.execute('SELECT 1 FROM schema_version WHERE version=1').fetchone():
+                self.db.execute('CREATE TABLE IF NOT EXISTS test_runs(id INTEGER PRIMARY KEY, observed_at REAL, device_id TEXT, gpu TEXT, model TEXT, preset TEXT, prompt TEXT, prompt_hash TEXT, actual_device TEXT, actual_host TEXT, actual_gpu TEXT, confirmed INTEGER, confirmation TEXT, actual_model TEXT, digest TEXT, ttft_ms REAL, latency_ms REAL, tokens INTEGER, prompt_tokens INTEGER, tokens_per_s REAL, answer_snippet TEXT, error_code TEXT, error_message TEXT, manual INTEGER, batch_id TEXT, result_json TEXT)')
+                self.db.execute('CREATE TABLE IF NOT EXISTS inventory_snapshots(id INTEGER PRIMARY KEY, observed_at REAL, device_id TEXT, states_json TEXT, gpus_json TEXT, models_json TEXT, device_json TEXT)')
+                self.db.execute('CREATE TABLE IF NOT EXISTS health_samples(id INTEGER PRIMARY KEY, observed_at REAL, device_id TEXT, gpu_index TEXT, util REAL, vram_used_mb REAL, vram_total_mb REAL, temp_c REAL, cpu_pct REAL, ram_used_mb REAL, ram_total_mb REAL, states_json TEXT)')
+                self.db.execute('CREATE TABLE IF NOT EXISTS telemetry_snapshots(id INTEGER PRIMARY KEY, observed_at REAL, endpoint TEXT, payload_json TEXT)')
+                self.db.execute('CREATE INDEX IF NOT EXISTS test_rows ON test_runs(device_id,model,id)')
+                self.db.execute('CREATE INDEX IF NOT EXISTS health_rows ON health_samples(device_id,observed_at)')
+                self.db.execute('INSERT INTO schema_version VALUES(1,?)', (time.time(),))
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if not self.db.execute('SELECT 1 FROM schema_version WHERE version=2').fetchone():
+                for name in ('actual_digest', 'selected_controller', 'actual_controller'):
+                    if name not in {r[1] for r in self.db.execute('PRAGMA table_info(test_runs)')}:
+                        self.db.execute(f'ALTER TABLE test_runs ADD COLUMN {name} TEXT')
+                self.db.execute('CREATE INDEX IF NOT EXISTS inventory_latest ON inventory_snapshots(device_id,id)')
+                self.db.execute('INSERT INTO schema_version VALUES(2,?)', (time.time(),))
+
+    def insert(self, table, values):
+        self.db.execute(f'INSERT INTO {table} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})', tuple(values.values()))
+
+    def save_test(self, p, out):
+        a, e = out.get('actual') or {}, out.get('error') or {}
+        prompt = p.get('prompt', '')
+        values = dict(observed_at=time.time(), device_id=p.get('device'), gpu=json.dumps(p.get('gpu')), model=p.get('model'), preset=p.get('preset'), prompt=prompt, prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), actual_device=a.get('device'), actual_host=a.get('host'), actual_gpu=json.dumps(a.get('gpu')), confirmed=a.get('confirmed') is True, confirmation=a.get('confirmation'), actual_model=a.get('model'), digest=out.get('digest'), actual_digest=a.get('digest'), selected_controller=out.get('selected', {}).get('controller'), actual_controller=a.get('controller'), ttft_ms=out.get('ttft_ms'), latency_ms=out.get('elapsed_ms'), tokens=out.get('eval_count'), prompt_tokens=out.get('prompt_eval_count'), tokens_per_s=out.get('tokens_per_s'), answer_snippet=(out.get('response') or '')[:2000], error_code=e.get('code'), error_message=e.get('message'), manual=p.get('manual') is True, batch_id=p.get('batch_id'), result_json=json.dumps(out))
+        with self.lock, self.db:
+            self.insert('test_runs', values)
+
+    def inventory(self, data):
+        now = time.time()
+        with self.lock, self.db:
+            for d in data['devices']:
+                self.insert('inventory_snapshots', dict(observed_at=now, device_id=d['id'], states_json=json.dumps(d['states']), gpus_json=json.dumps(d['gpus']), models_json=json.dumps(d['models']), device_json=json.dumps(d)))
+                for g in d['gpus'] or [{}]:
+                    # Stale inventory is retained above, but is not a fresh reading.
+                    if d['states'].get('heartbeat_online') is False:
+                        g = {'index': g.get('index')}
+                    health_time = now
+                    heartbeat = d.get('last_seen', {}).get('heartbeat')
+                    if heartbeat:
+                        try:
+                            health_time = datetime.fromisoformat(heartbeat).timestamp()
+                        except (TypeError, ValueError):
+                            pass
+                    self.insert('health_samples', dict(observed_at=health_time, device_id=d['id'], gpu_index=None if g.get('index') is None else str(g['index']), util=g.get('gpu_util_pct'), vram_used_mb=g.get('vram_used_mb'), vram_total_mb=g.get('vram_total_mb'), temp_c=g.get('gpu_temp_c'), cpu_pct=d.get('cpu_pct') if d['states'].get('heartbeat_online') is not False else None, ram_used_mb=d.get('ram_used_mb') if d['states'].get('heartbeat_online') is not False else None, ram_total_mb=d.get('ram_total_mb') if d['states'].get('heartbeat_online') is not False else None, states_json=json.dumps(d['states'])))
+
+    def telemetry(self, endpoint, payload):
+        with self.lock, self.db:
+            self.insert('telemetry_snapshots', dict(observed_at=time.time(), endpoint=endpoint, payload_json=json.dumps(payload)))
+
+    def latest_telemetry(self, endpoint):
+        with self.lock:
+            row = self.db.execute('SELECT payload_json FROM telemetry_snapshots WHERE endpoint=? ORDER BY id DESC LIMIT 1', (endpoint,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def latest(self):
+        with self.lock:
+            return [json.loads(r[0]) for r in self.db.execute('SELECT result_json FROM test_runs WHERE id IN (SELECT max(id) FROM test_runs GROUP BY device_id,model) ORDER BY id DESC')]
+
+    def last_tested(self):
+        """Latest persisted diagnostic attempt per selected device, including failures."""
+        with self.lock:
+            return {r[0]: r[1] for r in self.db.execute(
+                'SELECT device_id, max(observed_at) FROM test_runs GROUP BY device_id')}
+
+    def devices(self):
+        with self.lock:
+            return [json.loads(r[0]) for r in self.db.execute('SELECT device_json FROM inventory_snapshots WHERE id IN (SELECT max(id) FROM inventory_snapshots GROUP BY device_id)')]
+
+    def close(self):
+        self.db.close()
+
+    def history(self, seconds=600):
+        series = {}
+        with self.lock:
+            names = {d['id']: d['host_label'] for d in self.devices()}
+            for r in self.db.execute('SELECT * FROM health_samples WHERE observed_at>=? ORDER BY observed_at', (time.time()-seconds,)):
+                if r['gpu_index'] is None:
+                    continue
+                key = names.get(r['device_id'], r['device_id']) + '·GPU' + r['gpu_index']
+                s = series.setdefault(key, dict(t=[], v=[], u=[], c=[], measured=True))
+                s['t'].append(r['observed_at'] * 1000)
+                s['v'].append(r['vram_used_mb'] / 1024 if r['vram_used_mb'] is not None else None)
+                s['u'].append(r['util'])
+                s['c'].append(r['temp_c'])
+        return {'window_s': seconds * 1000, 'series': series}
+
+    def import_history(self, payload, devices):
+        """Retain source observations, including samples older than our first poll."""
+        by_name = {d['host_label']: d for d in devices}
+        with self.lock, self.db:
+            for key, sample in payload.get('series', {}).items():
+                name, sep, index = key.rpartition('·GPU')
+                d = by_name.get(name)
+                if not sep or not d:
+                    continue
+                times = sample.get('t', [])
+                for n, ts in enumerate(times):
+                    observed = ts / 1000
+                    if self.db.execute('SELECT 1 FROM health_samples WHERE device_id=? AND gpu_index=? AND observed_at=?', (d['id'], index, observed)).fetchone():
+                        continue
+                    def value(field, scale=1):
+                        vals = sample.get(field, [])
+                        pos = n - (len(times)-len(vals))
+                        v = vals[pos] if 0 <= pos < len(vals) else None
+                        if sample.get('measured') is not True and v == 0:
+                            return None
+                        return v * scale if isinstance(v, (int, float)) else None
+                    self.insert('health_samples', dict(observed_at=observed, device_id=d['id'], gpu_index=index, util=value('u'), vram_used_mb=value('v', 1024), vram_total_mb=None, temp_c=value('c'), cpu_pct=None, ram_used_mb=None, ram_total_mb=None, states_json=None))
+
+    def save_batch(self, state):
+        with self.lock, self.db:
+            self.db.execute('CREATE TABLE IF NOT EXISTS diagnostic_batches (id TEXT PRIMARY KEY, status TEXT, state_json TEXT NOT NULL)')
+            self.db.execute('INSERT OR REPLACE INTO diagnostic_batches VALUES (?,?,?)',
+                            (state['batch_id'], state['status'], json.dumps(state)))
+
+    def get_batch(self, batch_id):
+        with self.lock:
+            self.db.execute('CREATE TABLE IF NOT EXISTS diagnostic_batches (id TEXT PRIMARY KEY, status TEXT, state_json TEXT NOT NULL)')
+            row = self.db.execute('SELECT state_json FROM diagnostic_batches WHERE id=?', (batch_id,)).fetchone()
+            return json.loads(row[0]) if row else None
+
+    def active_batches(self):
+        with self.lock:
+            self.db.execute('CREATE TABLE IF NOT EXISTS diagnostic_batches (id TEXT PRIMARY KEY, status TEXT, state_json TEXT NOT NULL)')
+            return [json.loads(r[0]) for r in self.db.execute("SELECT state_json FROM diagnostic_batches WHERE status='running'")]

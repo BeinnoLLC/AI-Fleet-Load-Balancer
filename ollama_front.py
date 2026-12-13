@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import subprocess
 import time
@@ -32,6 +33,7 @@ from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse, Fil
 from pathlib import Path
 
 from gpu_monitor import FleetMonitor, read_local_gpus, DASHBOARD_HTML
+import fleet_lb
 
 # Ollama real server (the thing we front). The front owns :11434.
 UPSTREAM = os.environ.get("OLLAMA_UPSTREAM", "http://127.0.0.1:11435").rstrip("/")
@@ -49,6 +51,21 @@ FLEET_HOSTS_FILE = os.environ.get(
 FLEET_SELF_NAME = os.environ.get("FLEET_SELF_NAME") or None
 GPU_POLL_INTERVAL = float(os.environ.get("GPU_POLL_INTERVAL", "5"))
 GPU_STALE_AFTER = float(os.environ.get("GPU_STALE_AFTER", "30"))
+
+# --- Dynamic num_ctx floor ------------------------------------------------ #
+# Clients that never ask for context get models loaded at their Modelfile
+# default window (often 32k or less), which silently truncates history and
+# breaks tool use. Every chat/generate routed through this front is therefore
+# pinned to at least NUM_CTX_MIN unless the caller set num_ctx itself, and the
+# window is dynamically fitted to what the chosen host can actually hold
+# (KV-cache geometry from /api/show + weight size from /api/tags).
+NUM_CTX_MIN = max(8192, int(os.environ.get("FLEET_MIN_NUM_CTX", "65536")))
+NUM_CTX_FLOOR = 4096
+# Upper bound on the pinned window. Every distinct window is a distinct runner (and
+# variant): clients asking 32k/64k/128k/256k for the same model made Ollama load the
+# model again at each size (glm at 128k = 61 GB, mostly CPU). A fleet-wide cap keeps
+# one resident runner per model. 0/unset = no cap.
+NUM_CTX_MAX = int(os.environ.get("FLEET_MAX_NUM_CTX", "0") or 0)
 # the model id the fleet advertises for the decision engine
 JEV_TAG = os.environ.get("JEV_OLLAMA_TAG", "openjev:latest")
 # every name an agent may use for the engine (all served by JEV_OLLAMA_MODEL)
@@ -92,6 +109,26 @@ DEFAULT_QUESTIONS = {
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailer"}
 
+# --- /api/tags snapshot ---------------------------------------------------- #
+# Real Ollama re-parses GGUF metadata for every model on this endpoint; on a
+# FUSE-backed model store that takes tens of seconds and health pollers can
+# pile hundreds of concurrent requests onto the daemon.  Serve a short-lived
+# last-known-good snapshot and bound each upstream attempt instead.
+_TAGS_CACHE = {"models": [], "ts": 0.0}
+_TAGS_TTL = max(1.0, float(os.environ.get("OLLAMA_TAGS_CACHE_TTL", "10")))
+_TAGS_TIMEOUT = max(1.0, float(os.environ.get("OLLAMA_TAGS_TIMEOUT", "6")))
+_TAGS_SEED_TIMEOUT = max(_TAGS_TIMEOUT, float(os.environ.get("OLLAMA_TAGS_SEED_TIMEOUT", "180")))
+_TAGS_LOCK = asyncio.Lock()
+_TAGS_SEED_FILE = Path(__file__).resolve().parent / "ollama_tags_cache.json"
+try:
+    if _TAGS_SEED_FILE.exists():
+        _seed_models = (json.loads(_TAGS_SEED_FILE.read_text()).get("models") or [])
+        if _seed_models:
+            _TAGS_CACHE["models"] = _seed_models
+            _TAGS_CACHE["ts"] = time.monotonic()  # serve seed before first refresh
+except Exception:
+    pass
+
 
 def _load_questions() -> dict:
     raw = os.environ.get("JEV_DEFAULT_QUESTIONS")
@@ -130,53 +167,535 @@ def _last_user_text(payload: dict) -> str:
     return ""
 
 
+# --- GPU lease ------------------------------------------------------------ #
+# A local GPU job (Hermes video bots -> ComfyUI) leases this host's GPU. The lease is
+# STRICT (user, 2026-11-01): while it is live, plain LLM traffic goes to peer hosts,
+# never to this host's Ollama; with no peer to take it the request gets a 503 so the
+# caller falls back to its next provider, and a peer's forwarded request is refused
+# rather than bounced back. Every take/renewal unloads local models again, so a
+# request that slipped in before the lease cannot keep its model in VRAM.
+COMFY_LOCAL = os.environ.get("COMFYUI_LOCAL_URL", "http://127.0.0.1:8188").rstrip("/")
+GPU_LEASE_FILE = Path(os.environ.get("GPU_LEASE_FILE", str(Path.home() / ".cache/openjev/gpu-lease.json")))
+GPU_LEASE_MAX_S = 3600
+
+
+def _read_lease() -> dict | None:
+    try:
+        lease = json.loads(GPU_LEASE_FILE.read_text())
+    except (OSError, ValueError):
+        return None
+    return lease if float(lease.get("until", 0)) > time.time() else None
+
+
+def _is_loopback(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    return host in {"127.0.0.1", "::1", "localhost"} or host == os.environ.get("FLEET_SELF_IP", "192.168.1.11")
+
+
+def _queue_key(target, hosts):
+    """The scheduler counts front URLs, including when this front uses raw local Ollama."""
+    if target == UPSTREAM:
+        return next((h["url"] for h in hosts if h.get("is_self")), target)
+    return target
+
+
+_PROXY_CAP: list[int] = []
+import contextvars
+_EXCLUDE_URLS: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar("fleet_exclude_urls", default=frozenset())
+HOP_HEADER = "x-fleet-hop"
+
+
+def _proxy_cap() -> int:
+    """How many proxied inferences this host may run at once.
+
+    JEV_PROXY_CONCURRENCY overrides (0 disables admission control). The default
+    follows the VRAM actually present, so a 16 GB laptop GPU stops accepting
+    four 30B requests at once while a 2x24 GB box still keeps four slots.
+    """
+    if _PROXY_CAP:
+        return _PROXY_CAP[0]
+    cap = -1
+    raw = (os.environ.get("JEV_PROXY_CONCURRENCY") or "").strip()
+    if raw:
+        try:
+            cap = max(0, int(raw))
+        except ValueError:
+            cap = -1
+    if cap < 0:
+        total_mb = 0
+        try:
+            import subprocess
+            out = subprocess.run(["nvidia-smi", "--query-gpu=memory.total",
+                                  "--format=csv,noheader,nounits"],
+                                 capture_output=True, text=True, timeout=5).stdout
+            total_mb = sum(int(x) for x in out.split() if x.strip().isdigit())
+        except Exception:
+            total_mb = 0
+        cap = 4 if total_mb >= 40000 else 3 if total_mb >= 20000 else 2
+    _PROXY_CAP.append(cap)
+    return cap
+
+
+def _target_cap(gpu, queue_target) -> int:
+    """Admission slots for one upstream: fleet_hosts.json "slots" wins, else the VRAM-based default."""
+    try:
+        v = int((gpu.host_cfg(queue_target) or {}).get("slots") or 0)
+        if v > 0:
+            return v
+    except Exception:
+        pass
+    return _proxy_cap()
+
+
+def _proxy_queue_wait(request: Request | None = None) -> float:
+    """Seconds a request may wait for a free slot before being shed (0 = no wait).
+
+    Honors an optional per-request header X-Client-Max-Wait (seconds).
+    Semantics: effective wait = min(header value, JEV_QUEUE_MAX_WAIT).
+    If header is absent, invalid, or negative, falls back to JEV_QUEUE_MAX_WAIT.
+    """
+    server_max = 20.0
+    try:
+        server_max = max(0.0, float(os.environ.get("JEV_QUEUE_MAX_WAIT", "20")))
+    except ValueError:
+        server_max = 20.0
+
+    if request is not None:
+        header_val = request.headers.get("X-Client-Max-Wait")
+        if header_val is not None:
+            try:
+                client_val = float(header_val)
+                return min(max(0.0, client_val), server_max)
+            except ValueError:
+                pass
+        # OpenAI-compatible /v1 callers (Hermes) have their own fallback chains: shed
+        # them fast so they fail over instead of sitting in our queue (2026-12-11).
+        try:
+            path = request.url.path
+        except Exception:
+            path = ""
+        if path.startswith("/v1/"):
+            try:
+                v1_wait = max(0.0, float(os.environ.get("JEV_V1_MAX_WAIT", "20")))
+            except ValueError:
+                v1_wait = 20.0
+            return min(v1_wait, server_max)
+    return server_max
+
+
+def _proxy_busy_retry_after() -> int:
+    """Retry-After seconds advertised when the proxy sheds due to full capacity."""
+    try:
+        val = int(os.environ.get("JEV_BUSY_RETRY_AFTER", str(int(_proxy_queue_wait()))))
+        return max(1, val)
+    except ValueError:
+        return 20
+
+
+def _proxy_lease_retry_after() -> int:
+    """Retry-After seconds advertised when the GPU is reserved for a render lease."""
+    try:
+        val = int(os.environ.get("JEV_LEASE_RETRY_AFTER", "60"))
+        return max(1, val)
+    except ValueError:
+        return 60
+
+
+def _proxy_read_timeout() -> float:
+    """Max seconds to wait for the next byte from an inference upstream.
+
+    The shared httpx client has a 600 s timeout; a wedged daemon must not hold
+    an admission slot for ten minutes. Applied to the proxied send() and to
+    each upstream read below. Render relay keeps the client's long timeout.
+    """
+    try:
+        return max(1.0, float(os.environ.get("JEV_PROXY_READ_TIMEOUT", "120")))
+    except ValueError:
+        return 120.0
+
+
+def _stream_idle_timeout() -> float:
+    """Max seconds between two chunks once the upstream has started streaming."""
+    return max(1.0, fleet_lb.setting("JEV_STREAM_IDLE_TIMEOUT"))
+
+
+async def _poll_client_disconnect(request: Request) -> None:
+    """Complete only when the client has gone away.
+
+    Racing this against the upstream read is what releases the slot when a
+    client aborts before the front has written a byte (Starlette then never
+    sees a send failure, so the async generator is never closed on its own).
+    """
+    while True:
+        try:
+            if await request.is_disconnected():
+                return
+        except Exception:
+            pass  # a broken receive channel must not stop us polling
+        await asyncio.sleep(0.25)
+
+
+def _warm_host(model, hosts, counts, affinity, now):
+    """Reuse a recently successful model on an idle healthy host before cold-loading elsewhere.
+
+    This short hint is never a pin: stale/offline, hot, or busy hosts fall back
+    to the existing fleet scheduler. Selection of physical hosts stays here.
+    """
+    hit = affinity.get(model) if model else None
+    if not hit:
+        return None
+    if now - hit["at"] > 60:
+        affinity.pop(model, None)
+        return None
+    host = next((h for h in hosts if h.get("url") == hit["url"]), None)
+    if not host or not host.get("online") or host.get("leased") or host.get("yielded"):
+        affinity.pop(model, None)
+        return None
+    # Never let the warm hint pin the strong self-host: once the local GPU
+    # served this model it would keep re-pinning itself for as long as traffic
+    # continues (each success refreshes the timestamp), defeating the
+    # weak-first directive. A peer that declares the model must get the job.
+    if host.get("is_self"):
+        for h in hosts:
+            if h.get("is_self") or not h.get("online") or h.get("leased") or h.get("yielded"):
+                continue
+            names = {(m.get("name") if isinstance(m, dict) else m) for m in (h.get("models") or [])}
+            if model in names or f"{model}:latest" in names:
+                return None
+    score = host.get("score") or {}
+    if score.get("gpu_count", 0) < 1 or score.get("max_temp", 0) >= 85:
+        return None
+    if counts.get(host["url"], 0):
+        return None
+    return host["url"]
+
+
+def _hosts_with_model(model, hosts) -> list[dict]:
+    """Filter hosts that have the requested model in their index.
+
+    Hosts with no model list (pull-mode) are included (assume they can pull);
+    push-mode hosts that don't declare the model are excluded.
+    """
+    if not model:
+        return hosts
+    return [h for h in hosts if not h.get("models") or any(
+        m.get("name") == model for m in h.get("models", [])
+    )]
+
+
+def _remember_model(affinity, model, url, now):
+    if not model:
+        return
+    affinity[model] = {"url": url, "at": now}
+    while len(affinity) > 128:
+        affinity.pop(min(affinity, key=lambda k: affinity[k]["at"]))
+
+
 def _build_app() -> FastAPI:
     # import the proven engine (it reads OLLAMA_URL, so point it at the upstream)
     os.environ.setdefault("OLLAMA_URL", UPSTREAM)
     from ollama_jev import build_prompt, ollama_first_token, score_question  # type: ignore
 
     app = FastAPI(title="OpenJev-behind-Ollama", version="0.1.0")
-    state: dict = {}
-    from event_log import EventLog
-    events = EventLog()
+    state: dict = {"model_affinity": {}}
+    from event_log import EventLog, DB_PATH
+    staging = os.environ.get("FLEET_STAGING") == "1"
+    staging_db = os.environ.get("FLEET_STAGING_EVENT_DB", "/tmp/openjev-staging-events.db")
+    if staging and os.path.realpath(staging_db) == os.path.realpath(DB_PATH):
+        raise ValueError("Staging event database must differ from production")
+    events = EventLog(staging_db) if staging else EventLog()
+    from fleet_store import FleetStore
+    from staging_source import StagingSource
+    store = FleetStore(events.db_path)
+    source = StagingSource(store) if staging else None
+    from fleet_scheduler import HostScheduler
+    scheduler = HostScheduler(int(os.environ.get("FLEET_TEST_CONCURRENCY", "4")))
+    # per (model, host) success rate / TTFT / tok-s (model_stats.py); fed by the events the front logs,
+    # rebuilt from the events DB at start so scores survive restarts
+    import model_stats as _ms
+
+    def _canon_url(u):
+        u = (u or "").rstrip("/")
+        if u in ("", "local", UPSTREAM):
+            g = state.get("gpu")
+            me = next((h["url"] for h in (g.snapshot() if g else []) if h.get("is_self")), None)
+            return (me or UPSTREAM).rstrip("/")
+        return u
+
+    mstats = _ms.ModelStats(canon_url=_canon_url)
+    _orig_log = events.log
+
+    def _log_and_track(kind, **fields):
+        event_id = _orig_log(kind, **fields)
+        if kind == 'test':
+            try:
+                trace = json.loads(fields.get('why') or '{}')
+            except (ValueError, TypeError):
+                trace = {}
+            if not isinstance(trace, dict) or 'selected' not in trace:
+                host = _dash_name_of()(fields.get('chosen_upstream'))
+                d = next((d for d in store.devices() if d.get('host_label') == host), {})
+                p = {'device': d.get('id'), 'model': fields.get('model'), 'prompt': fields.get('prompt') or '', 'gpu': d.get('gpus')}
+                out = device_tests.result(p)
+                out.update(ok=fields.get('status') == 200, response=fields.get('reply'), elapsed_ms=fields.get('duration_ms'))
+                if not out['ok']:
+                    out['error'] = {'code': 'controller_unreachable', 'message': str(fields.get('why') or 'Legacy diagnostic failed')}
+                out['source_event_id'] = event_id
+                store.save_test(p, out)
+        try:
+            mstats.observe_event(kind, fields)
+        except Exception:
+            pass
+        return event_id
+    events.log = _log_and_track
+    state["mstats"] = mstats
+    state["caps"] = _ms.CapabilityCache()
 
     @app.on_event("startup")
     async def _up():
         state["client"] = httpx.AsyncClient(timeout=httpx.Timeout(600.0))
         state["sem"] = asyncio.Semaphore(int(os.environ.get("JEV_OLLAMA_CONCURRENCY", "4")))
-        if ENABLE_GPU_ROUTE:
+        if ENABLE_GPU_ROUTE and not staging:
             state["gpu"] = FleetMonitor(FLEET_HOSTS_FILE, self_name=FLEET_SELF_NAME,
-                                         poll_interval=GPU_POLL_INTERVAL, stale_after=GPU_STALE_AFTER)
+                                         poll_interval=GPU_POLL_INTERVAL, stale_after=GPU_STALE_AFTER,
+                                         upstream_url=UPSTREAM)
+            state["gpu"].persist_sample = lambda: store.inventory(device_tests.inventory(state["gpu"].snapshot(), {}, {}))
             await state["gpu"].start(state["client"])
+            _start_yield_watcher()
+            gpu = state["gpu"]
+
+            def _health_changed(h, old, why):
+                events.log("health", chosen_upstream=h.url,
+                           why=f"{h.name or h.url}: {old} -> {h.state} ({why})")
+
+            health = fleet_lb.HealthRegistry(on_change=_health_changed)
+            queue = fleet_lb.AdmissionQueue(gpu.inflight_counts, lambda u: _target_cap(gpu, u),
+                                            gpu.begin_request, gpu.end_request)
+            gpu.health = health
+            gpu.model_factor = mstats.factor
+            try:
+                _n = mstats.load_from_db(events.db_path)
+                events.log("health", chosen_upstream="model_stats", why=f"model stats rebuilt from {_n} logged requests")
+            except Exception:
+                pass
+            gpu.on_release = queue.dispatch
+            state["health"], state["queue"] = health, queue
+
+            def _probe_targets():
+                out = []
+                hosts = gpu.hosts.load()
+                for h in hosts:
+                    key = (h.get("url") or "").rstrip("/")
+                    if key:
+                        out.append((key, UPSTREAM if gpu._is_self(h) else key, h.get("name") or key))
+                _prune_removed_hosts(hosts, {k for k, _, _ in out})
+                return out
+
+            def _prune_removed_hosts(hosts, urls):
+                # Hosts dropped from fleet_hosts.json (e.g. vulcan split into vulcan-g0/g1) or a
+                # tunnel host whose site went away: forget their breaker entry and monitor state,
+                # otherwise they stay HALF-OPEN/offline forever and mark the fleet degraded.
+                # Runs with the probe loop (every FLEET_PROBE_INTERVAL_S), so a hot reload of the
+                # hosts file is picked up without a restart.
+                try:
+                    for stale in [u for u in list(health.hosts) if u not in urls]:
+                        health.hosts.pop(stale, None)
+                    names = {h.get("name") for h in hosts}
+                    for stale in [n for n in list(gpu.state) if n not in names]:
+                        gpu.state.pop(stale, None)
+                except Exception:
+                    pass
+
+            await health.probe_once(state["client"], _probe_targets())
+            health.start(state["client"], _probe_targets)
+            queue.start()
         else:
             state["gpu"] = None
 
     @app.on_event("shutdown")
     async def _down():
+        # Executor threads (nvidia-smi, yield ticks) and stuck streams used to keep the
+        # process alive after SIGTERM until systemd's 90 s SIGKILL, with the port closed.
+        import threading
+        hard = float(os.environ.get("JEV_SHUTDOWN_HARD_S", "10"))
+        killer = threading.Timer(hard, lambda: os._exit(0))
+        killer.daemon = True
+        killer.start()
+        yt = state.get("yield_task")
+        if yt is not None:
+            yt.cancel()  # the user-yield watcher must never delay shutdown
         if state.get("gpu"):
             await state["gpu"].stop()
+        if state.get("health"):
+            await state["health"].stop()
+        if state.get("queue"):
+            await state["queue"].stop()
+        for batch_id in list(batches.tasks):
+            await batches.stop(batch_id)
         await state["client"].aclose()
+        if state.get('inventory_recorder'):
+            state['inventory_recorder'].cancel()
+            await asyncio.gather(state['inventory_recorder'], return_exceptions=True)
+        store.close()
         events.close()
 
-    def _pick_upstream() -> str:
+    # ------------------------------------------------------------ yield to the human user
+    def _self_yield_cfg() -> dict | None:
+        gpu = state.get("gpu")
+        if gpu is None:
+            return None
+        for h in gpu.hosts.load():
+            try:
+                if gpu._is_self(h):
+                    return h.get("user_yield") or {}
+            except Exception:
+                continue
+        return {}
+
+    def _yield_status() -> dict:
+        w = state.get("yield")
+        return w.status() if w else {"yielded": False, "yield_until": None, "yield_reason": None,
+                                     "user_yield_enabled": False}
+
+    async def _unload_local_models(why: str) -> None:
+        """keep_alive 0 for everything resident: in-flight requests finish first (Ollama defers the unload)."""
+        try:
+            r = await state["client"].get(f"{UPSTREAM}/api/ps", timeout=5)
+            names = [m.get("name") for m in (r.json().get("models") or []) if m.get("name")]
+        except Exception:
+            names = []
+        for n in names:
+            try:
+                await state["client"].post(f"{UPSTREAM}/api/generate", json={"model": n, "keep_alive": 0}, timeout=15)
+            except Exception:
+                pass
+        events.log("routing", chosen_upstream="yield", why=f"unloaded {len(names)} model(s) to free VRAM for the user ({why})")
+
+    def _start_yield_watcher():
+        from user_gpu import YieldState
+        cfg = _self_yield_cfg()
+        if cfg is None or cfg.get("enabled") is False:
+            return
+        w = YieldState(cfg)
+        state["yield"] = w
+        state["gpu"].local_yield_fn = _yield_status
+
+        async def loop():
+            while True:
+                try:
+                    cfg_now = _self_yield_cfg() or {}
+                    w.cfg = {**w.cfg, **cfg_now}  # hot-reload thresholds from fleet_hosts.json
+                    ev = await asyncio.to_thread(w.tick)
+                    if ev in ("yield", "extend"):
+                        events.log("routing", chosen_upstream="yield",
+                                   why=f"{ev}: host yielded for {w.cfg['minutes']} min - {w.reason}")
+                        print(f"[yield] {ev}: {w.reason}", flush=True)
+                        await _unload_local_models(w.reason)
+                    elif ev == "resume":
+                        events.log("routing", chosen_upstream="yield", why="resume: user GPU use ended, host back in the fleet")
+                        print("[yield] resume", flush=True)
+                    # optional hard stop: abort local in-flight requests N s after the host yields
+                    ab = w.cfg.get("inflight_abort_s")
+                    if ab is not None and w.yielded and w.yield_started and time.time() - w.yield_started >= float(ab):
+                        live = list(state.get("local_resps", ()))
+                        if live:
+                            for r in live:
+                                asyncio.ensure_future(r.aclose())
+                            events.log("routing", chosen_upstream="yield",
+                                       why=f"aborted {len(live)} in-flight local request(s) {ab}s after the host yielded ({w.reason})")
+                            await _unload_local_models(w.reason)
+                except Exception as exc:  # never let the watcher die
+                    print(f"[yield] watcher error: {exc}", flush=True)
+                _fast = w.yielded and w.cfg.get("inflight_abort_s") is not None
+                await asyncio.sleep(1 if _fast else 5)
+        state["yield_task"] = asyncio.ensure_future(loop())
+    def _loaded_pick(model, snap, excl):
+        """A healthy host with a free slot that already has `model` resident.
+
+        Peers before this host (weak-first), then the lowest load ratio.
+        None when no such host exists, so the normal scheduler decides.
+        """
+        health, gpu = state.get("health"), state.get("gpu")
+        if health is None or gpu is None or not model:
+            return None
+        loaded = health.loaded_on(model)
+        if not loaded:
+            return None
+        no_route = {h.get("name") for h in gpu.hosts.load() if h.get("route") is False}
+        counts = gpu.inflight_counts()
+        best = None
+        for h in snap:
+            url = (h.get("url") or "").rstrip("/")
+            if (url not in loaded or url in excl or not h.get("online") or h.get("leased")
+                    or h.get("yielded") or h.get("name") in no_route or not h.get("score")):
+                continue
+            cap = _target_cap(gpu, url)
+            used = counts.get(url, 0)
+            if cap > 0 and used >= cap:
+                continue
+            key = (1 if h.get("is_self") else 0, used / cap if cap > 0 else 0.0)
+            if best is None or key < best[0]:
+                best = (key, h["url"])
+        return best[1] if best else None
+
+    def _pick_upstream(model=None, expect_tokens=None) -> str:
         """Which host's front should answer the next plain request.
 
         Returns UPSTREAM (this host's raw Ollama, :11435) for local, or the
         best peer FRONT url (:11434) for a remote host — the peer's own
         front then recurses this same decision on its end, so routing never
-        needs this host to know the peer's raw-Ollama port."""
+        needs this host to know the peer's raw-Ollama port.
+
+        If a model is specified and some hosts declare they have it, prefers
+        hosts that actually carry the model (model-aware routing).
+        """
         t0 = time.monotonic()
         gpu = state.get("gpu")
         if gpu is None:
             events.log("routing", chosen_upstream="local",
                        why="gpu routing disabled (ENABLE_GPU_ROUTE=0)")
             return UPSTREAM
-        best_url = gpu.pick_host()
         snap = gpu.snapshot()
+        lease = _read_lease()
+        if lease:  # this GPU is rendering: route around it
+            snap = [h for h in snap if not h.get("is_self")]
+
+        # Model-aware routing + smart selection: pick the host that will FINISH
+        # the job quickest (history-measured speed, GPU capability, current
+        # utilization, link speed over the trailing hour, cold-load cost) —
+        # NOT automatically the strongest GPU. pick_host(model=...) does the
+        # fit/speed estimate; _warm_host can still pin a recently-used host.
+        snap_for_model = _hosts_with_model(model, snap)
+        warm_url = _warm_host(model, snap_for_model, gpu.inflight_counts(), state["model_affinity"], time.monotonic())
+        excl = set(_EXCLUDE_URLS.get())
+        health = state.get("health")
+        if health is not None:
+            excl |= health.down_urls()
+        # a host with user activity is never a candidate: no warm/loaded/pick path may select it
+        excl |= {(h.get("url") or "").rstrip("/") for h in snap if h.get("yielded")}
+        # demote hosts that keep failing THIS model (one recovery probe per interval); yielded and
+        # circuit-open hosts stay excluded regardless, this only ever removes more hosts
+        _viable = [h["url"].rstrip("/") for h in snap_for_model
+                   if h.get("online") and not h.get("yielded") and h["url"].rstrip("/") not in excl]
+        excl |= mstats.excluded_for(model, _viable)
+        if warm_url and warm_url.rstrip("/") in excl:
+            warm_url = None
+        loaded_url = None if warm_url else _loaded_pick(model, snap, excl)
+        if loaded_url:
+            events.log("routing", chosen_upstream=loaded_url, model=model,
+                       why="model already loaded there (/api/ps) with a free slot")
+        best_url = warm_url or loaded_url or gpu.pick_host(
+            exclude_self=bool(lease), model=model, exclude_urls=excl or None,
+            expect_tokens=(float(expect_tokens)
+                           if isinstance(expect_tokens, (int, float)) and expect_tokens > 0
+                           else 250.0))
+        # Note only reflects THIS request when pick_host actually ran (no warm pin).
+        weak_note = "" if warm_url else ((getattr(gpu, "_last_note", "") or "") if gpu is not None else "")
         scores = {h["name"]: h.get("score") for h in snap if h.get("score")}
         if best_url is None:
-            events.log("routing", chosen_upstream="local", scores=scores,
-                       why="no valid candidates (all stale/offline) — failing soft to local")
+            events.log("routing", chosen_upstream="local", scores=scores, model=model,
+                       why=("gpu leased by " + str(lease.get("holder")) + " but no peer online — failing soft to local") if lease
+                       else "no valid candidates (all stale/offline) — failing soft to local")
             return UPSTREAM
         # If the winning host is this machine, use the local raw upstream
         # directly rather than looping back through our own front.
@@ -185,8 +704,10 @@ def _build_app() -> FastAPI:
                 why = (f"local wins: capacity {h['score']['capacity']} pts "
                        f"(free {h['score']['free_mb']/1024:.1f}GB, util {h['score']['avg_util']}%, "
                        f"max {h['score']['max_temp']}°C) — {h['score'].get('gpu_count', 0)} GPU(s)")
-                events.log("routing", chosen_upstream="local", why=why,
-                           route_latency_ms=round((time.monotonic() - t0) * 1000, 1), scores=scores)
+                events.log("routing", chosen_upstream="local",
+                           why=why + (("; " + weak_note) if weak_note else "")
+                           + ("; reusing recently completed model" if warm_url else ""),
+                           model=model, route_latency_ms=round((time.monotonic() - t0) * 1000, 1), scores=scores)
                 return UPSTREAM
         winner = next((h for h in snap if h["url"] == best_url), {})
         ws = winner.get("score") or {}
@@ -194,8 +715,10 @@ def _build_app() -> FastAPI:
         why = (f"remote wins: {winner.get('name', best_url)} capacity {ws.get('capacity')} pts "
                f"(free {ws.get('free_mb', 0)/1024:.1f}GB, util {ws.get('avg_util')}%, "
                f"max {ws.get('max_temp')}°C) vs local {ls.get('capacity', 'n/a')} pts")
-        events.log("routing", chosen_upstream=best_url, why=why,
-                   route_latency_ms=round((time.monotonic() - t0) * 1000, 1), scores=scores)
+        events.log("routing", chosen_upstream=best_url,
+                   why=why + (("; " + weak_note) if weak_note else "")
+                   + ("; reusing recently completed model" if warm_url else ""),
+                   model=model, route_latency_ms=round((time.monotonic() - t0) * 1000, 1), scores=scores)
         return best_url
 
     async def _run_engine(payload: dict) -> dict:
@@ -315,12 +838,24 @@ def _build_app() -> FastAPI:
     # ------------------------- model discovery ------------------------- #
     @app.get("/api/tags")
     async def tags():
-        try:
-            r = await state["client"].get(f"{UPSTREAM}/api/tags")
-            data = r.json()
-        except Exception:
-            data = {"models": []}
-        models = data.get("models") or []
+        # Keep a snapshot so a slow/500ing upstream cannot stall health checks.
+        now = time.monotonic()
+        if now - _TAGS_CACHE["ts"] >= _TAGS_TTL:
+            async with _TAGS_LOCK:
+                if time.monotonic() - _TAGS_CACHE["ts"] >= _TAGS_TTL:
+                    timeout = _TAGS_TIMEOUT if _TAGS_CACHE["models"] else _TAGS_SEED_TIMEOUT
+                    try:
+                        r = await state["client"].get(
+                            f"{UPSTREAM}/api/tags", timeout=timeout)
+                        r.raise_for_status()
+                        fresh = (r.json() or {}).get("models") or []
+                        if fresh:
+                            _TAGS_CACHE["models"] = fresh
+                    except Exception:
+                        pass  # keep the last-known-good snapshot
+                    _TAGS_CACHE["ts"] = time.monotonic()
+        data = {"models": list(_TAGS_CACHE["models"])}
+        models = data["models"]
         if not any((m.get("name") or m.get("model")) == STRATA_TAG for m in models):
             models.append({
                 "name": STRATA_TAG,
@@ -431,6 +966,18 @@ def _build_app() -> FastAPI:
             return _chat_reply(answers, JEV_TAG, bool(payload.get("stream")), openai=False)
         return await _proxy(request)
 
+    @app.post("/gpu/diagnostic/generate")
+    async def pinned_diagnostic(request: Request):
+        import hmac
+        token = os.environ.get("FLEET_DIAGNOSTIC_TOKEN", "")
+        supplied = request.headers.get("x-fleet-diagnostic-token", "")
+        if not token or not hmac.compare_digest(token, supplied):
+            return JSONResponse({"error": "unauthorized diagnostic"}, status_code=403)
+        payload = await request.json()
+        request.state.pinned_diagnostic = True
+        request.state.manual_diagnostic = payload.get("manual") is True
+        return await _proxy_once(request)
+
     @app.post("/api/generate")
     async def api_generate(request: Request):
         payload = await request.json()
@@ -492,24 +1039,160 @@ def _build_app() -> FastAPI:
             return FileResponse(path, media_type="image/svg+xml")
         return Response(status_code=404)
 
+    ICON_NAMES = {"favicon.ico", "favicon-16.png", "favicon-32.png", "apple-touch-icon.png", "icon-192.png", "icon-512.png", "maskable-512.png", "icon.svg", "icon-small.svg", "maskable.svg", "apple-touch-icon.svg", "manifest.webmanifest", "head-links.html"}
+
+    @app.get("/icons/{name}", include_in_schema=False)
+    async def icon_asset(name: str):
+        if name not in ICON_NAMES:
+            return Response(status_code=404)
+        path = Path(__file__).resolve().parent / "icons" / name
+        types = {".ico": "image/x-icon", ".png": "image/png", ".svg": "image/svg+xml", ".webmanifest": "application/manifest+json", ".html": "text/html"}
+        return FileResponse(path, media_type=types[path.suffix]) if path.is_file() else Response(status_code=404)
+
+    @app.get("/manifest.webmanifest", include_in_schema=False)
+    async def icon_manifest():
+        return await icon_asset("manifest.webmanifest")
+
+    def _fleet_view() -> dict:
+        gpu, health, queue = state.get("gpu"), state.get("health"), state.get("queue")
+        base = {"upstream": UPSTREAM, "jev_tag": JEV_TAG, "routing_policy": "fair-priority-queue-v2"}
+        if gpu is None or health is None or queue is None:
+            return {**base, "status": "ok", "routing": "disabled (local only)", "hosts": [], "queue": None}
+        counts = gpu.inflight_counts()
+        cfg = {(h.get("url") or "").rstrip("/"): h for h in gpu.hosts.load()}
+        hosts = []
+        for row in health.snapshot():
+            c = cfg.get(row["url"], {})
+            row.update(inflight=counts.get(row["url"], 0), slots=_target_cap(gpu, row["url"]),
+                       queued=queue.depth(row["url"]), route=c.get("route", True) is not False,
+                       secondary=bool(c.get("secondary")))
+            hosts.append(row)
+        up = [h for h in hosts if h["state"] != "down"]
+        status = "ok" if len(up) == len(hosts) else ("degraded" if up else "down")
+        return {**base, "status": status, "hosts_up": len(up), "hosts_total": len(hosts),
+                "hosts": hosts, "queue": queue.snapshot()}
+
     @app.get("/health")
     async def health():
-        return {"status": "ok", "upstream": UPSTREAM, "jev_tag": JEV_TAG}
+        view = _fleet_view()
+        q = view.get("queue") or {}
+        body = {k: view[k] for k in ("status", "upstream", "jev_tag", "routing_policy")}
+        body.update(hosts={h["name"] or h["url"]: {"state": h["state"], "inflight": h["inflight"],
+                                                   "slots": h["slots"], "queued": h["queued"]}
+                           for h in view.get("hosts") or []},
+                    queue_depth=q.get("depth", 0))
+        return JSONResponse(body, status_code=503 if view["status"] == "down" else 200)
+
+    @app.get("/status")
+    async def fleet_status():
+        view = _fleet_view()
+        view["config"] = {**fleet_lb.effective_settings(),
+                          "JEV_QUEUE_MAX_WAIT": _proxy_queue_wait(),
+                          "JEV_V1_MAX_WAIT": os.environ.get("JEV_V1_MAX_WAIT", "20"),
+                          "JEV_BUSY_RETRY_AFTER": _proxy_busy_retry_after(),
+                          "JEV_PROXY_READ_TIMEOUT (first byte)": _proxy_read_timeout(),
+                          "FLEET_MAX_REQ_SECONDS": float(os.environ.get("FLEET_MAX_REQ_SECONDS", "120"))}
+        return view
+
+    @app.get("/metrics")
+    async def fleet_metrics():
+        return await fleet_status()
+
+    @app.get("/gpu/stats/models")
+    async def gpu_stats_models(model: str = "", host: str = ""):
+        """Per model x host routing stats: time-decayed success rate (2 h half-life, 24 h window), counts,
+        demotion state and next recovery probe, TTFT / tok-s medians. Read-only, in-memory (rebuilt from
+        the events DB at start)."""
+        g = state.get("gpu")
+        _snap = g.snapshot() if g else []
+        _names = {h["url"].rstrip("/"): h["name"] for h in _snap if h.get("url")}
+        _me = next((h["name"] for h in _snap if h.get("is_self")), "local")
+        out = mstats.snapshot(lambda u: _names.get((u or "").rstrip("/"), _me if u in ("", "local", UPSTREAM) else u))
+        if model:
+            mk = _ms._model_key(model)
+            out["pairs"] = [r for r in out["pairs"] if r["model"] == mk]
+        if host:
+            out["pairs"] = [r for r in out["pairs"] if host in (r["host"], r["url"])]
+        return out
 
     @app.get("/gpu/status")
     async def gpu_status():
         """Raw local GPU snapshot — what a peer front polls to route traffic here."""
         gpus = await read_local_gpus()
-        return {"host": socket.gethostname(), "gpus": gpus}
+        models = None
+        try:
+            tags = (await state["client"].get(f"{UPSTREAM}/api/tags")).json()
+            models = [{"name": m.get("name"), "size": m.get("size"), "digest": m.get("digest")}
+                      for m in (tags.get("models") or []) if m.get("name")]
+        except Exception:
+            models = None  # local Ollama down: routing treats us as declarable-any
+        return {"host": socket.gethostname(), "gpus": gpus, "leased": bool(_read_lease()),
+                "models": models, **_yield_status()}
+
+    @app.get("/gpu/lease")
+    async def gpu_lease_get():
+        return {"lease": _read_lease()}
+
+    @app.post("/gpu/lease")
+    async def gpu_lease_take(req: Request):
+        """Take or renew the local GPU lease: {holder, seconds}. Loopback only. Unloads local models."""
+        if not _is_loopback(req):
+            return JSONResponse({"ok": False, "error": "lease is local-only"}, status_code=403)
+        body = await req.json()
+        holder = str(body.get("holder") or "").strip()
+        seconds = min(max(int(body.get("seconds") or 600), 30), GPU_LEASE_MAX_S)
+        cur = _read_lease()
+        if not holder:
+            return JSONResponse({"ok": False, "error": "holder required"}, status_code=400)
+        if cur and cur.get("holder") != holder:
+            return JSONResponse({"ok": False, "error": "gpu leased", "lease": cur}, status_code=409)
+        lease = {"holder": holder, "until": time.time() + seconds, "since": (cur or {}).get("since", time.time())}
+        GPU_LEASE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = GPU_LEASE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(lease))
+        tmp.replace(GPU_LEASE_FILE)
+        unloaded = []
+        try:  # every take AND renewal: evict whatever local Ollama holds
+            ps = (await state["client"].get(f"{UPSTREAM}/api/ps")).json().get("models") or []
+            for m in ps:
+                await state["client"].post(f"{UPSTREAM}/api/generate", json={"model": m["name"], "keep_alive": 0})
+                unloaded.append(m["name"])
+        except (httpx.HTTPError, ValueError) as e:
+            events.log("gpu_lease", detail=f"unload failed: {e}")
+        if not cur or unloaded:
+            events.log("gpu_lease", detail=f"{holder} {'took' if not cur else 'renewed'} the GPU for {seconds}s; unloaded {unloaded}")
+        return {"ok": True, "lease": lease, "unloaded": unloaded}
+
+    @app.delete("/gpu/lease")
+    async def gpu_lease_release(req: Request, holder: str = ""):
+        if not _is_loopback(req):
+            return JSONResponse({"ok": False, "error": "lease is local-only"}, status_code=403)
+        cur = _read_lease()
+        if cur and cur.get("holder") != holder:
+            return JSONResponse({"ok": False, "error": "held by another job", "lease": cur}, status_code=409)
+        GPU_LEASE_FILE.unlink(missing_ok=True)
+        if cur:
+            events.log("gpu_lease", detail=f"{holder} released the GPU")
+        return {"ok": True}
+
+    @app.get("/gpu/tasks")
+    async def gpu_tasks():
+        """Delegated background tasks registry (agents write agent_tasks.json)."""
+        path = Path(__file__).resolve().parent / "fleet" / "agent_tasks.json"
+        try:
+            return json.loads(path.read_text())
+        except Exception:
+            return {"tasks": []}
 
     @app.post("/gpu/ingest")
     async def gpu_ingest(req: Request):
-        """Push-mode ingestion: a remote agent POSTs {host_name, gpus, token}.
+        """Push-mode ingestion: a remote agent POSTs {host_name, gpus, token, models}.
 
         Used by out-of-LAN fleet members that the hub cannot poll. Sample is
         fed into the same FleetMonitor state as polled hosts, so routing,
         history and the dashboard need no changes. Token auth: the registry
-        entry's `token` field (hft-...) must match.
+        entry's `token` field (hft-...) must match. models is optional—if
+        provided, it replaces the polled /api/tags list for that host.
         """
         gpu = state.get("gpu")
         try:
@@ -519,6 +1202,7 @@ def _build_app() -> FastAPI:
         name = (body.get("host_name") or "").strip()
         token = (body.get("token") or "").strip()
         gpus = body.get("gpus")
+        models = body.get("models")  # optional: list of {name, size, details, ...}
         if not name or not isinstance(gpus, list):
             return JSONResponse({"ok": False, "error": "host_name and gpus[] required"}, status_code=400)
         if not gpu:
@@ -529,9 +1213,36 @@ def _build_app() -> FastAPI:
         expected = (reg.get("token") or "").strip()
         if not expected or token != expected:
             return JSONResponse({"ok": False, "error": "invalid token"}, status_code=401)
-        ok = gpu.ingest_sample(name, gpus)
+        ok = gpu.ingest_sample(name, gpus, models,
+                               telemetry={k: body.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb")},
+                               yielded={"yielded": body.get("yielded"), "yield_until": body.get("yield_until"),
+                                        "yield_reason": body.get("yield_reason")} if "yielded" in body else None)
         if ok:
-            events.log("gpu_ingest", detail=f"{name} pushed {len(gpus)} gpu(s)")
+            # Push-mode hosts report every few seconds; logging each heartbeat
+            # would flood the event log (and the dashboard's events pane) with
+            # payload-free rows. One audit line per host per 5 minutes is enough.
+            last = _ingest_logged.get(name, 0.0)
+            if time.time() - last >= 300.0:
+                _ingest_logged[name] = time.time()
+                events.log("gpu_ingest", detail=f"{name} pushed {len(gpus)} gpu(s)" + (f" + {len(models)} model(s)" if models else ""))
+            if not body.get("relayed"):
+                # Relay this push to every OTHER front in the registry so the
+                # whole fleet (not just this hub) routes with live push-host
+                # data. Marked `relayed` so peers never re-relay (no loops).
+                async def _relay_push():
+                    for reg in gpu.hosts.load():
+                        if reg.get("name") == name or gpu._is_self(reg):
+                            continue
+                        u = (reg.get("url") or "").rstrip("/")
+                        if not u:
+                            continue
+                        try:
+                            await asyncio.wait_for(
+                                state["client"].post(f"{u}/gpu/ingest", json={**body, "relayed": 1}),
+                                timeout=4.0)
+                        except Exception:
+                            pass  # relay is best-effort; sender already served
+                asyncio.create_task(_relay_push())
         return JSONResponse({"ok": ok, "next_s": GPU_POLL_INTERVAL if ok else None},
                             status_code=(200 if ok else 400))
 
@@ -563,17 +1274,217 @@ def _build_app() -> FastAPI:
         gpu = state.get("gpu")
         if gpu is None:
             return {"window_s": 600, "series": {}}
-        return gpu.history_snapshot()
+        return store.history()
 
     @app.get("/gpu/dashboard")
     async def gpu_dashboard():
         """Live HTML page: every fleet host, online/offline, GPUs, utilization."""
         return HTMLResponse(DASHBOARD_HTML)
 
+    # ------------------------------------------------------------ dashboard data (read-only)
+    from dashboard_api import DashboardData, perf_summary
+    dash = DashboardData(events.db_path)
+
+    @app.get("/gpu", include_in_schema=False)
+    async def gpu_page():
+        return HTMLResponse(DASHBOARD_HTML)
+
+    def _dash_name_of():
+        gpu = state.get("gpu")
+        snap = gpu.snapshot() if gpu else []
+        names = {(h.get("url") or "").rstrip("/"): h.get("name") for h in (gpu.hosts.load() if gpu else [])
+                 if h.get("url") and h.get("name")}
+        names.update({h["url"]: h["name"] for h in snap if h.get("url")})
+        self_name = next((h["name"] for h in snap if h.get("is_self")), "local")
+
+        def name_of(u):
+            u = (u or "").rstrip("/")
+            if not u or u == "local" or u == UPSTREAM:
+                return self_name
+            return names.get(u, u)
+        return name_of
+
+    async def _dash_hosts(view: dict) -> list:
+        gpu = state.get("gpu")
+        snap = {h["url"]: h for h in (gpu.snapshot() if gpu else [])}
+        cfg = {(h.get("url") or "").rstrip("/"): h for h in (gpu.hosts.load() if gpu else [])}
+        targets = [(u, UPSTREAM if (snap.get(u) or {}).get("is_self") else u) for u in cfg if u]
+        ps = await dash.loaded_models(state["client"], targets) if targets else {}
+        qby = ((view.get("queue") or {}).get("by_host") or {})
+        hosts = []
+        for row in view.get("hosts") or []:
+            u = row["url"]
+            s = snap.get(u, {})
+            c = cfg.get(u, {})
+            hosts.append({**row, **{k: s.get(k) for k in ("mode", "is_self", "online", "last_seen_s_ago",
+                                                          "gpus", "score", "leased", "yielded", "cpu_pct", "ram_used_mb", "ram_total_mb",
+                                                          "yield_until", "yield_reason")},
+                          "models_count": len(s.get("models") or []),
+                          "model_names": sorted({m.get("name") for m in (s.get("models") or [])
+                                                 if isinstance(m, dict) and m.get("name")}),
+                          "max_model_gb": c.get("max_model_gb"),
+                          "dynamic": bool(c.get("dynamic")), "tunnel": bool(c.get("tunnel")),
+                          "gpu_index": c.get("gpu_index"), "machine": c.get("machine"),
+                          "queue": qby.get(u) or {"depth": 0, "by_priority": {}, "oldest_wait_s": 0.0},
+                          "loaded": ps.get(u),
+                          "perf": perf_summary(gpu.perf, u) if gpu else {}})
+        return hosts
+
+    @app.get("/gpu/overview")
+    async def gpu_overview():
+        """One read-only payload for the dashboard: hosts (state, GPUs, loaded models, slots,
+        queue by priority, TTFT/tok-s), fleet queue counters and cached 15 min / 24 h stats.
+        Never calls pick_host() (that would move routing stickiness)."""
+        view = _fleet_view()
+        stats_task = asyncio.ensure_future(asyncio.to_thread(dash.stats, _dash_name_of()))
+        hosts = await _dash_hosts(view)
+        try:
+            stats = await asyncio.wait_for(stats_task, timeout=8)
+        except Exception as exc:
+            stats = {"error": type(exc).__name__}
+        q = view.get("queue") or {}
+        queue = {k: q.get(k) for k in ("depth", "counters", "wait_s_last_500", "limits")}
+        queue["clients_waiting"] = len(q.get("clients_waiting") or [])
+        return {"ts": time.time(), "status": view.get("status"), "hosts_up": view.get("hosts_up"),
+                "hosts_total": view.get("hosts_total"), "routing_policy": view.get("routing_policy"),
+                "hosts": hosts, "queue": queue, "stats": stats}
+
+    @app.get("/gpu/nodes")
+    async def gpu_nodes():
+        """Every server connected to the fleet: home GPU hosts (router view), site controllers from the
+        hub registry (FLEET_ROLE=hub) and the PCs behind each site (tunnel state frames). Read-only, no tokens."""
+        from dashboard_api import build_nodes
+        hosts = await _dash_hosts(_fleet_view())
+        return build_nodes(hosts, getattr(app.state, "fleet", None), getattr(app.state, "tunnels", None))
+
+    import device_tests
+    import device_history
+
+    async def device_inventory():
+        if staging:
+            data = await source.inventory(state["client"])
+            last_tested = store.last_tested()
+            for device in data["devices"]:
+                device["last_tested_at"] = last_tested.get(device["id"])
+            store.inventory(data)
+            return data
+        gpu = state.get("gpu")
+        hosts = gpu.snapshot() if gpu else []
+        cfg = {h["name"]: h for h in (gpu.hosts.load() if gpu else [])}
+        for h in hosts:
+            h["machine"] = cfg.get(h["name"], {}).get("machine")
+            sample = gpu.state.get(h["name"], {})
+            h["heartbeat_at"] = sample.get("ts")
+            activity = (_yield_status() if h.get("is_self") else sample).get("user_active")
+            h["user_active"] = activity if isinstance(activity, bool) else h.get("yielded")
+        known = {h["name"] for h in hosts}
+        hosts += [{"name": h["name"], "url": h.get("url")} for h in (gpu.hosts.load() if gpu else []) if h["name"] not in known]
+        nodes = await gpu_nodes()
+        sessions = getattr(getattr(app.state, "tunnels", None), "sessions", {})
+        activity = {h["name"]: h.get("inflight") for h in nodes.get("home", [])}
+        hosts = [{**h, "inflight": activity.get(h["name"])} for h in hosts]
+        stats = store.latest()
+        for h in hosts:
+            latest = next((r for r in stats if r.get('selected', {}).get('device') == (h.get('device_id') or 'server:' + h['name'])), {})
+            h['tokens_per_s'] = latest.get('tokens_per_s')
+            h['last_error'] = (latest.get('error') or {}).get('message')
+        data = device_tests.inventory(hosts, nodes, sessions)
+        outcomes = await asyncio.to_thread(dash.gpu_outcomes, data["devices"], nodes.get("home", []), _dash_name_of())
+        last_tested = store.last_tested()
+        for device in data["devices"]:
+            device["last_tested_at"] = last_tested.get(device["id"])
+            for g in device["gpus"]:
+                g["outcomes"] = outcomes.get(device["id"], {}).get(str(g["index"]))
+        store.inventory(data)
+        return data
+
+    @app.on_event("startup")
+    async def start_inventory_recording():
+        async def record():
+            while True:
+                try:
+                    await device_inventory()
+                except Exception:
+                    __import__("logging").getLogger(__name__).exception("Inventory persistence failed")
+                await asyncio.sleep(10)
+        state['inventory_recorder'] = asyncio.create_task(record())
+
+    @app.on_event("shutdown")
+    async def stop_inventory_recording():
+        task = state.get('inventory_recorder')
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    @app.get("/gpu/devices")
+    async def gpu_devices():
+        return await device_inventory()
+
+    @app.get("/gpu/devices/{device_id}/history")
+    async def gpu_device_history(device_id: str, range: str = "1h", gpu_index: str = None):
+        if range not in ("1h", "6h", "24h", "7d"):
+            return JSONResponse({"error": "invalid range"}, status_code=400)
+        data = await device_inventory()
+        d = next((d for d in store.devices() if d["id"] == device_id), None)
+        if d is None:
+            return JSONResponse({"error": "device_unknown"}, status_code=404)
+        gpu = state.get("gpu")
+        samples = store.history(604800)
+        return await asyncio.to_thread(device_history.read_history, events.db_path, d, range,
+                                       samples, _dash_name_of(), gpu_index=gpu_index)
+
+    @app.get("/gpu/devices/{device_id}")
+    async def gpu_device(device_id: str):
+        data = await device_inventory()
+        d = next((d for d in store.devices() if d["id"] == device_id), None)
+        if d is None:
+            return JSONResponse({"error": "device_unknown"}, status_code=404)
+        history = await asyncio.to_thread(device_history.read_history, events.db_path, d, "7d", {}, _dash_name_of())
+        return {**d, "recent_events": history["recent_events"], "recent_errors": history["recent_errors"],
+                "events_available": history["events_available"]}
+
+    class StagingGuard:
+        # Pure ASGI: avoid creating an extra task/stream around every response.
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if not staging or scope["type"] != "http":
+                return await self.app(scope, receive, send)
+            path = scope["path"]
+            response = None
+            if scope["method"] not in ("GET", "HEAD") and path not in ("/gpu/test", "/gpu/test/batch") and not path.startswith("/gpu/test/batches"):
+                response = JSONResponse({"error": "staging is read-only except diagnostics"}, status_code=403)
+            elif path in ("/gpu/overview", "/gpu/nodes", "/gpu/models", "/gpu/history", "/gpu/stats/models", "/gpu/feed"):
+                try:
+                    await source.refresh(state["client"])
+                    response = JSONResponse(store.latest_telemetry(path) if source.payloads.get(path) else {"telemetry_available": False})
+                except Exception:
+                    response = JSONResponse({"telemetry_available": False, "error": "production telemetry unavailable",
+                                             "hosts": [], "home": [], "sites": [], "stats": {}, "queue": {}, "status": "unavailable"})
+            if response is not None:
+                return await response(scope, receive, send)
+            return await self.app(scope, receive, send)
+
+    if staging:
+        app.add_middleware(StagingGuard)
+
+    @app.get("/gpu/feed")
+    async def gpu_feed(cats: str = "", hours: float = 24, limit: int = 150, q: str = ""):
+        """Filtered operational events (yield/resume, failover, circuit, shed, error, lease[, request])."""
+        cl = [c.strip() for c in cats.split(",") if c.strip()]
+        return await asyncio.to_thread(dash.feed, cl, hours, limit, q, _dash_name_of())
+
     @app.get("/gpu/events")
-    async def gpu_events(limit: int = 50, kind: str = ""):
-        """Recent request/routing events from the SQLite log."""
-        rows = events.recent(limit=min(limit, 500), kind=kind or None)
+    async def gpu_events(limit: int = 50, kind: str = "", exclude: str = "gpu_ingest"):
+        """Recent request/routing events from the SQLite log.
+
+        Heartbeat events (kind='gpu_ingest') are filtered out by default: they
+        carry no request payload, so including them made the dashboard's events
+        table show rows with every column blank.
+        """
+        rows = events.recent(limit=min(limit, 500), kind=kind or None,
+                             exclude=exclude or None)
         return JSONResponse({"stats": events.stats(), "events": rows})
 
     async def _fetch_tags(url: str):
@@ -587,7 +1498,9 @@ def _build_app() -> FastAPI:
                 timeout=float(os.environ.get("GPU_MODELS_TIMEOUT_S", "4")),
             )
             r.raise_for_status()
-            return url, r.json().get("models", [])
+            discovered = r.json().get("models", [])
+            store.telemetry("discovery:" + url, {"models": discovered})
+            return url, discovered
         except Exception:
             return url, []
 
@@ -604,7 +1517,7 @@ def _build_app() -> FastAPI:
         hosts = []
         for url, models in pairs:
             hosts.append({"url": url, "name": names.get(url, url), "is_self": url in selfurls,
-                          "models": [{"name": m.get("name"), "size_gb": round((m.get("size") or 0)/1e9, 1),
+                          "models": [{"name": m.get("name"), "digest": m.get("digest"), "size": m.get("size"), "size_gb": round((m.get("size") or 0)/1e9, 1),
                                       "params": (m.get("details") or {}).get("parameter_size"),
                                       "quant": (m.get("details") or {}).get("quantization_level"),
                                       "family": (m.get("details") or {}).get("family")} for m in models]})
@@ -632,6 +1545,98 @@ def _build_app() -> FastAPI:
                 m["success_rate"] = round(100*s["ok"]/s["count"]) if s and s["count"] else None
         return JSONResponse({"hosts": hosts})
 
+    async def targeted_test(p, admit=None):
+        cancelled = False
+        t0 = time.monotonic()
+
+        async def targeted():
+            data = await device_inventory()
+            gpu = state.get("gpu")
+            hosts = gpu.snapshot() if gpu else []
+            if staging:
+                hosts = source.hosts
+            elif gpu:
+                hosts = [{**h, "diagnostic_transport": (gpu.host_cfg(h.get("url", "")) or {}).get("diagnostic_transport", "fleet")} for h in hosts]
+            if admit is not None and not admit():
+                return None
+            return await device_tests.run(p, data, hosts, state["client"], UPSTREAM, staging,
+                                          local_resps=state.setdefault("local_resps", set()),
+                                          yield_status=_yield_status)
+
+        try:
+            data = await device_inventory()
+            d = next((d for d in data['devices'] if d['id'] == p.get('device')), {})
+            p.setdefault('gpu', d.get('gpus'))
+            out = await scheduler.run(d.get('machine_id'), lambda: asyncio.wait_for(targeted(), device_tests.timeout_s(p.get("timeout_s"))))
+            if out is None:
+                return None
+        except (asyncio.TimeoutError, httpx.TimeoutException):
+            out = device_tests.result(p)
+            out["error"] = {"code": "timeout", "message": "Device test timed out"}
+        except asyncio.CancelledError:
+            cancelled = True
+            out = device_tests.result(p)
+            out["error"] = {"code": "timeout", "message": "Batch deadline exceeded"}
+        except Exception:
+            out = device_tests.result(p)
+            out["error"] = {"code": "controller_unreachable", "message": "Device inventory unavailable"}
+        out["elapsed_ms"] = round((time.monotonic() - t0) * 1000, 1)
+        event_id = events.log("test", path="/gpu/test", model=p.get("model"),
+                   why=json.dumps({"selected": out["selected"], "actual": out["actual"], "error": out["error"], "tokens_per_s": out["tokens_per_s"]}),
+                   status=200 if out["ok"] else 502, duration_ms=out["elapsed_ms"],
+                   prompt=str(p.get("prompt") or "")[:2000], reply=out["response"])
+        out['source_event_id'] = event_id
+        store.save_test(p, out)
+        if cancelled:
+            raise asyncio.CancelledError
+        return out
+
+    from diagnostic_batches import DiagnosticBatches
+    batches = DiagnosticBatches(store, targeted_test, scheduled_execute=targeted_test)
+
+    @app.get("/gpu/test/batches/active")
+    async def active_test_batches():
+        return {"batches": store.active_batches()}
+
+    @app.get("/gpu/test/batches/{batch_id}")
+    async def get_test_batch(batch_id: str):
+        state = store.get_batch(batch_id)
+        return state if state else JSONResponse({"error": "Batch not found"}, status_code=404)
+
+    @app.post("/gpu/test/batches")
+    async def start_test_batch(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object required")
+            return batches.start(body, await device_inventory())
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
+    @app.post("/gpu/test/batches/{batch_id}/stop")
+    async def stop_test_batch(batch_id: str):
+        state = await batches.stop(batch_id)
+        return state if state else JSONResponse({"error": "Batch not found"}, status_code=404)
+
+    @app.get("/gpu/test/results")
+    async def test_results():
+        return {"results": store.latest()}
+
+    @app.get("/gpu/test/presets")
+    async def test_presets():
+        return {"presets": device_tests.presets()}
+
+    @app.post("/gpu/test/batch")
+    async def test_batch(request: Request):
+        try:
+            body = await request.json()
+            if not isinstance(body, dict):
+                raise ValueError("JSON object required")
+            data = await device_inventory()
+            return await device_tests.batch(body, data, targeted_test, save_skipped=store.save_test)
+        except ValueError as exc:
+            return JSONResponse({"error": str(exc)}, status_code=400)
+
     @app.post("/gpu/test")
     async def gpu_test(request: Request):
         """Quick smoke-test: send 'Reply with OK only' to a model on a host.
@@ -643,18 +1648,75 @@ def _build_app() -> FastAPI:
             p = await request.json()
         except Exception:
             return JSONResponse({"error": "bad json"}, status_code=400)
+        if not isinstance(p, dict):
+            return JSONResponse({"error": "JSON object required"}, status_code=400)
+        if p.get("device") is not None:
+            try:
+                p = device_tests.prompt_body(p)
+            except ValueError as exc:
+                return JSONResponse({"error": str(exc)}, status_code=400)
+            return JSONResponse(await targeted_test(p))
+        if staging:
+            out = device_tests.result(p)
+            out["error"] = {"code": "targeting_unsupported", "message": "Staging diagnostics require a device"}
+            store.save_test(p, out)
+            return JSONResponse(out)
         host = p.get("host"); model = p.get("model")
         prompt = (p.get("prompt") or "Reply with exactly: OK")[:2000]
         if not host or not model:
             return JSONResponse({"error": "host and model required"}, status_code=400)
         base = host.rstrip("/")
+        if p.get("manual") is not True:
+            gpu = state.get("gpu")
+            hosts = gpu.snapshot() if gpu else []
+            active = next((h for h in hosts
+                           if (h.get("url") or "").rstrip("/") == base
+                           and (h.get("user_active") or h.get("yielded"))), None)
+            local = _yield_status()
+            local_urls = {UPSTREAM.rstrip("/")} | {
+                (h.get("url") or "").rstrip("/") for h in hosts if h.get("is_self")}
+            if active is None and base in local_urls and (local.get("user_active") or local.get("yielded")):
+                active = local
+            if active is not None:
+                return JSONResponse({"ok": False, "host": host, "model": model, "yielded": True,
+                                     "error": "host has user activity; tests are not sent to it (" + str(active.get("yield_reason")) + ")"},
+                                    status_code=409)
+        diagnostic_headers = {"x-fleet-hop": "1", "x-fleet-diagnostic": "1"}
         t0 = time.monotonic()
         reply = None
         err = None
         status = None
+        # capability first (cached per model): embedding models go to /api/embed, template-less /
+        # completion-only models skip /api/chat. A "does not support" 400 is a capability mismatch,
+        # never a host failure (and /gpu/test events are not counted in model_stats at all).
+        caps = state["caps"].get(model)
+        if caps is None:
+            try:
+                _sr = await state["client"].post(base + "/api/show", headers=diagnostic_headers, json={"model": model}, timeout=15)
+                if _sr.status_code < 400:
+                    caps = _ms.kind_from_show(_sr.json())
+                    state["caps"].put(model, caps)
+            except Exception:
+                caps = None
+        if caps and caps.get("embedding"):
+            try:
+                r = await state["client"].post(base + "/api/embed", headers=diagnostic_headers, json={"model": model, "input": "hello fleet"})
+                vec = ((r.json().get("embeddings") or [[]])[0]) if r.status_code < 400 else []
+                dur = round((time.monotonic() - t0) * 1000, 1)
+                events.log("test", path="/gpu/test", model=model, chosen_upstream=host, status=r.status_code,
+                           prompt="(embedding)", reply=f"vector length {len(vec)}", duration_ms=dur)
+                return JSONResponse({"ok": bool(vec), "host": host, "model": model, "kind": "embedding",
+                                     "reply": f"embedding vector length {len(vec)}", "latency_ms": dur,
+                                     "capabilities": caps.get("capabilities")})
+            except Exception as exc:
+                return JSONResponse({"ok": False, "host": host, "model": model, "kind": "embedding",
+                                     "error": f"{type(exc).__name__}: {exc}"})
+        skip_chat = bool(caps) and not caps.get("chat") and not caps.get("vision")
         # 1) /api/chat
         try:
-            r = await state["client"].post(base + "/api/chat", json={
+            if skip_chat:
+                raise RuntimeError("completion-only model: skipping /api/chat")
+            r = await state["client"].post(base + "/api/chat", headers=diagnostic_headers, json={
                 "model": model, "stream": False,
                 "messages": [{"role": "user", "content": prompt}],
                 "options": {"num_predict": 128}})
@@ -669,10 +1731,12 @@ def _build_app() -> FastAPI:
                 err = r.text[:300]
         except Exception as exc:
             err = f"{type(exc).__name__}: {exc}"
+        if skip_chat:
+            err = None
         # 2) /api/generate fallback
         if reply is None:
             try:
-                r = await state["client"].post(base + "/api/generate", json={
+                r = await state["client"].post(base + "/api/generate", headers=diagnostic_headers, json={
                     "model": model, "stream": False, "prompt": prompt,
                     "options": {"num_predict": 128}})
                 status = r.status_code
@@ -688,7 +1752,7 @@ def _build_app() -> FastAPI:
             caps = None
             try:
                 r = await state["client"].post(base + "/api/show",
-                                               json={"model": model})
+                                               headers=diagnostic_headers, json={"model": model})
                 if r.status_code < 400:
                     caps = r.json().get("capabilities")
             except Exception:
@@ -713,78 +1777,1002 @@ def _build_app() -> FastAPI:
         return JSONResponse({"ok": ok, "host": host, "model": model,
                              "reply": reply, "latency_ms": dur})
 
+    # num_ctx handling. Native /api/chat|generate routes honour options.num_ctx, so the
+    # window is injected into the body; the OpenAI-compatible /v1 routes ignore
+    # options.num_ctx and load every model at its default window, so a /v1 request is
+    # served by a Modelfile variant pinning that window, created on first use (manifest
+    # only, the weights are shared). Rounded to a power of two: few variants.
+    ctx_variants: set = set()
+    _kv_cache: dict = {}  # (target, model) -> (ts, (kv_bytes_per_token | None, weights_bytes | None))
+    NUM_CTX_PATHS = {"/api/chat", "/api/generate", "/v1/chat/completions", "/v1/completions"}
+    _dyn_ctx_logged: set = set()
+    _v1_native_logged: set = set()
+    _ingest_logged: dict = {}  # host name -> ts of last logged ingest heartbeat
+    _ctx_pin_blocked: dict = {}  # target -> reason it cannot store a pinned variant
+
+    def _host_free_vram(target: str) -> float | None:
+        """Bytes of VRAM free on the freest GPU of the host serving `target`."""
+        gpu = state.get("gpu")
+        if gpu is None:
+            return None
+        for h in gpu.snapshot():
+            if (h.get("is_self") and target == UPSTREAM) or (not h.get("is_self") and h.get("url") == target):
+                frees = [(g.get("memory_total_mb") or 0) - (g.get("memory_used_mb") or 0)
+                         for g in h.get("gpus", []) if g.get("memory_total_mb")]
+                return max(frees) * 1e6 if frees else None
+        return None
+
+    async def _kv_stats(model: str, target: str) -> tuple[float | None, float | None]:
+        """(KV-cache bytes per token, weight bytes) for model on `target`, cached 1 h."""
+        now = time.monotonic()
+        hit = _kv_cache.get((target, model))
+        if hit and now - hit[0] < 3600.0:
+            return hit[1]
+        kv_tok = weights = None
+        try:
+            r = await state["client"].post(f"{target}/api/show", json={"model": model}, timeout=8)
+            r.raise_for_status()
+            info = r.json().get("model_info", {}) or {}
+            arch, kv_heads = None, None
+            for k, v in info.items():
+                if k.endswith("attention.head_count_kv"):
+                    arch = k.rsplit(".", 1)[0]
+                    kv_heads = max(v) if isinstance(v, list) and v else v
+            if arch and isinstance(kv_heads, int):
+                n_layers = info.get(f"{arch}.block_count")
+                head_dim = (info.get(f"{arch}.attention.key_length")
+                            or info.get(f"{arch}.attention.value_length") or 128)
+                if isinstance(n_layers, int):
+                    kv_tok = float(2 * n_layers * kv_heads * int(head_dim) * 2)  # K+V, fp16
+            r2 = await state["client"].get(f"{target}/api/tags", timeout=8)
+            r2.raise_for_status()
+            for m in r2.json().get("models", []):
+                name = str(m.get("name", ""))
+                if name == model or name.startswith(model + ":"):
+                    weights = float(m.get("size") or 0) or None
+                    break
+        except Exception:
+            pass
+        stats = (kv_tok, weights)
+        _kv_cache[(target, model)] = (now, stats)
+        return stats
+
+    def _local_hard_big(model: str) -> bool:
+        """True when this host's config says max_model_hard and the model's weights exceed its max_model_gb."""
+        try:
+            g = state.get("gpu")
+            cfg = _host_cfg_for(UPSTREAM) or {}
+            cap = float(cfg.get("max_model_gb") or 0)
+            if not g or not cap or not cfg.get("max_model_hard"):
+                return False
+            key = fleet_lb.model_key(model)
+            for k in (model, f"{model}:latest", key, re.sub(r"-ctx\d+k$", "", key or "")):
+                sz = g.model_sizes.get(k) if k else None
+                if sz:
+                    return float(sz) > cap
+        except Exception:
+            pass
+        return False
+
+    def _host_cfg_for(target: str) -> dict:
+        gpu = state.get("gpu")
+        if gpu is None:
+            return {}
+        if target == UPSTREAM:
+            h = next((h for h in gpu.snapshot() if h.get("is_self")), None)
+            return gpu.host_cfg(h.get("url")) if h else {}
+        return gpu.host_cfg(target)
+
+    def _host_total_vram(target: str) -> float | None:
+        gpu = state.get("gpu")
+        if gpu is None:
+            return None
+        for h in gpu.snapshot():
+            if (h.get("is_self") and target == UPSTREAM) or (not h.get("is_self") and h.get("url") == target):
+                tot = [g.get("memory_total_mb") or 0 for g in h.get("gpus", [])]
+                return max(tot) * 1e6 if tot and max(tot) else None
+        return None
+
+    def _fit_num_ctx(want: int, kv_tok, weights, target: str) -> int | None:
+        """Shrink `want` to what the host's GPU can hold next to the weights.
+
+        Deterministic: sized from the card's TOTAL VRAM, never from what is free right
+        now (free VRAM already contains the same model's resident copy, so a free-based
+        fit shrank the window while the model was loaded -> a different variant ->
+        reload thrash). Only hosts flagged "ctx_fit": true in fleet_hosts.json are fitted
+        (the small laptop GPU); big hosts get the requested window as is.
+        """
+        if not _host_cfg_for(target).get("ctx_fit"):
+            return 1 << max(11, want.bit_length() - 1) if want >= NUM_CTX_FLOOR else None
+        if kv_tok and weights:
+            total = _host_total_vram(target)
+            if total:
+                budget = total * 0.92 - weights - 2_000_000_000  # 2 GB for activations/compute buffers
+                fit = int(budget // (kv_tok * 0.5)) if budget > 0 else 0  # q8_0 KV ~ half of fp16
+                want = min(want, fit)
+        if want < NUM_CTX_FLOOR:
+            return None  # cannot fit even ~4k: leave the host's default window alone
+        return 1 << max(11, want.bit_length() - 1)
+
+    async def _variant_exists(target: str, name: str) -> bool:
+        try:
+            r = await asyncio.wait_for(state["client"].get(f"{target}/api/tags"), timeout=10)
+            r.raise_for_status()
+            return any((m.get("name") or m.get("model")) == name for m in r.json().get("models", []))
+        except Exception:
+            return False
+
+    async def _ensure_variant(target: str, model: str, variant: str, n: int) -> bool:
+        """Create (or confirm) a num_ctx-pinned Modelfile variant on the target.
+
+        A failed create used to silently fall back to the model's default window,
+        which is exactly the 32k regression this whole mechanism exists to stop —
+        so retry once, and accept an already-present variant. The target daemon
+        can refuse the write while it is mid-load.
+        """
+        body = {"model": variant, "from": model,
+                "parameters": {"num_ctx": n}, "stream": False}
+        if target in _ctx_pin_blocked:
+            # Already proven unable to store a variant; stay silent so the events
+            # table doesn't fill with one identical row per request.
+            return False
+        detail = ""
+        # A create on a slow/FUSE-backed store can occupy the daemon for many
+        # minutes. Fail fast and remember ANY failure: retrying two 180 s
+        # creates on every request is what wedged the daemon (t_e9d04992).
+        try:
+            r = await state["client"].post(f"{target}/api/create", timeout=12, json=body)
+            if r.status_code < 300:
+                return True
+            raw = r.text or ""
+            detail = f"HTTP {r.status_code} {raw[:120]}".strip()
+        except Exception as e:
+            raw = f"{type(e).__name__}: {e}"
+            detail = raw
+        if await _variant_exists(target, variant):
+            return True
+        _ctx_pin_blocked[target] = detail or "variant create failed"
+        events.log("routing", chosen_upstream=target, model=model,
+                   why=f"num_ctx {n} variant create failed ({detail}); serving default window")
+        return False
+
+    async def _num_ctx_variant(path: str, body_json: dict, target: str) -> str | dict | None:
+        """Returns str (variant model name, /v1), dict (body patch, native) or None.
+
+        Second dict form is {"v1_native": n, "model": base} — an instruction to
+        convert an OpenAI /v1/chat/completions body to native /api/chat with
+        num_ctx n, because this target cannot store pinned variants.
+        """
+        if not (path.startswith("/v1/") or path in NUM_CTX_PATHS):
+            return None
+        model = body_json.get("model")
+        if not isinstance(model, str) or not model:
+            return None
+        # strata:latest rides the external OpenAI-compatible server; leave it alone
+        if model.startswith(STRATA_TAG) or model in JEV_ALIASES:
+            return None
+        raw_opts = body_json.get("options")
+        opts: dict = raw_opts if isinstance(raw_opts, dict) else {}
+        raw_n = opts.get("num_ctx")
+        is_v1 = path.startswith("/v1/")
+        if not is_v1:
+            # Native /api/chat|generate already honour options.num_ctx. Never
+            # issue metadata discovery just to inject a default window: on a
+            # slow FUSE-backed model store /api/show and /api/tags take minutes
+            # and wedge the daemon behind them (t_e9d04992).
+            return None
+        # "model-ctx128k" / "model-ctx64k-ctx64k" -> base name: the window is re-derived below.
+        model = re.sub(r"(?:-ctx\d+k)+$", "", model) or model
+        num_ctx_hint = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else None
+        if num_ctx_hint is not None:
+            n = min(1 << (num_ctx_hint - 1).bit_length(), 262144) if num_ctx_hint > 0 else 0
+            if NUM_CTX_MAX and n > NUM_CTX_MAX:
+                n = NUM_CTX_MAX
+            if not is_v1:
+                return None  # native route honours the caller's num_ctx as-is
+            if num_ctx_hint <= 4096:
+                return None  # deliberate stub window, honour it
+        else:
+            n = NUM_CTX_MIN
+        if is_v1 and target in _ctx_pin_blocked:
+            # Metadata discovery is as slow as create on this store. Serve the
+            # OpenAI shape natively at the requested window instead.
+            suffix = f"-ctx{(n // 1024)}k"
+            base = model[: -len(suffix)] if model.endswith(suffix) else model
+            return {"v1_native": n, "model": base}
+        kv_tok, weights = await _kv_stats(model, target)
+        fitted = _fit_num_ctx(n, kv_tok, weights, target)
+        if fitted is None:
+            return None
+        n = fitted
+        if is_v1:
+            suffix = f"-ctx{n // 1024}k"
+            # A caller may already name a pinned variant ("foo:latest-ctx64k");
+            # suffixing again used to mint "…-ctx64k-ctx64k" chains.
+            if model.endswith(suffix):
+                if target in _ctx_pin_blocked:
+                    # This host cannot hold the variant — serve the base model
+                    # natively at the same window instead of 404ing.
+                    return {"v1_native": n, "model": model[: -len(suffix)]}
+                return model
+            variant = f"{model if ':' in model else model + ':latest'}{suffix}"
+            # Cache per TARGET: a variant that exists in raider's store does not
+            # exist on a peer whose model store is read-only.
+            if (target, variant) not in ctx_variants:
+                if not await _ensure_variant(target, model, variant, n):
+                    if path == "/v1/chat/completions":
+                        # Keep the caller's window: convert to the native route
+                        # below instead of degrading to the daemon's default.
+                        return {"v1_native": n}
+                    return None
+                ctx_variants.add((target, variant))
+                events.log("routing", chosen_upstream=target, model=variant,
+                           why=f"num_ctx variant created ({n} tokens, dynamic fit against free VRAM)")
+            return variant
+        key = (target, model, n)
+        if key not in _dyn_ctx_logged:
+            _dyn_ctx_logged.add(key)
+            events.log("routing", chosen_upstream=target, model=model,
+                       why=f"num_ctx {n} injected dynamically (fit against free VRAM)")
+        return {"options": {**opts, "num_ctx": n}}
+
+    def _oai_text(content) -> str:
+        """Flatten OpenAI message content (str | None | parts list) to plain text."""
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join([p["text"] for p in content
+                              if isinstance(p, dict) and p.get("type") == "text"
+                              and isinstance(p.get("text"), str)])
+        return "" if content is None else str(content)
+
+    def _openai_to_native_chat(payload: dict, n: int, model_override: str | None = None) -> dict | None:
+        """OpenAI chat body -> native /api/chat body carrying options.num_ctx.
+
+        Last resort when the target host cannot store a pinned /v1 variant
+        (read-only model store): the native route honours num_ctx, so converting
+        keeps the caller's window instead of silently serving the daemon's
+        default (32k on hermes).
+        """
+        model = payload.get("model")
+        if not isinstance(model, str) or not model:
+            return None
+        msgs = []
+        for m in payload.get("messages") or []:
+            if not isinstance(m, dict):
+                continue
+            nm = {"role": m.get("role") or "user", "content": _oai_text(m.get("content"))}
+            tcs = m.get("tool_calls")
+            if isinstance(tcs, list):  # native wants function.arguments as an object
+                out = []
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = dict(tc.get("function") or {})
+                    if isinstance(fn.get("arguments"), str):
+                        try:
+                            fn["arguments"] = json.loads(fn["arguments"] or "{}")
+                        except ValueError:
+                            fn["arguments"] = {}
+                    out.append({"id": tc.get("id"), "type": tc.get("type", "function"), "function": fn})
+                nm["tool_calls"] = out
+            if isinstance(m.get("name"), str):
+                nm["name"] = m["name"]
+            msgs.append(nm)
+        if not msgs:
+            return None
+        src = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+        opts: dict = {}
+        for k in ("temperature", "top_p", "seed", "top_k", "repeat_penalty"):
+            v = src.get(k, payload.get(k))
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                opts[k] = v
+        mt = src.get("num_predict", payload.get("max_tokens"))
+        if isinstance(mt, (int, float)) and not isinstance(mt, bool):
+            opts["num_predict"] = mt
+        st = src.get("stop", payload.get("stop"))
+        if isinstance(st, str) and st:
+            opts["stop"] = [st]
+        elif isinstance(st, list) and st:
+            opts["stop"] = st
+        opts["num_ctx"] = n
+        model_out = model_override or model
+        body = {"model": model_out, "messages": msgs,
+                "stream": bool(payload.get("stream")), "options": opts}
+        if payload.get("keep_alive") is not None:
+            body["keep_alive"] = payload["keep_alive"]
+        rf = payload.get("response_format")
+        if isinstance(rf, dict) and rf.get("type") == "json_object":
+            body["format"] = "json"
+        return body
+
+    def _native_chat_reply_v1(d: dict, model: str) -> dict:
+        """Native /api/chat JSON -> OpenAI chat.completion shape."""
+        created = int(time.time())
+        rid = "chatcmpl-native" + str(created)
+        msg = d.get("message") or {}
+        out_msg: dict = {"role": msg.get("role", "assistant"),
+                         "content": _oai_text(msg.get("content"))}
+        # Real ollama /v1 (verified 2026-11-10 against hermes's daemon):
+        # native message.thinking is surfaced as message/delta .reasoning.
+        th = msg.get("thinking")
+        if isinstance(th, str) and th:
+            out_msg["reasoning"] = th
+        finish = "stop"
+        if d.get("done_reason") == "length":
+            finish = "length"   # num_predict truncation must not report "stop"
+        tcs = msg.get("tool_calls")
+        if isinstance(tcs, list) and tcs:
+            oai = []
+            for i, tc in enumerate(tcs):
+                fn = dict(tc.get("function") or {})
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    args = json.dumps(args or {})
+                oai.append({"id": f"call_{rid[-10:]}-{i}", "type": "function",
+                            "function": {"name": fn.get("name", ""), "arguments": args}})
+            out_msg["tool_calls"] = oai
+            out_msg["content"] = None
+            finish = "tool_calls"
+        pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
+        return {"id": rid, "object": "chat.completion", "created": created, "model": model,
+                "system_fingerprint": "fp_ollama",
+                "choices": [{"index": 0, "message": out_msg, "finish_reason": finish}],
+                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
+
+    def _v1_native_relabeler(model: str, stream: bool):
+        """bytes-in / bytes-out converter: native /api/chat response -> OpenAI /v1.
+
+        One instance per request: feed raw response chunks, then call with
+        flush=True at end-of-stream. Streaming mode emits OpenAI SSE data
+        frames plus a final [DONE]; non-streaming mode buffers the whole
+        native JSON document and re-emits one chat.completion object. If the
+        native bytes do not parse, the original bytes pass through unmodified.
+        """
+        rid = f"chatcmpl-native-{int(time.time())}"
+        created = int(time.time())
+        buf = b""
+        role_sent = False
+        finish = "stop"
+
+        def sse(delta: dict, fr=None, usage=None) -> bytes:
+            d = {"id": rid, "object": "chat.completion.chunk", "created": created,
+                 "model": model, "system_fingerprint": "fp_ollama",
+                 "choices": [{"index": 0, "delta": delta, "finish_reason": fr}]}
+            if usage is not None:
+                d["usage"] = usage
+            return b"data: " + json.dumps(d, separators=(",", ":")).encode() + b"\n\n"
+
+        def feed(chunk: bytes, flush: bool = False) -> list[bytes]:
+            nonlocal buf, role_sent, finish
+            if not stream:
+                buf += chunk
+                if not flush:
+                    return []
+                try:
+                    doc = json.loads(buf.decode("utf-8"))
+                except (ValueError, UnicodeDecodeError):
+                    return [buf]
+                return [json.dumps(_native_chat_reply_v1(doc, model),
+                                   separators=(",", ":")).encode("utf-8")]
+            buf += chunk
+            out = []
+            while True:
+                line, sep, rest = buf.partition(b"\n")
+                if not sep:
+                    break
+                buf = rest
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except ValueError:
+                    continue
+                msg = d.get("message") or {}
+                delta: dict = {}
+                role_seen = False
+                # Real ollama /v1 shape (verified against hermes's daemon):
+                # reasoning chunks stream as {"content": "", "reasoning": t};
+                # content chunks stream as {"content": t}; the first frame
+                # carries the role alongside.
+                th = msg.get("thinking")
+                if isinstance(th, str) and th:
+                    # Real ollama reasoning frames carry content:"" alongside.
+                    mc = msg.get("content")
+                    delta = {"reasoning": th, "content": mc if isinstance(mc, str) else ""}
+                    role_seen = True
+                elif msg.get("content"):
+                    delta["content"] = msg["content"]
+                    role_seen = True
+                if delta:
+                    if not role_sent and role_seen:
+                        delta = {"role": msg.get("role") or "assistant", **delta}
+                        role_sent = True
+                    out.append(sse(delta))
+                if msg.get("tool_calls"):
+                    tcs = []
+                    for i, tc in enumerate(msg["tool_calls"]):
+                        fn = dict(tc.get("function") or {})
+                        args = fn.get("arguments")
+                        if not isinstance(args, str):
+                            args = json.dumps(args or {})
+                        tcs.append({"index": i, "id": f"call_{rid[-10:]}-{i}", "type": "function",
+                                    "function": {"name": fn.get("name", ""), "arguments": args}})
+                    out.append(sse({"tool_calls": tcs}))
+                    finish = "tool_calls"
+                if d.get("done"):
+                    pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
+                    # Real ollama maps native done_reason to the OpenAI finish
+                    # reason: num_predict truncation reports "length", not
+                    # "stop"; a tool-call turn keeps "tool_calls".
+                    if d.get("done_reason") == "length" and finish != "tool_calls":
+                        finish = "length"
+                    usage = None
+                    if pt or ct:
+                        usage = {"prompt_tokens": pt, "completion_tokens": ct,
+                                 "total_tokens": pt + ct}
+                    out.append(sse({}, fr=finish, usage=usage))
+                    out.append(b"data: [DONE]\n\n")
+                    buf = b""
+                    return out
+            return out
+
+        return feed
+
     # ------------------------- transparent passthrough ------------------------- #
-    async def _proxy(request: Request) -> StreamingResponse:
-        path = request.url.path
+    async def _proxy(request: Request) -> StreamingResponse | Response:
+        """_proxy_once with ONE failover retry on another host.
+
+        Retried only when nothing has been streamed to the client yet and the
+        failure says the chosen PEER cannot serve: connect refused/timeout, a
+        peer 502/503/504, or a peer 404 'model not found'. The failed host is
+        excluded for the retry (the local backend is the final fallback).
+        """
+        request.state.failover_url = None
+        for attempt in (0, 1):
+            tok = _EXCLUDE_URLS.set(frozenset(getattr(request.state, "tried", ())))
+            try:
+                resp = await _proxy_once(request)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError) as exc:
+                # RemoteProtocolError here comes from send(): the peer hung up before any
+                # response header, so nothing reached the client and a retry elsewhere is safe.
+                bad = getattr(request.state, "chosen_url", None)
+                if attempt == 0 and bad:
+                    request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
+                    events.log("routing", chosen_upstream="failover", model=None,
+                               why=f"{bad} unreachable ({type(exc).__name__}); retrying on another host")
+                    continue
+                raise
+            finally:
+                _EXCLUDE_URLS.reset(tok)
+            bad = getattr(request.state, "failover_url", None)
+            if bad and attempt == 0:
+                request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
+                request.state.failover_url = None
+                events.log("routing", chosen_upstream="failover", model=None,
+                           why=f"{bad} could not serve (peer error before first byte); retrying on another host")
+                continue
+            return resp
+        return resp
+
+    async def _proxy_once(request: Request) -> StreamingResponse | Response:
+        pinned = getattr(request.state, "pinned_diagnostic", False)
+        path = "/api/generate" if pinned else request.url.path
         t0 = time.monotonic()
-        routed = path in ("/api/chat", "/api/generate", "/v1/chat/completions",
+        diagnostic = pinned and getattr(request.state, "manual_diagnostic", False)
+        routed = not diagnostic and path in ("/api/chat", "/api/generate", "/v1/chat/completions",
                           "/v1/completions", "/v1/embeddings", "/api/embed",
                           "/api/embeddings")
-        target = _pick_upstream() if routed else UPSTREAM
-        gpu = state.get("gpu")
-        if routed and gpu is not None:
-            # Queue-aware accounting: tag this request against the exact URL
-            # it is sent to, so concurrent multi-model traffic spreads across
-            # hosts instead of all piling on the last capacity winner.
-            gpu.begin_request(target)
-        url = f"{target}{path}"
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() not in {"x-fleet-diagnostic", "x-fleet-diagnostic-token"}}
         body = await request.body()
         model = None
         stream = False
+        with_suppress = None
         if routed:
-            with_suppress = None
             try:
                 with_suppress = json.loads(body)
                 model = with_suppress.get("model")
                 stream = bool(with_suppress.get("stream"))
             except Exception:
                 pass
+        if not isinstance(model, str):
+            model = None
+        target = None
+        if routed:
+            expect = None
+            body_json = with_suppress or {}
+            opts = body_json.get("options")
+            if isinstance(opts, dict) and isinstance(opts.get("num_predict"), (int, float)):
+                expect = opts["num_predict"]
+            elif isinstance(body_json.get("max_tokens"), (int, float)):
+                expect = body_json["max_tokens"]  # OpenAI-compatible
+            if pinned or request.headers.get(HOP_HEADER):
+                # already forwarded by a peer front: serve here, never bounce back
+                target = UPSTREAM
+            else:
+                target = _pick_upstream(model, expect_tokens=expect) if model else _pick_upstream()
+                if target == UPSTREAM and model and _local_hard_big(model):
+                    # The local GPU (fleet_hosts.json "max_model_gb" + "max_model_hard") cannot hold this model and
+                    # nobody else can take it right now (yielded / busy / failing): shed with Retry-After rather than
+                    # loading it here and spilling to CPU. Callers fail over to their next provider or retry.
+                    events.log("routing", chosen_upstream="shed", model=model,
+                               why="model too big for this GPU (max_model_hard) and no other host can serve it now; Retry-After 30s")
+                    return JSONResponse({"error": "no host can serve this model right now (the local GPU is too small for it, "
+                                                  "other hosts busy or reserved); retry shortly"},
+                                        status_code=503, headers={"Retry-After": "30", "X-Fleet-Busy": "big-model"})
+            # Only this host can pin a requested window (peer stores may be read-only), so a /v1
+            # request asking for num_ctx stays local unless the GPU is leased for a render.
+            # A peer FRONT (:11434) pins num_ctx itself (same code), so only raw-Ollama
+            # peers (:11435, e.g. sonic) need this local pin. Pinning everything local
+            # was keeping every Hermes /v1 call (they all carry num_ctx) on the 16 GB GPU.
+            _big = False
+            try:  # models the local GPU cannot hold (max_model_gb) must never be pinned back to this host
+                _g = state.get("gpu")
+                _sz = (_g.model_sizes.get(model) or _g.model_sizes.get(f"{model}:latest")) if (_g and model) else None
+                _cap = float((_host_cfg_for(UPSTREAM) or {}).get("max_model_gb") or 0)
+                _big = bool(_sz and _cap and _sz > _cap)
+            except Exception:
+                _big = False
+            if (not _big and target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
+                    and not _yield_status().get("yielded")
+                    and path.startswith("/v1/") and isinstance(opts, dict)
+                    and isinstance(opts.get("num_ctx"), int) and opts["num_ctx"] > 4096 and not _read_lease()):
+                events.log("routing", chosen_upstream="local", model=model,
+                           why=f"num_ctx {opts['num_ctx']} requested: only local can pin the window")
+                target = UPSTREAM
+        else:
+            target = UPSTREAM
+        gpu = state.get("gpu")
+        lease = _read_lease() if routed else None
+        if lease:
+            client = request.client.host if request.client else ""
+            from_peer = gpu is not None and any(
+                client and not h.get("is_self") and f"//{client}:" in str(h.get("url")) for h in gpu.snapshot())
+            if target == UPSTREAM or from_peer:
+                why = (f"gpu leased by {lease.get('holder')} ("
+                       f"{'forwarded by a peer' if from_peer else 'no peer can take it'}); refusing instead of loading a model here")
+                events.log("routing", chosen_upstream="refused", why=why, model=model, client=client)
+                return JSONResponse({"error": "this host's GPU is reserved for a render; retry later or use another provider",
+                                     "lease_until": lease.get("until")}, status_code=503, headers={"Retry-After": str(_proxy_lease_retry_after())})
+        if routed and target == UPSTREAM and _yield_status().get("yielded") and not pinned and not request.headers.get(HOP_HEADER):
+            # This host's user is active: wait (up to the caller's queue limit) for another eligible
+            # host to free up, never serve locally. Hermes /v1 callers get the short JEV_V1_MAX_WAIT.
+            _deadline = time.monotonic() + _proxy_queue_wait(request)
+            while target == UPSTREAM and _yield_status().get("yielded") and time.monotonic() < _deadline:
+                await asyncio.sleep(3.0)
+                if await request.is_disconnected():
+                    return Response(status_code=499)
+                target = _pick_upstream(model, expect_tokens=expect) if model else _pick_upstream()
+        if routed and target == UPSTREAM and _yield_status().get("yielded"):
+            st = _yield_status()
+            left = max(1, int((st.get("yield_until") or 0) - time.time()))
+            events.log("routing", chosen_upstream="refused", model=model,
+                       why=f"host yielded to a human user ({st.get('yield_reason')}); no other host could take it")
+            return JSONResponse({"error": "this host is reserved for its user's GPU use; retry shortly or use another provider",
+                                 "yield_until": st.get("yield_until")}, status_code=503,
+                                headers={"Retry-After": str(min(left, 30)), "X-Fleet-Yielded": "1"})
+        if routed and with_suppress and not pinned:
+            patch = await _num_ctx_variant(path, with_suppress, target)
+            v1_native = None
+            if isinstance(patch, str):
+                body = json.dumps({**with_suppress, "model": patch}).encode()
+            elif isinstance(patch, dict) and "v1_native" in patch:
+                if path == "/v1/chat/completions":
+                    native = _openai_to_native_chat(with_suppress, patch["v1_native"],
+                                                    patch.get("model"))
+                    if native:
+                        v1_native = native
+                        body = json.dumps(native).encode()
+                        with_suppress = native
+                        key = (target, model, patch["v1_native"])
+                        if isinstance(key[1], str) and key not in _v1_native_logged:
+                            _v1_native_logged.add(key)
+                            events.log("routing", chosen_upstream=target, model=model,
+                                       why=(f"this host cannot store pinned variants — serving "
+                                            f"OpenAI shape via native /api/chat at num_ctx {patch['v1_native']}"))
+                else:
+                    # /v1/completions cannot map 1:1 onto /api/chat; degrade as
+                    # before (daemon default window) and keep OpenAI passthrough.
+                    events.log("routing", chosen_upstream=target, model=model,
+                               why=f"cannot pin on this host ({patch.get('model') or 'variant create failed'}); serving default window")
+            elif isinstance(patch, dict):
+                with_suppress = {**with_suppress, **patch}
+                body = json.dumps(with_suppress).encode()
+        else:
+            v1_native = None
+        queue_target = _queue_key(target, gpu.snapshot()) if gpu is not None else target
+        request.state.chosen_url = queue_target if target != UPSTREAM else None
+        if routed and target != UPSTREAM:
+            headers[HOP_HEADER] = "1"
+        upstream_path = "/api/chat" if v1_native is not None else path
+        url = f"{target}{upstream_path}"
+        # Per-request timeout belongs on build_request(): httpx >=0.20 stores
+        # it in request.extensions and send() deliberately has no timeout kwarg.
+        # The shared client keeps its 600 s timeout for non-inference traffic.
         req = state["client"].build_request(
             request.method, url, headers=headers, content=body,
             params=dict(request.query_params),
+            timeout=httpx.Timeout(_proxy_read_timeout(), connect=5.0),
         )
-        status = None
-        try:
-            resp = await state["client"].send(req, stream=True)
-            status = resp.status_code
-            fwd = {k: v for k, v in resp.headers.items() if k.lower() not in HOP}
-            out = StreamingResponse(resp.aiter_raw(), status_code=resp.status_code,
-                                    headers=fwd, media_type=resp.headers.get("content-type"))
-            if routed:
-                # Release the queue slot when the streamed body has been fully
-                # consumed by the client, so long generations keep holding
-                # their GPU slot for their whole lifetime.
-                async def _iter_with_release(src):
-                    try:
-                        async for chunk in src:
-                            yield chunk
-                    finally:
-                        if gpu is not None:
-                            gpu.end_request(target)
-                out = StreamingResponse(_iter_with_release(resp.aiter_raw()),
-                                        status_code=resp.status_code,
-                                        headers=fwd,
-                                        media_type=resp.headers.get("content-type"))
-                events.log("request", path=path, model=model, stream=stream,
-                           client=request.client.host if request.client else None,
-                           chosen_upstream=target,
-                           status=status,
+        if routed and gpu is not None:
+            # ---- admission control ------------------------------------------
+            # Bound concurrent inference per upstream so a burst of large-prompt
+            # requests waits a SHORT, bounded time at the front and then gets a
+            # fast honest 503. Without this the daemon's OLLAMA_NUM_PARALLEL
+            # slots serialise them for minutes, every client hits its own 60 s
+            # timeout, retries, and the queue never drains (observed: 26k-token
+            # prefills stacked 4 deep on one 16 GB GPU => 350-430 s replies).
+            cap = _target_cap(gpu, queue_target)
+            queue = state.get("queue")
+            wait_s = _proxy_queue_wait(request)
+            prio = fleet_lb.classify_priority(request.headers, path)
+            who = fleet_lb.client_key(request.headers, request.client.host if request.client else None)
+            acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s))
+            gone = asyncio.ensure_future(_poll_client_disconnect(request))
+            try:
+                await asyncio.wait({acq, gone}, return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                acq.cancel()
+                gone.cancel()
+                raise
+            if not acq.done():
+                acq.cancel()
+                try:
+                    await acq
+                except BaseException:
+                    pass
+                events.log("error", path=path, model=model, stream=stream, client=who,
+                           chosen_upstream=target, status=499,
+                           why="client disconnected while queued for a slot",
                            duration_ms=round((time.monotonic() - t0) * 1000, 1))
-            return out
-        except Exception as exc:
+                return Response(status_code=499)
+            gone.cancel()
+            try:
+                slot_token = acq.result()
+            except (fleet_lb.QueueFull, fleet_lb.QueueTimeout) as qexc:
+                full = isinstance(qexc, fleet_lb.QueueFull)
+                ra = queue.retry_after(queue_target, _proxy_busy_retry_after())
+                why = (f"queue full ({qexc})" if full else
+                       f"{queue_target} at capacity {cap} for {wait_s:.0f}s (queue wait limit)")
+                events.log("routing", chosen_upstream="shed", model=model, client=who,
+                           why=f"{why}; {queue.depth()} still queued; Retry-After {ra}s")
+                return JSONResponse(
+                    {"error": f"fleet busy: {why}; retry in {ra}s",
+                     "retry_after": ra, "queue_depth": queue.depth()},
+                    status_code=503, headers={"Retry-After": str(ra)})
+        else:
+            slot_token = None
+        status = None
+        send_watch = None
+        try:
+            # A client may abort while the upstream is still producing headers
+            # (cold model load can take minutes). The streaming watcher below
+            # starts only after send() returns, so race send() itself here —
+            # otherwise the slot booked above leaks until the read timeout.
+            send_task = asyncio.ensure_future(state["client"].send(req, stream=True))
+            send_watch = asyncio.ensure_future(_poll_client_disconnect(request))
+            try:
+                await asyncio.wait({send_task, send_watch},
+                                   return_when=asyncio.FIRST_COMPLETED)
+            except BaseException:
+                send_task.cancel()
+                raise
+            if send_watch.done() and not send_task.done():
+                # Client gone before headers: abandon the upstream call and
+                # release our admission slot immediately.
+                send_task.cancel()
+                if routed and gpu is not None:
+                    gpu.end_request(queue_target, slot_token)
+                events.log("error", path=path, model=model, stream=stream,
+                           client=request.client.host if request.client else None,
+                           chosen_upstream=target, status=499,
+                           why="client disconnected during upstream send — slot released",
+                           duration_ms=round((time.monotonic() - t0) * 1000, 1))
+                return Response(status_code=499)
+            send_watch.cancel()
+            resp = send_task.result()
+            status = resp.status_code
+            if target == UPSTREAM and not diagnostic:  # tracked so a yielded host can abort in-flight work (user_yield.inflight_abort_s)
+                state.setdefault("local_resps", set()).add(resp)
+            if (routed and gpu is not None and target != UPSTREAM
+                    and not getattr(request.state, "tried", None)
+                    and (status in (404, 502, 503, 504))
+                    and (not resp.headers.get("retry-after") or resp.headers.get("x-fleet-yielded"))):
+                # Peer cannot serve (model missing / daemon down behind its front):
+                # nothing reached the client yet, so hand the job to _proxy for a retry elsewhere.
+                gpu.end_request(queue_target, slot_token)
+                if status != 404:
+                    gpu.note_upstream_fail(queue_target)
+                await resp.aclose()
+                request.state.failover_url = queue_target
+                return JSONResponse({"error": f"peer {queue_target} answered {status}"}, status_code=status)
+            if routed and gpu is not None and status >= 500:
+                # Mark the host sick: an upstream 5xx (e.g. ollama failed to
+                # load the model) triggers a pick_host cooldown so the next
+                # burst of traffic stops landing here.
+                gpu.note_upstream_fail(queue_target)
+            fwd = {k: v for k, v in resp.headers.items() if k.lower() not in HOP}
+            media_type_out = resp.headers.get("content-type")
+            conv = None
+            if (v1_native is not None and isinstance(model, str)
+                    and 200 <= (status or 0) < 300):
+                # The request was converted to native /api/chat; re-shape the
+                # native response (NDJSON / one JSON doc) back into the OpenAI
+                # /v1 payload the caller actually asked for.
+                conv = _v1_native_relabeler(model, bool(v1_native.get("stream")))
+                fwd = {k: v for k, v in fwd.items() if k.lower() not in ("content-length",)}
+                media_type_out = ("text/event-stream" if v1_native.get("stream")
+                                  else "application/json")
+            async def _iter_with_release():
+                completed = False
+                first_ts = None
+                body_bytes = 0
+                tail = b""
+                err_why = None
+                upstream_iter = resp.aiter_raw()
+                watch_task = asyncio.ensure_future(_poll_client_disconnect(request))
+                chunk_task = None
+                try:
+                    while True:
+                        chunk_task = asyncio.ensure_future(upstream_iter.__anext__())
+                        try:
+                            done, _ = await asyncio.wait(
+                                {chunk_task, watch_task},
+                                timeout=(_proxy_read_timeout() if first_ts is None
+                                         else _stream_idle_timeout()),
+                                return_when=asyncio.FIRST_COMPLETED)
+                        except BaseException:
+                            chunk_task.cancel()
+                            raise
+                        if watch_task in done:
+                            # The client aborted before we wrote a byte to it:
+                            # Starlette sees no send failure, so without this
+                            # watcher the generator would sit on the upstream
+                            # read (600 s client timeout) holding the slot.
+                            chunk_task.cancel()
+                            err_why = "client disconnected - upstream stream abandoned"
+                            break
+                        if chunk_task not in done:
+                            # Upstream has not produced a byte within the read
+                            # timeout: stop holding an admission slot for it.
+                            chunk_task.cancel()
+                            limit = _proxy_read_timeout() if first_ts is None else _stream_idle_timeout()
+                            phase = "first byte" if first_ts is None else "next chunk (idle stream)"
+                            err_why = (f"upstream {phase} timeout after {limit:g}s - "
+                                       f"abandoning stream, host flagged as wedged")
+                            if routed and gpu is not None:
+                                gpu.note_upstream_fail(queue_target)
+                                if state.get("health") is not None:
+                                    state["health"].record_failure(queue_target, err_why, hard=True)
+                            break
+                        try:
+                            chunk = chunk_task.result()
+                        except asyncio.CancelledError:
+                            raise
+                        except StopAsyncIteration:
+                            completed = True
+                            break
+                        except BaseException as _sx:
+                            err_why = f"upstream stream failed: {type(_sx).__name__}: {_sx}"
+                            break
+                        if first_ts is None:  # first chunk: link+sched latency
+                            first_ts = time.monotonic()
+                        body_bytes += len(chunk)
+                        if tail is not None:
+                            tail = (tail + chunk)[-2500:]
+                            if len(tail) >= 2500:
+                                tail = None  # stopped caring once we hold enough
+                        if conv is not None:
+                            for piece in conv(chunk):
+                                yield piece
+                        else:
+                            yield chunk
+                    if completed and conv is not None:
+                        for piece in conv(b"", flush=True):
+                            yield piece
+                finally:
+                    state.get("local_resps", set()).discard(resp)
+                    if not watch_task.done():
+                        watch_task.cancel()
+                    if chunk_task is not None and not chunk_task.done():
+                        chunk_task.cancel()
+                    if routed and gpu is not None:
+                        gpu.end_request(queue_target, slot_token)
+                        if completed:
+                            # Feed the smart router: measure first-byte latency
+                            # and generation speed from the response.
+                            if 200 <= (status or 0) < 300:
+                                gpu.note_upstream_ok(queue_target)
+                            first_ms = round((first_ts - t0) * 1000, 1) if first_ts else None
+                            tok_s = None
+                            if 200 <= (status or 0) < 300 and tail:
+                                try:
+                                    last_line = tail.strip().rsplit(b"\n", 1)[-1]
+                                    d = json.loads(last_line)
+                                    ec = d.get("eval_count")
+                                    ed = d.get("eval_duration")
+                                    if ec and ed:
+                                        tok_s = round(ec / (ed / 1e9), 1)
+                                except Exception:
+                                    tok_s = None
+                            if first_ms is not None or tok_s is not None:
+                                gpu.record_req(queue_target, first_ms=first_ms, tok_s=tok_s)
+                                mstats.note_perf(model, target, first_ms, tok_s)
+                                events.log("model_perf", model=model, chosen_upstream=_canon_url(target),
+                                           why=json.dumps({"ttft_ms": first_ms, "tok_s": tok_s}))
+                        keep_alive = (with_suppress or {}).get("keep_alive") if isinstance(with_suppress, dict) else None
+                        if completed and 200 <= status < 300 and keep_alive not in (0, "0", "0s"):
+                            _remember_model(state["model_affinity"], model, queue_target, time.monotonic())
+                        elif (state["model_affinity"].get(model) or {}).get("url") == queue_target:
+                            state["model_affinity"].pop(model, None)
+                    if routed:
+                        extra = {"why": err_why} if err_why else {}
+                        events.log("request" if completed else "error", path=path, model=model, stream=stream,
+                                   client=request.client.host if request.client else None,
+                                   chosen_upstream=target, status=status,
+                                   duration_ms=round((time.monotonic() - t0) * 1000, 1), **extra)
+                    await resp.aclose()
+            return StreamingResponse(_iter_with_release(), status_code=resp.status_code,
+                                     headers=fwd, media_type=media_type_out)
+        except httpx.TimeoutException as _tex:
+            if send_watch is not None and not send_watch.done():
+                send_watch.cancel()
+            # Upstream never responded in time (send-phase timeout — nothing
+            # was streamed yet). Clean 502 instead of a stack-trace 500.
+            if routed and gpu is not None:
+                gpu.end_request(queue_target, slot_token)
+                gpu.note_upstream_fail(queue_target)
+                if state.get("health") is not None:
+                    state["health"].record_failure(
+                        queue_target, f"no response headers ({type(_tex).__name__})",
+                        hard=not isinstance(_tex, httpx.ConnectTimeout))
+            if (state["model_affinity"].get(model) or {}).get("url") == queue_target:
+                state["model_affinity"].pop(model, None)
+            if (routed and target != UPSTREAM and isinstance(_tex, httpx.ConnectTimeout)
+                    and not getattr(request.state, "tried", None)):
+                request.state.failover_url = queue_target
+            events.log("error" if routed else "request", path=path, model=model, stream=stream,
+                       client=request.client.host if request.client else None,
+                       chosen_upstream=target, status=502,
+                       why=f"upstream timeout ({type(_tex).__name__}) — host accepted but never responded",
+                       duration_ms=round((time.monotonic() - t0) * 1000, 1))
+            return JSONResponse(
+                {"error": "upstream timeout: the chosen ollama host did not respond in time"},
+                status_code=502,
+            )
+        except BaseException as exc:
+            if send_watch is not None and not send_watch.done():
+                send_watch.cancel()
             if routed:
                 if gpu is not None:
-                    gpu.end_request(target)
+                    gpu.end_request(queue_target, slot_token)
+                    gpu.note_upstream_fail(queue_target)
+                    if (state["model_affinity"].get(model) or {}).get("url") == queue_target:
+                        state["model_affinity"].pop(model, None)
                 events.log("error", path=path, model=model, client=request.client.host if request.client else None,
                            chosen_upstream=target, why=f"proxy failure: {type(exc).__name__}: {exc}",
                            duration_ms=round((time.monotonic() - t0) * 1000, 1))
             raise
 
+    # ------------------------------------------------------------ render hosts (ComfyUI)
+    # Every front exposes its own ComfyUI at /comfy/*. The .11 front is the single entry point
+    # for video clients: /render/pick chooses a host, /render/<name>/comfy/* and
+    # /render/<name>/gpu/lease reach that host through its front. Clients never call peers.
+
+    async def _relay(request: Request, url: str):
+        body = await request.body()
+        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP}
+        req = state["client"].build_request(request.method, url, params=request.query_params,
+                                            content=body, headers=headers,
+                                            timeout=httpx.Timeout(600.0, connect=5.0))
+        try:
+            resp = await state["client"].send(req, stream=True)
+        except httpx.HTTPError as e:
+            return JSONResponse({"ok": False, "error": f"render host unreachable: {e}"}, status_code=502)
+
+        async def body_iter():
+            try:
+                async for chunk in resp.aiter_raw():
+                    yield chunk
+            finally:
+                await resp.aclose()
+        out_headers = {k: v for k, v in resp.headers.items() if k.lower() not in HOP}
+        return StreamingResponse(body_iter(), status_code=resp.status_code, headers=out_headers)
+
+    @app.api_route("/comfy/{path:path}", methods=["GET", "POST", "DELETE"])
+    async def comfy_local(path: str, request: Request):
+        """This host's ComfyUI, for the .11 front only (ComfyUI runs arbitrary graphs: never open it to the LAN)."""
+        if not _is_loopback(request):
+            return JSONResponse({"ok": False, "error": "comfy is local-only"}, status_code=403)
+        return await _relay(request, f"{COMFY_LOCAL}/{path}")
+
+    def _render_hosts() -> list[dict]:
+        gpu = state.get("gpu")
+        if gpu is None:
+            return [{"name": socket.gethostname(), "url": None, "is_self": True, "online": True}]
+        return [h for h in gpu.snapshot() if h.get("mode", "pull") == "pull" and (h.get("is_self") or h.get("url"))]
+
+    def _render_base(name: str) -> str | None:
+        for h in _render_hosts():
+            if h["name"] == name:
+                return None if h.get("is_self") else str(h["url"]).rstrip("/")
+        raise KeyError(name)
+
+    @app.get("/render/hosts")
+    async def render_hosts():
+        """Every render host: ComfyUI reachable?, GPU lease, free VRAM."""
+        async def probe(h):
+            base = COMFY_LOCAL if h.get("is_self") else f"{str(h['url']).rstrip('/')}/comfy"
+            try:
+                r = await asyncio.wait_for(state["client"].get(f"{base}/system_stats"), timeout=4.0)
+                dev = (r.json().get("devices") or [{}])[0] if r.status_code == 200 else {}
+                comfy = r.status_code == 200
+            except Exception:
+                dev, comfy = {}, False
+            lease = _read_lease() if h.get("is_self") else None
+            return {"name": h["name"], "is_self": bool(h.get("is_self")), "online": h.get("online", True),
+                    "comfy": comfy, "leased": bool(lease) if h.get("is_self") else bool(h.get("leased")),
+                    "vram_free_gb": round(dev.get("vram_free", 0) / 1e9, 1) if dev else None}
+        return {"hosts": list(await asyncio.gather(*(probe(h) for h in _render_hosts())))}
+
+    @app.get("/render/pick")
+    async def render_pick():
+        """Best host for the next render: ComfyUI up and GPU not leased; prefer the one with most free VRAM."""
+        hosts = (await render_hosts())["hosts"]
+        ready = [h for h in hosts if h["comfy"] and h["online"]]
+        free = sorted([h for h in ready if not h["leased"]], key=lambda h: -(h["vram_free_gb"] or 0))
+        if free:
+            return {"host": free[0]["name"], "busy": False, "hosts": hosts}
+        if ready:  # all busy: queue on the first ready host (the client waits for its lease)
+            return {"host": ready[0]["name"], "busy": True, "hosts": hosts}
+        self_name = next((h["name"] for h in hosts if h["is_self"]), None)
+        return {"host": self_name, "busy": False, "hosts": hosts, "note": "no ComfyUI reachable; client may start the local one"}
+
+    @app.api_route("/render/{name}/comfy/{path:path}", methods=["GET", "POST", "DELETE"])
+    async def render_comfy(name: str, path: str, request: Request):
+        if not _is_loopback(request):
+            return JSONResponse({"ok": False, "error": "render is local-only"}, status_code=403)
+        try:
+            base = _render_base(name)
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"unknown render host {name}"}, status_code=404)
+        return await _relay(request, f"{COMFY_LOCAL}/{path}" if base is None else f"{base}/comfy/{path}")
+
+    @app.api_route("/render/{name}/gpu/lease", methods=["GET", "POST", "DELETE"])
+    async def render_lease(name: str, request: Request):
+        try:
+            base = _render_base(name)
+        except KeyError:
+            return JSONResponse({"ok": False, "error": f"unknown render host {name}"}, status_code=404)
+        if base is None:  # this host: the normal lease (loopback rules apply)
+            if request.method == "GET":
+                return await gpu_lease_get()
+            if request.method == "POST":
+                return await gpu_lease_take(request)
+            return await gpu_lease_release(request, holder=request.query_params.get("holder", ""))
+        if not _is_loopback(request):
+            return JSONResponse({"ok": False, "error": "lease is local-only"}, status_code=403)
+        return await _relay(request, f"{base}/gpu/lease")
+
+    # Fleet control channel (join / heartbeat / signed releases / admin): only when FLEET_ROLE=hub|site-hub.
+    # Must be registered before the catch-all proxy route below.
+    try:
+        import fleet_node
+        if fleet_node.enabled() and not staging:
+            fleet_node.mount(app, lambda: [h.get("name") for h in (state["gpu"].hosts.load() if state.get("gpu") else [])], state)
+    except Exception as e:  # never let the optional control channel stop the front
+        print(f"fleet_node: control channel NOT mounted: {e}", flush=True)
+
     @app.api_route("/{path:path}",
                    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"])
     async def catchall(path: str, request: Request):
-        return await _proxy(request)
+        try:
+            return await _proxy(request)
+        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+            # local backend is down (stopped, crashed, conflicting unit): say so cleanly instead of a 500
+            return JSONResponse({"error": f"local ollama backend unavailable: {exc.__class__.__name__}"}, status_code=503,
+                                headers={"Retry-After": "10", "X-Fleet-Backend-Down": "1"})
 
     return app
 
@@ -813,17 +2801,18 @@ if __name__ == "__main__":
     import asyncio
     import uvicorn
 
-    host = os.environ.get("JEV_HOST", "0.0.0.0")
+    host = "127.0.0.1" if os.environ.get("FLEET_STAGING") == "1" else os.environ.get("JEV_HOST", "0.0.0.0")
     servers = [uvicorn.Config(app, host=host,
-                              port=int(os.environ.get("JEV_PORT", "11434")),
-                              log_level="warning")]
+                              port=int(os.environ.get("FRONT_PORT", os.environ.get("JEV_PORT", "11434"))),
+                              log_level="warning",
+                              timeout_graceful_shutdown=int(os.environ.get("JEV_SHUTDOWN_GRACE_S", "5")))]
 
     # Optional second HTTPS listener for push agents (fleet-agent.py).
     # Enable with JEV_TLS_PORT (e.g. 11443). Cert/key default to a self-signed
     # pair auto-generated next to this file; agents use FLEET_TLS_INSECURE=1
     # (or FLEET_CA_FILE=<hub cert>) when pushing over https.
     tls_port = os.environ.get("JEV_TLS_PORT")
-    if tls_port:
+    if tls_port and os.environ.get("FLEET_STAGING") != "1":
         tls_cert = os.environ.get("JEV_TLS_CERT")
         tls_key = os.environ.get("JEV_TLS_KEY")
         if not (tls_cert and tls_key):
@@ -843,3 +2832,6 @@ if __name__ == "__main__":
         await asyncio.gather(*(i.serve() for i in insts))
 
     asyncio.run(_serve_all(servers))
+    os._exit(0)  # never wait on leftover executor or non-daemon threads after the servers stop
+
+# wedge restart marker 2026-12-07 (benign)

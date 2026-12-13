@@ -11,3 +11,5 @@ strata_upstream.txt.local
 .env
 hub-*.pem
 hub-key.pem
+.scratchpad/
+.pytest_cache/
