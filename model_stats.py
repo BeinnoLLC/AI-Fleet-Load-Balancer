@@ -54,6 +54,8 @@ def classify(kind: str, status: Optional[int], why: str = "") -> str:
     w = (why or "").lower()
     if kind == "request" and status is not None and 200 <= status < 300:
         return "ok"
+    if any(x in w.replace("_", " ").replace("-", " ") for x in ("tunnel closed", "unreachable")):
+        return "fail"
     if status in NEUTRAL_STATUS:
         return "neutral"
     if any(x in w for x in ("does not support", "client disconnected", "client cancel", "no chat template")):
@@ -205,7 +207,11 @@ class ModelStats:
         now = self._now()
         with self._lock:
             cell = self._cells.get((_model_key(model), self._canon(url)))
+            host_cells = [c for (_, u), c in self._cells.items() if u == self._canon(url)]
             return dict(success_rate=rate, samples=count,
+                        success_count_24h=sum(c.last_ok > 0 and now - c.last_ok <= WINDOW_S for c in host_cells),
+                        error_count_15m=sum(c.last_fail > 0 and now - c.last_fail <= 900 for c in host_cells),
+                        speed_samples=sum(now - t <= WINDOW_S for t, _ in cell.tok_s) if cell else 0,
                         error_count=sum(v == 0 for t, v in cell.hist if now - t <= WINDOW_S) if cell else 0,
                         tok_s=_median([v for t, v in cell.tok_s if now - t <= WINDOW_S]) if cell else None,
                         p50_latency=_median([v for t, v in cell.ttft if now - t <= WINDOW_S]) if cell else None)

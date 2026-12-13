@@ -457,7 +457,7 @@ class FleetMonitor:
         self._record_history()
 
     def ingest_sample(self, name: str, gpus: list[dict], models: Optional[list] = None,
-                      yielded: Optional[dict] = None) -> bool:
+                      yielded: Optional[dict] = None, members: Optional[list] = None) -> bool:
         """Accept a pushed sample from a push-mode remote agent (out-of-LAN host).
 
         Mirrors what _poll_once does for pull hosts: update state so routing,
@@ -472,6 +472,7 @@ class FleetMonitor:
         self.state[name] = {"url": entry.get("url"), "gpus": gpus if isinstance(gpus, list) else [],
                             "ts": time.time(), "reachable": True, "is_self": False,
                             "mode": "push", "models": models if isinstance(models, list) else None,
+                            "members": members,
                             **({"yielded": bool(yielded.get("yielded")), "yield_until": yielded.get("yield_until"),
                                 "yield_reason": yielded.get("yield_reason"),
                                 "active_user": bool(yielded.get("active_user"))} if isinstance(yielded, dict) else {})}
@@ -695,7 +696,36 @@ class FleetMonitor:
             row["health"] = "KNOWN" if metrics.get("samples") else status
             if not self._upstream_ok(url, time.time()) or not self._serve_probe_ok(url, time.time()):
                 row["circuit"] = "open"
-            row["power_rank"] = cfg.get("power_rank", power_rank(row))
+            members = self.state.get(h["name"], {}).get("members")
+            if isinstance(members, list):
+                # These are the same state-frame nodes exposed as controller members
+                # by /gpu/devices. Never treat their combined VRAM as one GPU.
+                size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
+                eligible = []
+                for member in members:
+                    if (member.get("online") is not True or member.get("ollama_ok") is False
+                            or member.get("yielded") or member.get("leased")
+                            or member.get("user_active") or member.get("customer_active")
+                            or member.get("status") not in (None, "approved")):
+                        continue
+                    names = {model_key(m.get("name") if isinstance(m, dict) else m)
+                             for m in member.get("models") or []}
+                    if model_key(model) not in names:
+                        continue
+                    for g in sorted(member.get("gpus") or [], key=lambda g: g.get("memory_total_mb", 0), reverse=True):
+                        if (size and g.get("memory_total_mb", 0) >= (size * 1.2 + 1.5) * 1024
+                                and (g.get("temperature_c") or 0) < 83):
+                            eligible.append(dict(gpu_name=g.get("name"), vram_total_mb=g.get("memory_total_mb", 0), temp=g.get("temperature_c")))
+                            break
+                row.update(controller=True, cafe=True, slots=len(eligible), has_model=bool(eligible))
+                ranks = sorted(power_rank(g) for g in eligible)
+                row["power_rank"] = ranks[len(ranks) // 2] if ranks else 0
+                # Unavailable members must not make the whole controller hot.
+                row["temp"] = max((g["temp"] for g in eligible if g["temp"] is not None), default=None)
+            else:
+                row["power_rank"] = cfg.get("power_rank", power_rank(row))
+            row["cafe"] = row.get("cafe", cfg.get("cafe", False))
+            row["model_loaded"] = model_key(model) in loaded
             rows.append(row)
         return rows
 

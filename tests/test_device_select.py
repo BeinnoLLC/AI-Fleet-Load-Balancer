@@ -213,3 +213,110 @@ def test_front_hint_and_shed(monkeypatch, hint, header, tools, tier):
             assert r.status_code == 503
     asyncio.run(run())
     assert seen[0]['tier'] == tier
+
+
+@pytest.mark.parametrize('tier', ['trivial', 'light'])
+def test_light_fleet_order_and_loaded_preference(tier):
+    names = ['medianet-vm', 'sonic', 'vulcan-g0', 'vulcan-g1', 'raider']
+    ds = [device(n, 100 - i, controller=i == 0, model_loaded=i > 0) for i, n in enumerate(names)]
+    for i, expected in enumerate(ds):
+        assert select_device(list(reversed(ds[i:])), 'small', 3, tier)[0] == expected
+    ds[0]['active_user'] = True
+    assert choose(ds) == ds[1]
+    a, b = device('a', 10), device('b', 10, model_loaded=True)
+    assert choose([a, b]) == b
+    a['power_rank'] = 9
+    assert choose([a, b]) == a
+    assert infer_tier('small', 3) == 'light'
+
+
+def test_provisional_health_windows_and_speed():
+    now = [100000.]
+    stats = ModelStats(now=lambda: now[0])
+    a = device('cafe', 1, cafe=True)
+    a.update(temp=None, health='UNKNOWN')
+    stats.record('other', a['url'], 'ok')
+    def refresh():
+        a.update(stats.device_metrics('tiny', a['url']))
+    refresh()
+    assert choose([a]) == a
+    stats.note_perf('tiny', a['url'], tok_s=5)
+    stats.note_perf('tiny', a['url'], tok_s=5)
+    refresh()
+    assert choose([a]) == a
+    stats.note_perf('tiny', a['url'], tok_s=5)
+    refresh()
+    assert choose([a]) is None
+    assert select_device([a], 'big', 4, 'standard')[0] is None
+    stats.observe_event('error', dict(path='/api/chat', model='other', chosen_upstream=a['url'],
+                                    status=503, why='tunnel closed'))
+    refresh()
+    assert a['error_count_15m'] == 1
+    assert choose([a]) is None
+    now[0] += 901
+    refresh()
+    assert a['error_count_15m'] == 0
+    now[0] += 86400
+    refresh()
+    assert a['success_count_24h'] == 0
+    assert choose([a]) is None
+
+
+@pytest.mark.parametrize('why', ['tunnel closed', 'tunnel_closed', 'controller_unreachable', 'host unreachable'])
+def test_transport_errors_are_not_neutral(why):
+    from model_stats import classify
+    assert classify('error', 503, why) == 'fail'
+
+
+def test_controller_member_capacity(monkeypatch):
+    from device_select import power_rank
+    m, path = mk({}, {'tiny': 2, 'large': 9})
+    try:
+        members = [dict(name=f'medianet{i}', online=True, ollama_ok=True, status='approved',
+                        models=[{'name': 'tiny'}, {'name': 'large'}],
+                        gpus=[dict(name='RTX 3060', memory_total_mb=6144, temperature_c=40)])
+                   for i in range(1, 12)]
+        # A controller is identified from its state-frame nodes, independently of its name.
+        assert m.ingest_sample('sonic', [], [{'name': 'tiny'}], members=members)
+        row = next(d for d in m.device_candidates('tiny') if d['name'] == 'sonic')
+        assert row['controller'] and row['slots'] == 11
+        assert slots_for(row, 2) == 11
+        assert row['power_rank'] == power_rank({'gpu_name': 'RTX 3060'})
+        stats = ModelStats()
+        stats.record('tiny', row['url'], 'ok')
+        m.device_metrics = stats.device_metrics
+        monkeypatch.setenv('DEVICE_SELECT', 'weakest_capable')
+        assert m.pick_host(model='tiny') == row['url']
+        assert m._device_cap == 11
+        members[0]['yielded'] = True
+        members[1]['customer_active'] = True
+        members[2]['online'] = False
+        members[3]['ollama_ok'] = False
+        members[4]['gpus'][0]['memory_total_mb'] = 1024
+        members[5]['models'] = []
+        members[6]['gpus'][0]['temperature_c'] = 90
+        row = next(d for d in m.device_candidates('tiny') if d['name'] == 'sonic')
+        assert row['slots'] == 4
+        assert row['temp'] == 40
+        assert next(d for d in m.device_candidates('large') if d['name'] == 'sonic')['slots'] == 0
+        assert m.ingest_sample('sonic', [], [], members=[])
+        assert next(d for d in m.device_candidates('tiny') if d['name'] == 'sonic')['slots'] == 0
+    finally:
+        os.unlink(path)
+
+
+def test_provisional_health_replayed_from_events(tmp_path):
+    import sqlite3
+    now = 100000.
+    path = tmp_path / 'events.db'
+    with sqlite3.connect(path) as conn:
+        conn.execute('CREATE TABLE events (ts, kind, path, model, chosen_upstream, status, why, duration_ms)')
+        conn.executemany('INSERT INTO events VALUES (?,?,?,?,?,?,?,?)', [
+            (now - 3600, 'request', '/api/chat', 'tiny', 'u', 200, '', 10),
+            (now - 100, 'error', '/api/chat', 'other', 'u', 503, 'tunnel closed', 10),
+        ])
+    stats = ModelStats(now=lambda: now)
+    assert stats.load_from_db(str(path)) == 2
+    metrics = stats.device_metrics('tiny', 'u')
+    assert metrics['success_count_24h'] == 1
+    assert metrics['error_count_15m'] == 1

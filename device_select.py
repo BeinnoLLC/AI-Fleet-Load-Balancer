@@ -52,7 +52,7 @@ def infer_tier(model, size, hint=None, tier=None):
             or 'glm-4.7-flash' in (model or '').lower() or (size or 0) > 8):
         return 'heavy'
     return hint.get('tier') or (tier if tier in DEFAULTS['targets'] else
-                              ('light' if size and size <= 2 else 'standard' if size and size <= 5 else 'heavy'))
+                              ('light' if size and size <= 3 else 'standard' if size and size <= 5 else 'heavy'))
 
 
 def slots_for(device, size, cfg=None):
@@ -78,6 +78,7 @@ def power_rank(device):
 def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=None):
     c = {**DEFAULTS, **(cfg or {})}
     tier = infer_tier(model, model_size_gb, hint, tier)
+    light = tier in ('trivial', 'light') and bool(model_size_gb and model_size_gb <= 3)
     target = {**DEFAULTS['targets'], **c['targets']}[tier]
     scored, known, unknown = [], [], []
     for d in devices:
@@ -85,6 +86,8 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
         slots = slots_for(d, model_size_gb, c)
         if reserved and tier != 'heavy':
             slots = max(0, slots - c['reserve_slots_self'])
+        provisional = (light and d.get('success_count_24h', 0) >= 1
+                       and d.get('error_count_15m') == 0)
         why = None
         if pin is not None and pin not in (d.get('name'), d.get('url')):
             why = 'not pinned device'
@@ -96,18 +99,25 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
             why = 'hot'
         elif d.get('inflight', 0) >= slots:
             why = 'busy/headroom'
-        elif (d.get('error_count', 0) >= c['max_errors'] or
+        elif not provisional and (d.get('error_count', 0) >= c['max_errors'] or
               (d.get('success_rate') is not None and d['success_rate'] < c['min_success_rate'])):
             why = 'failing'
-        elif d.get('tok_s') is not None and d['tok_s'] < target:
+        elif (not (provisional and d.get('speed_samples', 0) < 3)
+              and d.get('tok_s') is not None and d['tok_s'] < target):
             why = 'slow'
         elif not d.get('has_model') and not (model_size_gb and
                 d.get('vram_free_mb', 0) >= (model_size_gb * c['context_factor'] + c['context_gb']) * 1024):
             why = 'does not fit'
-        unproven = (d.get('success_rate') is None or d.get('tok_s') is None
+        unproven = not provisional and (d.get('success_rate') is None or d.get('tok_s') is None
                     or d.get('temp') is None or d.get('health') == 'UNKNOWN')
         rank = (bool(reserved and tier != 'heavy'),
                 bool(d.get('secondary') and d.get('active_user')), power_rank(d), d.get('util') or 0, d.get('name', ''))
+        if light:
+            name = d.get('name', '').lower()
+            cafe = d.get('controller') or d.get('cafe') or (d.get('secondary') and name != 'sonic')
+            order = (0 if cafe and not d.get('active_user') else
+                     {'sonic': 1, 'vulcan-g0': 2, 'vulcan-g1': 3, 'vulcan': 3, 'raider': 5}.get(name, 4))
+            rank = (bool(d.get('active_user')), order, power_rank(d), bool(not d.get('model_loaded')), d.get('util') or 0, name)
         scored.append(dict(name=d.get('name'), reason=why or ('UNKNOWN' if unproven else 'capable'), rank=rank, slots=slots))
         if why is None:
             (unknown if unproven else known).append((rank, d))
