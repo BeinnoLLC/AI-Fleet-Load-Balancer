@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -102,6 +103,11 @@ def route_event(events, request_id, model, state, *, device=None, gpu_index=None
                 started_at=started_at, finished_at=finished_at,
                 latency_ms=latency_ms, wait_ms=wait_ms, fallback_from=fallback_from)
     events.log('route', model=model, why=json.dumps(data), duration_ms=latency_ms)
+
+
+# A route that logged queued/routed/started but never finished or errored is shown as "outcome not
+# reported" after this long instead of running forever (10 min default).
+ROUTE_EXPIRE_S = float(os.environ.get("FLEET_ROUTE_EXPIRE_S", "600"))
 
 
 def route_fields(eid, ts, kind, why, status, duration):
@@ -447,7 +453,7 @@ class DashboardData:
             finally:
                 c.close()
         except Exception as exc:
-            return {"queued": [], "active": [], "recent": [], "slots_total": slots_total,
+            return {"queued": [], "active": [], "recent": [], "expired": [], "slots_total": slots_total,
                     "transitions": [],
                     "error": f"{type(exc).__name__}: {exc}"}
         latest = {}
@@ -460,12 +466,15 @@ class DashboardData:
             if item["request_id"] not in latest:
                 latest[item["request_id"]] = item
         ordered = list(latest.values())
+        expired = [e for e in ordered if e["state"] in ("queued", "routed", "started") and now - e["ts"] > ROUTE_EXPIRE_S]
+        dead = {id(e) for e in expired}
+        ordered = [e for e in ordered if id(e) not in dead]
         queued = sorted((e for e in ordered if e["state"] == "queued"),
                         key=lambda e: e.get("queued_at") or e["ts"])
         active = sorted((e for e in ordered if e["state"] in ("routed", "started")),
                         key=lambda e: e.get("queued_at") or e["ts"])
         recent = [e for e in ordered if e["state"] in ("finished", "error")][:80]
-        return {"queued": queued, "active": active, "recent": recent,
+        return {"queued": queued, "active": active, "recent": recent, "expired": expired[:50],
                 "transitions": transitions, "slots_total": slots_total}
 
     def events_history(self, *, page=1, limit=50, event_type="", severity="",

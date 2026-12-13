@@ -1703,6 +1703,13 @@ def _build_app() -> FastAPI:
         slots = sum(h["slots"] for h in hosts) if hosts and all(isinstance(h.get("slots"), int) for h in hosts) else None
         return dash.routing_live(slots)
 
+    @app.get("/fleet/live")
+    async def fleet_live_feed(limit: int = 40):
+        """Read-only Live-tab feed: admission queue, in-flight per host, route lifecycle, recent decisions."""
+        import fleet_live_view
+        collected = fleet_live_view.collect(state.get("gpu"), state.get("queue"), _fleet_view(), _dash_name_of())
+        return await asyncio.to_thread(fleet_live_view.build, dash.db_path, collected, _dash_name_of(), limit=limit)
+
     @app.get("/gpu/events")
     async def gpu_events(limit: int = 50, kind: str = "", exclude: str = "gpu_ingest"):
         """Recent request/routing events from the SQLite log.
