@@ -1559,6 +1559,7 @@ async function loadDevices(){
 $('#t-preset').onchange=()=>$('#t-prompt').classList.toggle('hide',$('#t-preset').value!=='custom');
 $('#t-controller-filter').onchange=renderTests;
 async function runTestPair({d,m},batchId){
+  d=DEV.devices.find(current=>current.id===d.id);if(!inventoryVerified(d)||!d.models.some(current=>current.name===m.name)){$('#t-single-status').textContent='Inventory changed or expired. Refresh devices before testing.';renderTests();return}
   const key=testKey(d.id,m.name);if(TEST_PENDING.has(key))return;TEST_PENDING.add(key);const execution={id:batchId||'manual-'+Date.now()+'-'+Math.random().toString(36).slice(2),started:Date.now()};TEST_RESULTS.set(key,{running:true,pending:true,_uiRun:execution});$('#t-single-status').textContent=d.name||d.id;$('#t-single-status').append(' · '+m.name+' · waiting for server result');renderTests();
   const preset=$('#t-preset').value;
   const body={batch_id:batchId,device:d.id,controller:d.controller?.id||null,model:m.name,timeout_s:120,manual:true,...(preset==='custom'?{prompt:$('#t-prompt').value}:{preset})};
