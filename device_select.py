@@ -1,4 +1,5 @@
-"""Pure weakest-capable policy. Probe cadence is supplied by the caller, not global state."""
+"""Weakest-capable policy with caller-owned round-robin cursors and probe cadence."""
+from bisect import bisect_left
 import json
 import math
 import re
@@ -6,7 +7,8 @@ import re
 DEFAULTS = dict(targets=dict(trivial=40, light=30, standard=20, heavy=10),
                 max_temp=83, min_success_rate=.8, max_errors=3,
                 context_factor=1.2, context_gb=1.5, max_slots=6,
-                reserve_slots_self=1, probe_every=10)
+                reserve_slots_self=1, probe_every=10, band_tolerance=.25,
+                band_boundaries=None)
 
 
 def parse_hint(value):
@@ -75,14 +77,58 @@ def power_rank(device):
     return min(99, device.get('vram_total_mb', 0) / 1024 + (device.get('tok_s') or 0) / 10)
 
 
-def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=None):
+def capability_bands(devices, tier, cfg):
+    """Band the full inventory, so busy devices do not shift boundaries.
+
+    Default bands span [weakest rank, weakest rank * (1 + tolerance)].
+    Explicit boundaries are inclusive upper power-rank limits.
+    """
+    bands, anchors = {}, {}
+    boundaries = cfg.get('band_boundaries')
+    for d in sorted(devices, key=power_rank):
+        reserved = bool(tier != 'heavy' and
+                        (d.get('reserved_heavy') or 'raider' in d.get('name', '').lower()))
+        rank = power_rank(d)
+        if boundaries is not None:
+            band = bisect_left(sorted(boundaries), rank)
+        else:
+            if reserved not in anchors or rank > anchors[reserved] * (1 + cfg['band_tolerance']):
+                anchors[reserved] = rank
+            band = anchors[reserved]
+        bands[d['url']] = (reserved, band)
+    return bands
+
+
+def round_robin(candidates, bands, model, cursors):
+    band = min(bands[d['url']] for d, slots in candidates)
+    entries = []
+    for d, slots in candidates:
+        if bands[d['url']] == band:
+            # A normal host is one peer; a controller represents free PCs.
+            weight = slots - d.get('inflight', 0) if d.get('controller') else 1
+            for slot in range(weight):
+                entries.append(((d.get('name', ''), d['url'], slot), d))
+    entries.sort(key=lambda entry: entry[0])
+    key = (model, band)
+    previous = cursors.get(key)
+    if previous is None:
+        entry = min(entries, key=lambda entry: (entry[1].get('inflight', 0), entry[0]))
+    else:
+        entry = next((entry for entry in entries if entry[0] > previous), entries[0])
+    cursors[key] = entry[0]
+    return entry[1]
+
+
+def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=None, cursors=None):
     c = {**DEFAULTS, **(cfg or {})}
     tier = infer_tier(model, model_size_gb, hint, tier)
     light = tier in ('trivial', 'light') and bool(model_size_gb and model_size_gb <= 3)
     target = {**DEFAULTS['targets'], **c['targets']}[tier]
+    bands = capability_bands(devices, tier, c)
+    cursors = cursors if cursors is not None else {}
     scored, known, unknown = [], [], []
     for d in devices:
-        reserved = d.get('reserved_heavy', 'raider' in d.get('name', '').lower())
+        reserved = d.get('reserved_heavy') or 'raider' in d.get('name', '').lower()
         slots = slots_for(d, model_size_gb, c)
         if reserved and tier != 'heavy':
             slots = max(0, slots - c['reserve_slots_self'])
@@ -97,9 +143,9 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
             why = 'circuit/offline'
         elif d.get('temp') is not None and d['temp'] >= c['max_temp']:
             why = 'hot'
-        elif d.get('inflight', 0) >= slots:
+        elif d.get('active_user') or d.get('inflight', 0) >= slots:
             why = 'busy/headroom'
-        elif not provisional and (d.get('error_count', 0) >= c['max_errors'] or
+        elif (d.get('error_count', 0) >= c['max_errors'] or
               (d.get('success_rate') is not None and d['success_rate'] < c['min_success_rate'])):
             why = 'failing'
         elif (not (provisional and d.get('speed_samples', 0) < 3)
@@ -110,20 +156,13 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
             why = 'does not fit'
         unproven = not provisional and (d.get('success_rate') is None or d.get('tok_s') is None
                     or d.get('temp') is None or d.get('health') == 'UNKNOWN')
-        rank = (bool(reserved and tier != 'heavy'),
-                bool(d.get('secondary') and d.get('active_user')), power_rank(d), d.get('util') or 0, d.get('name', ''))
-        if light:
-            name = d.get('name', '').lower()
-            cafe = d.get('controller') or d.get('cafe') or (d.get('secondary') and name != 'sonic')
-            order = (0 if cafe and not d.get('active_user') else
-                     {'sonic': 1, 'vulcan-g0': 2, 'vulcan-g1': 3, 'vulcan': 3, 'raider': 5}.get(name, 4))
-            rank = (bool(d.get('active_user')), order, power_rank(d), bool(not d.get('model_loaded')), d.get('util') or 0, name)
+        rank = bands[d['url']]
         scored.append(dict(name=d.get('name'), reason=why or ('UNKNOWN' if unproven else 'capable'), rank=rank, slots=slots))
         if why is None:
-            (unknown if unproven else known).append((rank, d))
+            (unknown if unproven else known).append((d, slots))
     if known:
-        return min(known, key=lambda x: x[0])[1], 'weakest capable', scored
+        return round_robin(known, bands, model, cursors), 'weakest capable', scored
     sequence = c.get('request_index', 0)
     if unknown and sequence > 0 and sequence % max(10, c['probe_every']) == 0:
-        return min(unknown, key=lambda x: x[0])[1], 'UNKNOWN recovery probe', scored
+        return round_robin(unknown, bands, model, cursors), 'UNKNOWN recovery probe', scored
     return None, 'pinned device unavailable' if pin is not None else 'no proven capable device', scored

@@ -1012,7 +1012,8 @@ def _build_app() -> FastAPI:
 
     def _fleet_view() -> dict:
         gpu, health, queue = state.get("gpu"), state.get("health"), state.get("queue")
-        base = {"upstream": UPSTREAM, "jev_tag": JEV_TAG, "routing_policy": "fair-priority-queue-v2"}
+        base = {"upstream": UPSTREAM, "jev_tag": JEV_TAG, "routing_policy": "fair-priority-queue-v2",
+                "selection_counts": dict(getattr(gpu, "selection_counts", {}))}
         if gpu is None or health is None or queue is None:
             return {**base, "status": "ok", "routing": "disabled (local only)", "hosts": [], "queue": None}
         counts = gpu.inflight_counts()
@@ -1217,7 +1218,8 @@ def _build_app() -> FastAPI:
         return {
             "routing_enabled": True,
             "hosts": gpu.snapshot(),
-            "would_route_to": gpu.pick_host(),
+            "would_route_to": gpu.pick_host(preview=True),
+            "selection_counts": dict(gpu.selection_counts),
             "queue": [
                 {**q, "name": names.get(q["url"], q["url"])}
                 for q in gpu.queue_snapshot()

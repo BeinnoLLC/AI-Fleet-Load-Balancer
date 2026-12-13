@@ -274,6 +274,9 @@ class FleetMonitor:
         self.local_yield_fn = None  # set by the front: () -> {"yielded":..,"yield_until":..,"yield_reason":..}
         self.device_metrics = None
         self._device_request_index = 0
+        self._device_cursors = {}
+        self.selection_counts = {}
+        self._device_select_lock = threading.RLock()
         self.model_factor = None  # set by the front: (model, url) -> time-estimate multiplier >= 1 (model_stats)
         # Smart routing: per-host performance history (1 h rolling window) and a
         # model-size registry. tok_s = measured generation speed from proxied
@@ -731,7 +734,7 @@ class FleetMonitor:
 
     def pick_host(self, exclude_self: bool = False, model: Optional[str] = None,
                   expect_tokens: float = 250.0,
-                  exclude_urls: Optional[set] = None, *, tier=None, hint=None, pin=None, cfg=None) -> Optional[str]:
+                  exclude_urls: Optional[set] = None, *, tier=None, hint=None, pin=None, cfg=None, preview=False) -> Optional[str]:
         """Return the front URL of the host that should take the next job.
 
         Smart selection (user directive: never jump to the strongest GPU by
@@ -767,24 +770,32 @@ class FleetMonitor:
         """
         if os.environ.get("DEVICE_SELECT") == "weakest_capable":
             from device_select import select_device
-            self._device_request_index += 1
-            size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
-            devices = [d for d in self.device_candidates(model)
-                       if not (exclude_self and d.get("is_self"))
-                       and d["url"] not in (exclude_urls or set())]
-            try:
-                env_cfg = json.loads(os.environ.get("DEVICE_SELECT_CONFIG", "{}"))
-                if not isinstance(env_cfg, dict):
+            with self._device_select_lock:
+                if not preview:
+                    self._device_request_index += 1
+                size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
+                devices = [d for d in self.device_candidates(model)
+                           if not (exclude_self and d.get("is_self"))
+                           and d["url"] not in (exclude_urls or set())]
+                try:
+                    env_cfg = json.loads(os.environ.get("DEVICE_SELECT_CONFIG", "{}"))
+                    if not isinstance(env_cfg, dict):
+                        env_cfg = {}
+                except ValueError:
                     env_cfg = {}
-            except ValueError:
-                env_cfg = {}
-            chosen, self._last_note, self._device_scores = select_device(
-                devices, model, size, tier, hint, pin,
-                {"reserve_slots_self": int(os.environ.get("RESERVE_SLOTS_SELF", "1")),
-                 **env_cfg, **(cfg or {}), "request_index": self._device_request_index})
-            self._device_cap = next((r["slots"] for r in self._device_scores
-                                     if chosen and r["name"] == chosen["name"]), 0)
-            return chosen["url"] if chosen else None
+                chosen, note, scores = select_device(
+                    devices, model, size, tier, hint, pin,
+                    {"reserve_slots_self": int(os.environ.get("RESERVE_SLOTS_SELF", "1")),
+                     **env_cfg, **(cfg or {}), "request_index": self._device_request_index},
+                    cursors=dict(self._device_cursors) if preview else self._device_cursors)
+                if not preview:
+                    self._last_note, self._device_scores = note, scores
+                    self._device_cap = next((r["slots"] for r in scores
+                                             if chosen and r["name"] == chosen["name"]), 0)
+                if chosen and not preview:
+                    name = chosen["name"]
+                    self.selection_counts[name] = self.selection_counts.get(name, 0) + 1
+                return chosen["url"] if chosen else None
         self._reap_inflight()
         # fleet_hosts.json escape hatch: entry with "route": false never takes
         # LLM traffic (keeps GPU-reporter/link roles). Lives in the hosts file

@@ -3,8 +3,21 @@
 Opt in with `DEVICE_SELECT=weakest_capable`. With the flag absent, the previous
 routing policy is retained. No services need changing to run the unit tests.
 
-The pure policy in `device_select.py` ranks eligible devices by reserve status,
-active-user secondary status, then ascending GPU power. The monitor adapts cached
+The policy in `device_select.py` groups devices by ascending GPU power, then
+round-robins over qualifying peers in the weakest available band. Default bands
+start at the weakest remaining power rank and include ranks up to 1.25 times
+that anchor (inclusive); they do not chain overlapping 25% neighborhoods.
+Busy or unhealthy devices remain in the band inventory so temporary load does
+not shift the boundaries. A stronger band is used only when no peer in the weaker
+band qualifies. Active-user hosts are unavailable. Raider is always in a final,
+reserved partition for non-heavy requests, even with a low explicit power rank.
+
+Cursors belong to the monitor and are independent per model and band. Peers have
+a stable name/URL order; least-inflight breaks the initial tie, and subsequent
+picks advance to the next eligible peer. Each controller contributes one entry
+per free member slot, while each ordinary host contributes one entry. Thus 11
+free PCs behind medianet-vm receive 11 shares for each ordinary band peer's one.
+The caller can supply `cursors` to the policy directly for deterministic tests. The monitor adapts cached
 GPU readings, model inventory, model-specific request history and circuit state.
 Missing success or performance samples are UNKNOWN, not positive health evidence.
 An UNKNOWN candidate can receive a probe only when no proven candidate is free,
@@ -18,12 +31,14 @@ strict name/URL pins.
 field `hermes_route` accepts the same object. Header precedence applies; malformed
 hints fall back to inference. Body metadata and the header are removed before
 forwarding. Tools, review difficulty, glm-4.7-flash and models larger than 8 GB
-force heavy. Otherwise the default size tiers are <=2 GB light, <=5 GB standard,
+force heavy. Otherwise the default size tiers are <=3 GB light, <=5 GB standard,
 and heavy. Explicit valid tier hints can refine that classification.
 
 `DEVICE_SELECT_CONFIG` accepts a JSON object overriding `device_select.DEFAULTS`:
 `targets` (per-tier tok/s), `max_temp`, `min_success_rate`, `max_errors`,
-`context_factor`, `context_gb`, `max_slots`, `reserve_slots_self`, and `probe_every`.
+`context_factor`, `context_gb`, `max_slots`, `reserve_slots_self`, `probe_every`, `band_tolerance` (default `0.25`), and `band_boundaries`.
+For example, `"band_boundaries": [35, 55, 80]` defines inclusive upper rank
+limits and a final band above 80; it overrides the relative tolerance.
 Probe frequency is capped at one per ten calls even if configured more frequently.
 `RESERVE_SLOTS_SELF` defaults to 1; the JSON override takes precedence.
 Host configuration can set `power_rank`, `reserved_heavy`, `secondary`, `cafe`,
@@ -32,6 +47,27 @@ floor((VRAM GB - 1.5)/(model GB * 1.2)), clamped to 1..6.
 Raider defaults to reserved-heavy. Non-heavy requests leave its reserved slots
 unused, including during admission. Heavy requests use its normal capacity.
 Routing events persist the reason and tier in `why`.
+
+Selection totals appear as `selection_counts` (host name → count) on `/metrics`,
+`/status`, and `/gpu/fleet`. They count successful routing selections, including
+pins, recovery probes, and retry selections, rather than completed requests.
+Counters and cursors are in memory and reset when the monitor restarts. Status
+previews do not advance cursors, probe cadence, counters, or routing diagnostics.
+
+## Band round-robin validation
+
+Using `/home/hazemhagrass/workspace/openjev-ollama/.venv/bin/python` with
+`PYTHONPATH=.`:
+
+- `-m pytest -q tests/test_device_select.py`: 51 passed.
+- `-m pytest -q --continue-on-collection-errors`: 159 passed, 4 failed, 6 errors.
+  All unsuccessful cases are blocked by sandbox socket creation permissions;
+  their names match the previous validation record below (including the
+  collection error for `test_yield_routing_e2e.py`).
+
+Tests cover 30 requests split 10/10/10, escalation and recovery, unhealthy peers,
+configurable boundaries, independent model cursors, strict pins, Raider last,
+11:1 and partially busy controller weighting, counters, and read-only previews.
 
 ## Validation record
 

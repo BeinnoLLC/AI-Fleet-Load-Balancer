@@ -215,19 +215,109 @@ def test_front_hint_and_shed(monkeypatch, hint, header, tools, tier):
     assert seen[0]['tier'] == tier
 
 
-@pytest.mark.parametrize('tier', ['trivial', 'light'])
-def test_light_fleet_order_and_loaded_preference(tier):
-    names = ['medianet-vm', 'sonic', 'vulcan-g0', 'vulcan-g1', 'raider']
-    ds = [device(n, 100 - i, controller=i == 0, model_loaded=i > 0) for i, n in enumerate(names)]
-    for i, expected in enumerate(ds):
-        assert select_device(list(reversed(ds[i:])), 'small', 3, tier)[0] == expected
-    ds[0]['active_user'] = True
-    assert choose(ds) == ds[1]
-    a, b = device('a', 10), device('b', 10, model_loaded=True)
-    assert choose([a, b]) == b
-    a['power_rank'] = 9
-    assert choose([a, b]) == a
-    assert infer_tier('small', 3) == 'light'
+@pytest.mark.parametrize('tier', ['trivial', 'light', 'standard'])
+def test_band_round_robin(tier):
+    from collections import Counter
+    peers = [device('a', 30), device('b', 33), device('c', 37.5)]
+    cursors = {}
+    picks = [select_device(list(reversed(peers)), 'tiny', 2, tier, cursors=cursors)[0]['name']
+             for _ in range(30)]
+    assert picks == ['a', 'b', 'c'] * 10
+    assert Counter(picks) == {'a': 10, 'b': 10, 'c': 10}
+
+
+def test_band_escalation_and_recovery():
+    peers = [device('a', 30), device('b', 35), device('c', 40)]
+    cursors = {}
+    assert choose(peers, cursors=cursors) == peers[0]
+    peers[0]['inflight'] = 3
+    assert choose(peers, cursors=cursors) == peers[1]
+    peers[1]['inflight'] = 3
+    assert choose(peers, cursors=cursors) == peers[2]
+    peers[0]['inflight'] = 0
+    assert choose(peers, cursors=cursors) == peers[0]
+
+
+@pytest.mark.parametrize('tier', ['light', 'standard'])
+def test_raider_separate_last_band(tier):
+    peers = [device('raider', 1, reserved_heavy=False), device('a', 30), device('b', 90)]
+    for expected in [peers[1], peers[2], peers[0]]:
+        assert select_device(peers, 'tiny', 2, tier)[0] == expected
+        expected['inflight'] = 3
+
+
+def test_controller_free_slot_weighting():
+    from collections import Counter
+    peers = [device('medianet-vm', 30, controller=True), device('sonic', 32)]
+    peers[0].update(slots=11)
+    cursors = {}
+    assert Counter(choose(peers, cursors=cursors)['name'] for _ in range(36)) == {
+        'medianet-vm': 33, 'sonic': 3}
+    peers[0]['inflight'] = 9
+    cursors = {}
+    assert Counter(choose(peers, cursors=cursors)['name'] for _ in range(30)) == {
+        'medianet-vm': 20, 'sonic': 10}
+
+
+def test_configurable_bands_and_model_cursors():
+    peers = [device('a', 30), device('b', 40)]
+    cursors = {}
+    cfg = {'band_boundaries': [40, 80]}
+    assert choose(peers, cfg=cfg, cursors=cursors) == peers[0]
+    assert select_device(peers, 'other', 2, 'light', cfg=cfg, cursors=cursors)[0] == peers[0]
+    assert choose(peers, cfg=cfg, cursors=cursors) == peers[1]
+    cursors = {}
+    assert choose(peers, cfg={'band_tolerance': .5}, cursors=cursors) == peers[0]
+    assert choose(peers, cfg={'band_tolerance': .5}, cursors=cursors) == peers[1]
+
+
+def test_least_inflight_initial_tie_and_strict_pin():
+    peers = [device('a', 30), device('b', 31)]
+    peers[0]['inflight'] = 1
+    cursors = {}
+    assert choose(peers, cursors=cursors) == peers[1]
+    assert choose(peers, cursors=cursors) == peers[0]
+    assert choose(peers, pin='b', cursors=cursors) == peers[1]
+    peers[1]['inflight'] = 3
+    assert choose(peers, pin='b', cursors=cursors) is None
+
+
+def test_monitor_counters_and_read_only_metrics(monkeypatch):
+    import event_log
+    import ollama_front as front
+    real_log = event_log.EventLog
+    monkeypatch.setattr(event_log, 'EventLog', lambda *a, **kw: real_log(':memory:'))
+    monkeypatch.delenv('FLEET_STAGING', raising=False)
+    monkeypatch.setenv('DEVICE_SELECT', 'weakest_capable')
+    m, path = mk({}, {'tiny': 2})
+    peers = [device('a', 30), device('b', 31), device('c', 32)]
+    monkeypatch.setattr(m, 'device_candidates', lambda _: peers)
+    try:
+        for _ in range(30):
+            m.pick_host(model='tiny')
+        assert m.selection_counts == {'a': 10, 'b': 10, 'c': 10}
+        app = front._build_app()
+        endpoint = next(r.endpoint for r in app.routes if r.path == '/gpu/fleet')
+        state = inspect.getclosurevars(endpoint).nonlocals['state']
+        state['gpu'] = m
+        async def run():
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+                for route in ['/gpu/fleet', '/metrics', '/gpu/fleet']:
+                    response = await client.get(route)
+                    assert response.status_code == 200
+                    assert response.json()['selection_counts'] == {'a': 10, 'b': 10, 'c': 10}
+        before = dict(m._device_cursors)
+        before_diagnostics = (m._last_note, m._device_scores, m._device_cap)
+        asyncio.run(run())
+        assert m._device_cursors == before
+        assert (m._last_note, m._device_scores, m._device_cap) == before_diagnostics
+        assert m._device_request_index == 30
+        assert m.pick_host(model='tiny') == peers[0]['url']
+        assert m.selection_counts['a'] == 11
+        assert m.pick_host(model='tiny', pin='missing') is None
+        assert sum(m.selection_counts.values()) == 31
+    finally:
+        os.unlink(path)
 
 
 def test_provisional_health_windows_and_speed():
@@ -320,3 +410,18 @@ def test_provisional_health_replayed_from_events(tmp_path):
     metrics = stats.device_metrics('tiny', 'u')
     assert metrics['success_count_24h'] == 1
     assert metrics['error_count_15m'] == 1
+
+
+@pytest.mark.parametrize('field,value', [('temp', 83), ('tok_s', 29), ('error_count', 3)])
+def test_band_peers_must_all_be_unavailable_to_escalate(field, value):
+    peers = [device('a', 30), device('b', 35), device('c', 40)]
+    peers[0][field] = value
+    assert choose(peers) == peers[1]
+    peers[1][field] = value
+    assert choose(peers) == peers[2]
+
+
+def test_provisional_health_does_not_override_failure():
+    peer = device(success_count_24h=1, error_count_15m=0)
+    peer['error_count'] = 3
+    assert choose([peer]) is None
