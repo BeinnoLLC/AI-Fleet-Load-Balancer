@@ -2127,6 +2127,7 @@ def _build_app() -> FastAPI:
                 headers.pop("content-length", None)
         headers.pop("x-hermes-route", None)
         selection_cap = None
+        route_reason = 'peer hop'
         target = None
         if routed:
             expect = None
@@ -2141,6 +2142,7 @@ def _build_app() -> FastAPI:
                 target = UPSTREAM
             else:
                 target = _pick_upstream(model, expect_tokens=expect, hint=hint)
+                route_reason = getattr(state.get("gpu"), "_last_note", "selected")
                 selection_cap = getattr(state.get("gpu"), "_device_cap", None) if os.environ.get("DEVICE_SELECT") == "weakest_capable" else None
                 if target is None:
                     return JSONResponse({"error": "no capable device available"}, status_code=503,
@@ -2197,6 +2199,7 @@ def _build_app() -> FastAPI:
                 if await request.is_disconnected():
                     return Response(status_code=499)
                 target = _pick_upstream(model, expect_tokens=expect, hint=hint)
+                route_reason = getattr(state.get("gpu"), "_last_note", "selected")
                 selection_cap = getattr(state.get("gpu"), "_device_cap", None) if os.environ.get("DEVICE_SELECT") == "weakest_capable" else None
                 if target is None:
                     return JSONResponse({"error": "no capable device available"}, status_code=503,
@@ -2209,6 +2212,15 @@ def _build_app() -> FastAPI:
             return JSONResponse({"error": "this host is reserved for its user's GPU use; retry shortly or use another provider",
                                  "yield_until": st.get("yield_until")}, status_code=503,
                                 headers={"Retry-After": str(min(left, 30)), "X-Fleet-Yielded": "1"})
+        route_headers = {}
+        if routed and os.environ.get("DEVICE_SELECT") == "weakest_capable":
+            host = next((h for h in (gpu.snapshot() if gpu else [])
+                         if (target == UPSTREAM and h.get("is_self")) or h.get("url") == target), {})
+            route_headers = {
+                "x-served-by": host.get("name") or (FLEET_SELF_NAME or socket.gethostname()
+                                                    if target == UPSTREAM else target),
+                "x-route-reason": route_reason.split(';', 1)[0][:120],
+            }
         if routed and with_suppress:
             patch = await _num_ctx_variant(path, with_suppress, target)
             v1_native = None
@@ -2350,6 +2362,14 @@ def _build_app() -> FastAPI:
                 # burst of traffic stops landing here.
                 gpu.note_upstream_fail(queue_target)
             fwd = {k: v for k, v in resp.headers.items() if k.lower() not in HOP}
+            # Set only headers; leave the streaming iterator untouched. A peer's
+            # serving identity is more precise (e.g. a controller's worker).
+            if route_headers:
+                fwd.setdefault("x-served-by", route_headers["x-served-by"])
+                fwd["x-route-reason"] = route_headers["x-route-reason"]
+            else:
+                fwd.pop("x-served-by", None)
+                fwd.pop("x-route-reason", None)
             media_type_out = resp.headers.get("content-type")
             conv = None
             if (v1_native is not None and isinstance(model, str)

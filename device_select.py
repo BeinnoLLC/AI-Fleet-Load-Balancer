@@ -139,12 +139,18 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
             why = 'not pinned device'
         elif d.get('yielded') or d.get('leased'):
             why = 'yielded'
-        elif d.get('circuit', 'closed') != 'closed' or d.get('online') is False:
-            why = 'circuit/offline'
+        elif d.get('excluded'):
+            why = 'excluded'
+        elif d.get('circuit', 'closed') != 'closed':
+            why = d['circuit']
+        elif d.get('online') is False:
+            why = 'offline'
         elif d.get('temp') is not None and d['temp'] >= c['max_temp']:
             why = 'hot'
-        elif d.get('active_user') or d.get('inflight', 0) >= slots:
-            why = 'busy/headroom'
+        elif d.get('active_user'):
+            why = 'active user'
+        elif d.get('inflight', 0) >= slots:
+            why = f"full {d.get('inflight', 0)}/{slots}"
         elif (d.get('error_count', 0) >= c['max_errors'] or
               (d.get('success_rate') is not None and d['success_rate'] < c['min_success_rate'])):
             why = 'failing'
@@ -160,9 +166,17 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
         scored.append(dict(name=d.get('name'), reason=why or ('UNKNOWN' if unproven else 'capable'), rank=rank, slots=slots))
         if why is None:
             (unknown if unproven else known).append((d, slots))
-    if known:
-        return round_robin(known, bands, model, cursors), 'weakest capable', scored
     sequence = c.get('request_index', 0)
-    if unknown and sequence > 0 and sequence % max(10, c['probe_every']) == 0:
-        return round_robin(unknown, bands, model, cursors), 'UNKNOWN recovery probe', scored
-    return None, 'pinned device unavailable' if pin is not None else 'no proven capable device', scored
+    # Reserved devices remain last resort even when they have proven history.
+    for reserved in (False, True):
+        proven = [entry for entry in known if bands[entry[0]['url']][0] == reserved]
+        fresh = [entry for entry in unknown if bands[entry[0]['url']][0] == reserved]
+        if proven and fresh and sequence > 0 and sequence % max(1, c['probe_every']) == 0:
+            return round_robin(fresh, bands, model, cursors), 'UNKNOWN recovery probe', scored
+        if proven:
+            return round_robin(proven, bands, model, cursors), 'weakest capable', scored
+        if fresh:
+            return round_robin(fresh, bands, model, cursors), 'UNKNOWN fallback', scored
+    reason = 'pinned device unavailable' if pin is not None else 'no capable device available'
+    reasons = ', '.join(f"{d['name']}:{d['reason']}" for d in scored)
+    return None, f"{reason}; {reasons or 'no devices'}", scored

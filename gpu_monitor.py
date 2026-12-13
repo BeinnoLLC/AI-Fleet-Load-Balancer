@@ -774,9 +774,9 @@ class FleetMonitor:
                 if not preview:
                     self._device_request_index += 1
                 size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
-                devices = [d for d in self.device_candidates(model)
-                           if not (exclude_self and d.get("is_self"))
-                           and d["url"] not in (exclude_urls or set())]
+                devices = [dict(d, yielded=d.get('yielded') or (exclude_self and d.get('is_self')),
+                                excluded=d['url'] in (exclude_urls or set()))
+                           for d in self.device_candidates(model)]
                 try:
                     env_cfg = json.loads(os.environ.get("DEVICE_SELECT_CONFIG", "{}"))
                     if not isinstance(env_cfg, dict):

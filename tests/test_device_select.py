@@ -37,14 +37,43 @@ def test_skip_bad(field, value):
     assert choose([a, b]) == b
 
 
-def test_unknown_probe_only_after_known_unavailable():
+def test_unknown_probe_with_proven_devices():
     a, b = device(), device('strong', 2)
     a['success_rate'] = a['tok_s'] = None
-    assert choose([a, b], cfg={'request_index': 10}) == b
-    b['inflight'] = 3
     picks = [choose([a, b], cfg={'request_index': n}) for n in range(1, 31)]
-    assert sum(p is not None for p in picks) == 3
+    assert sum(p == a for p in picks) == 3
     assert picks[9] == a
+    assert choose([a, b], cfg={'request_index': 3, 'probe_every': 3}) == a
+
+
+@pytest.mark.parametrize('unavailable', [None, 'busy', 'failing'])
+def test_no_proven_fallback(unavailable):
+    a, b = device(), device('strong', 2)
+    a.update(success_rate=None, tok_s=None, temp=None, health='UNKNOWN')
+    if unavailable == 'busy':
+        b['inflight'] = 3
+    elif unavailable == 'failing':
+        b['error_count'] = 3
+    peers = [a, b] if unavailable else [a]
+    for n in range(1, 21):
+        assert choose(peers, cfg={'request_index': n}) == a
+    a.update(has_model=False)
+    assert choose(peers) == a
+    a.update(vram_free_mb=0)
+    assert choose(peers) is None
+
+
+def test_unknown_band_round_robin_and_raider_last():
+    peers = [device('a', 30), device('b', 31), device('strong', 80), device('raider', 100)]
+    for d in peers[:3]:
+        d.update(success_rate=None, tok_s=None, health='UNKNOWN')
+    cursors = {}
+    assert [choose(peers, cursors=cursors)['name'] for _ in range(6)] == ['a', 'b'] * 3
+    peers[2].update(success_rate=1, tok_s=50, health='KNOWN')
+    assert choose(peers) == peers[2]
+    for d in peers[:3]:
+        d['inflight'] = 3
+    assert choose(peers) == peers[3]
 
 
 def test_reserve_heavy_headroom_and_pins():
@@ -103,11 +132,11 @@ def test_monitor_metrics_health_and_flag(monkeypatch):
         m.device_metrics = stats.device_metrics
         assert stats.device_metrics('tiny', 'http://s:11435')['success_rate'] is None
         monkeypatch.setenv('DEVICE_SELECT', 'weakest_capable')
-        assert m.pick_host(model='tiny') is None
+        assert m.pick_host(model='tiny') == 'http://s:11435'
         for h in m.snapshot():
             stats.record('tiny', h['url'], 'ok')
             stats.note_perf('tiny', h['url'], tok_s=45)
-        assert m.pick_host(model='tiny') == 'http://s:11435'
+        assert m.pick_host(model='tiny') == 'http://v:11434'
         m.health = HealthRegistry()
         m.health.record_failure('http://s:11435', 'test', hard=True)
         assert m.pick_host(model='tiny') == 'http://v:11434'
@@ -146,7 +175,9 @@ def test_admission_request_capacity():
 
 @pytest.mark.parametrize('path', ['/api/chat', '/api/generate', '/v1/chat/completions'])
 @pytest.mark.parametrize('enabled', [False, True])
-def test_front_forwarding(monkeypatch, path, enabled):
+@pytest.mark.parametrize('stream', [False, True])
+@pytest.mark.parametrize('peer_hop', [False, True])
+def test_front_forwarding(monkeypatch, path, enabled, stream, peer_hop):
     import ollama_front as front
     import event_log
     real_log = event_log.EventLog
@@ -162,19 +193,41 @@ def test_front_forwarding(monkeypatch, path, enabled):
     state = closure['state']
     picker = closure['_pick_upstream']
     assert picker('tiny') is None if enabled else picker('tiny') == front.UPSTREAM
-    # A peer-hop request serves locally; exercise actual body forwarding without sockets.
+    # Exercise local peer hops and actual routing using only mocked backends.
+    monitor_path = None
+    if enabled and not peer_hop:
+        monitor, monitor_path = mk({}, {'tiny': 2})
+        state['gpu'] = monitor
+        state['queue'] = AdmissionQueue(monitor.inflight_counts, lambda _: 3,
+                                        monitor.begin_request, monitor.end_request)
     seen = []
+    chunks = [b'data: {"response":"ok"}\n\n', b'data: [DONE]\n\n'] if stream and path.startswith('/v1') else ([b'{"response":"ok"}\n', b'{"done":true}\n'] if stream else [b'{"response":"ok","done":true}'])
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in chunks:
+                yield chunk
     def handler(req):
         seen.append(json.loads(req.content))
-        return httpx.Response(200, json={'response': 'ok', 'done': True})
+        return httpx.Response(200, stream=Body())
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as backend:
             state['client'] = backend
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
-                r = await client.post(path, json={'model': 'tiny', 'hermes_route': 'malformed', 'stream': False},
-                                      headers={front.HOP_HEADER: '1'})
+                r = await client.post(path, json={'model': 'tiny', 'hermes_route': 'malformed', 'stream': stream},
+                                      headers={front.HOP_HEADER: '1'} if peer_hop else {})
                 assert r.status_code == 200
-    asyncio.run(run())
+                assert r.content == b''.join(chunks)
+                if enabled:
+                    assert r.headers['x-served-by'] == ((front.FLEET_SELF_NAME or front.socket.gethostname()) if peer_hop else 'sonic')
+                    assert r.headers['x-route-reason'] == ('peer hop' if peer_hop else 'UNKNOWN fallback')
+                else:
+                    assert 'x-served-by' not in r.headers
+                    assert 'x-route-reason' not in r.headers
+    try:
+        asyncio.run(run())
+    finally:
+        if monitor_path:
+            os.unlink(monitor_path)
     assert seen and all('hermes_route' not in p for p in seen)
 
 
@@ -349,7 +402,7 @@ def test_provisional_health_windows_and_speed():
     now[0] += 86400
     refresh()
     assert a['success_count_24h'] == 0
-    assert choose([a]) is None
+    assert choose([a]) == a
 
 
 @pytest.mark.parametrize('why', ['tunnel closed', 'tunnel_closed', 'controller_unreachable', 'host unreachable'])
@@ -425,3 +478,39 @@ def test_provisional_health_does_not_override_failure():
     peer = device(success_count_24h=1, error_count_15m=0)
     peer['error_count'] = 3
     assert choose([peer]) is None
+
+
+def test_front_rejection_reason_list(monkeypatch):
+    import event_log
+    import ollama_front as front
+    log = event_log.EventLog(':memory:')
+    monkeypatch.setattr(event_log, 'EventLog', lambda *a, **kw: log)
+    monkeypatch.delenv('FLEET_STAGING', raising=False)
+    monkeypatch.setenv('DEVICE_SELECT', 'weakest_capable')
+    monkeypatch.setattr(front, '_read_lease', lambda: None)
+    app = front._build_app()
+    endpoint = next(r.endpoint for r in app.routes if r.path == '/api/chat')
+    proxy = inspect.getclosurevars(endpoint).nonlocals['_proxy']
+    once = inspect.getclosurevars(proxy).nonlocals['_proxy_once']
+    state = inspect.getclosurevars(once).nonlocals['state']
+    m, path = mk({}, {'tiny': 2})
+    peers = [device(name) for name in ['raider', 'vulcan-g0', 'sonic', 'medianet-vm', 'vulcan-g1']]
+    peers[0]['yielded'] = peers[1]['yielded'] = True
+    peers[2].update(slots=2, inflight=2)
+    peers[3]['circuit'] = 'half_open'
+    peers[4]['inflight'] = 3
+    monkeypatch.setattr(m, 'device_candidates', lambda _: peers)
+    state['gpu'] = m
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url='http://test') as client:
+            r = await client.post('/api/chat', json={'model': 'tiny'})
+            assert r.status_code == 503
+            assert r.json() == {'error': 'no capable device available'}
+    try:
+        asyncio.run(run())
+        why = log.recent(kind='routing')[0]['why']
+        for reason in ['raider:yielded', 'vulcan-g0:yielded', 'sonic:full 2/2',
+                       'medianet-vm:half_open', 'vulcan-g1:full 3/3']:
+            assert reason in why
+    finally:
+        os.unlink(path)
