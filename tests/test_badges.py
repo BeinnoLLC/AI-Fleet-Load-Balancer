@@ -84,6 +84,7 @@ class Catalogue(unittest.TestCase):
         self.assertEqual(badges.resolve("http://192.168.1.12:11434", None), (None, "vulcan"))
         self.assertEqual(badges.resolve("http://127.0.0.1:11999", None), (None, None))
         self.assertEqual(badges.resolve("strata", name_of), (None, None))
+        self.assertEqual(badges.resolve("http://127.0.0.1:11435", lambda u: "local"), ("raider", "raider"))
 
 
 class Rules(Base):

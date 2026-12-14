@@ -109,7 +109,7 @@ def resolve(url: Optional[str], name_of: Optional[Callable] = None):
     if ".tunnel." in u:  # the Medianet site controller does not say which PC answered
         return None, "medianet-site"
     n = name_of(u) if name_of else u
-    if not n or n == u or n.startswith("http"):
+    if not n or n == u or n.startswith("http") or n in _NOT_HOSTS:  # unnamed, or "local" with no self name
         n = _FALLBACK_NAMES.get(u)
     if not n or n in _NOT_HOSTS:
         return None, None
