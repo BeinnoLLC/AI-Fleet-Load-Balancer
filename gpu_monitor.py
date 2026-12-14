@@ -342,6 +342,10 @@ class FleetMonitor:
         # Upstream health: hosts that just 500'd or timed out get a short
         # cooldown so a burst of failures stops hitting the same sick host.
         self.upstream_err: dict[str, float] = {}  # url -> last failure time.time()
+        # (site url, model key) -> time.time() until which that site controller is treated as
+        # not having the model: it answered "no PC available" for it (a capacity refusal, not
+        # a host failure, so it never touches upstream_err or the circuit breaker).
+        self.site_refusals: dict[tuple, float] = {}
         self.health = None      # fleet_lb.HealthRegistry, attached by the front
         self.on_release = None  # called after a slot is released (wakes the admission queue)
         # How long a booked slot is usually held, per url (EWMA of begin->end),
@@ -808,6 +812,26 @@ class FleetMonitor:
         if self.health is not None:
             self.health.record_success(url)
 
+    def note_site_refusal(self, url: str, model: Optional[str], ttl_s: float) -> None:
+        """A site controller refused this model ("no PC available"): skip it for that model for ttl_s."""
+        from fleet_lb import model_key
+        key = model_key(model)
+        if key and ttl_s > 0:
+            self.site_refusals[((url or "").rstrip("/"), key)] = time.time() + ttl_s
+
+    def site_refused(self, url: str, model: Optional[str], now_t: Optional[float] = None) -> bool:
+        from fleet_lb import model_key
+        key = model_key(model)
+        if not key:
+            return False
+        until = self.site_refusals.get(((url or "").rstrip("/"), key))
+        if until is None:
+            return False
+        if (now_t if now_t is not None else time.time()) >= until:
+            self.site_refusals.pop(((url or "").rstrip("/"), key), None)
+            return False
+        return True
+
     def _upstream_ok(self, url: str, now_t: float) -> bool:
         last = self.upstream_err.get(url)
         if last is None:
@@ -864,6 +888,8 @@ class FleetMonitor:
                 slots, eligible, _skipped = controller_members(members, model, size, _fa_knobs(),
                                                                aggregate=h.get("models"))
                 row.update(controller=True, cafe=True, slots=slots, has_model=bool(eligible))
+                if self.site_refused(url, model):
+                    row.update(has_model=False, site_refused=True)
                 ranks = sorted(power_rank(g) for g in eligible)
                 row["power_rank"] = ranks[len(ranks) // 2] if ranks else 0
                 # Unavailable members must not make the whole controller hot.
@@ -918,7 +944,7 @@ class FleetMonitor:
                     self._device_request_index += 1
                 size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
                 devices = [dict(d, yielded=d.get('yielded') or (exclude_self and d.get('is_self')),
-                                excluded=d['url'] in (exclude_urls or set()))
+                                excluded=d['url'] in (exclude_urls or set()) or bool(d.get('site_refused')))
                            for d in self.device_candidates(model)]
                 try:
                     env_cfg = json.loads(os.environ.get("DEVICE_SELECT_CONFIG", "{}"))

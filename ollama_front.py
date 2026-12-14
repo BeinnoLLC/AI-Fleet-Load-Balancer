@@ -402,6 +402,15 @@ def _warm_host(model, hosts, counts, affinity, now):
     return host["url"]
 
 
+def _is_site(gpu, url) -> bool:
+    """True for a site controller host (reports member PCs, e.g. medianet-vm)."""
+    u = str(url or "").rstrip("/")
+    for h in gpu.snapshot():
+        if (h.get("url") or "").rstrip("/") == u:
+            return isinstance((gpu.state.get(h.get("name")) or {}).get("members"), list)
+    return False
+
+
 def _hosts_with_model(model, hosts) -> list[dict]:
     """Filter hosts that have the requested model in their index.
     
@@ -721,6 +730,8 @@ def _build_app() -> FastAPI:
                     excluded[r["url"]] = f"yielded to its user ({ys.get('yield_reason') or 'user active'})"
                 elif u in failed:
                     excluded[r["url"]] = "already failed this request"
+                elif model and gpu.site_refused(u, model, now):
+                    excluded[r["url"]] = "site refused this model recently"
                 elif u in down:
                     excluded[r["url"]] = "circuit open (recent failures)"
                 elif r.get("is_self") and _read_lease():
@@ -847,6 +858,7 @@ def _build_app() -> FastAPI:
             excl |= health.down_urls()
         # a host with user activity is never a candidate: no warm/loaded/pick path may select it
         excl |= {(h.get("url") or "").rstrip("/") for h in snap if h.get("yielded")}
+        excl |= {(h.get("url") or "").rstrip("/") for h in snap if model and gpu.site_refused(h.get("url"), model)}
         # demote hosts that keep failing THIS model (one recovery probe per interval); yielded and
         # circuit-open hosts stay excluded regardless, this only ever removes more hosts
         _viable = [h["url"].rstrip("/") for h in snap_for_model
@@ -2526,7 +2538,9 @@ def _build_app() -> FastAPI:
         excluded for the retry (the local backend is the final fallback).
         """
         request.state.failover_url = None
-        for attempt in (0, 1):
+        request.state.site_refused_url = None
+        failover_used = False
+        for attempt in (0, 1, 2):
             tok = _EXCLUDE_URLS.set(frozenset(getattr(request.state, "tried", ())))
             try:
                 resp = await _proxy_once(request)
@@ -2534,7 +2548,8 @@ def _build_app() -> FastAPI:
                 # RemoteProtocolError here comes from send(): the peer hung up before any
                 # response header, so nothing reached the client and a retry elsewhere is safe.
                 bad = getattr(request.state, "chosen_url", None)
-                if attempt == 0 and bad:
+                if not failover_used and attempt < 2 and bad:
+                    failover_used = True
                     request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
                     events.log("routing", chosen_upstream="failover", model=None,
                                why=f"{bad} unreachable ({type(exc).__name__}); retrying on another host")
@@ -2542,8 +2557,16 @@ def _build_app() -> FastAPI:
                 raise
             finally:
                 _EXCLUDE_URLS.reset(tok)
+            refused = getattr(request.state, "site_refused_url", None)
+            if refused and attempt < 2:
+                # A site controller had no PC for this model: re-pick at once (next band);
+                # its health is untouched and its other models stay routable.
+                request.state.site_refused_url = None
+                request.state.tried = set(getattr(request.state, "tried", ())) | {refused}
+                continue
             bad = getattr(request.state, "failover_url", None)
-            if bad and attempt == 0:
+            if bad and not failover_used and attempt < 2:
+                failover_used = True
                 request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
                 request.state.failover_url = None
                 events.log("routing", chosen_upstream="failover", model=None,
@@ -2981,6 +3004,34 @@ def _build_app() -> FastAPI:
             status = resp.status_code
             if target == UPSTREAM and not diagnostic:  # tracked so a yielded host can abort in-flight work (user_yield.inflight_abort_s)
                 state.setdefault("local_resps", set()).add(resp)
+            if (routed and gpu is not None and target != UPSTREAM and model and status in (429, 503)
+                    and _is_site(gpu, queue_target)):
+                # A site controller's 503 may be a capacity refusal for THIS model ("no PC
+                # available"): read the small body to tell it apart from a real failure.
+                raw = b""
+                async for chunk in resp.aiter_raw():
+                    raw += chunk
+                    if len(raw) > 65536:
+                        break
+                await resp.aclose()
+                text = raw[:4096].decode("utf-8", "replace") if not resp.headers.get("content-encoding") else ""
+                if fleet_admission.is_site_refusal(status, text):
+                    gpu.end_request(queue_target, slot_token)
+                    emit_route('error')  # this attempt is over; the re-pick is a new route row
+                    ttl = fleet_admission.knobs()["site_refusal_ttl_s"]
+                    gpu.note_site_refusal(queue_target, model, ttl)
+                    site_name = next((h.get("name") for h in gpu.snapshot()
+                                      if (h.get("url") or "").rstrip("/") == str(queue_target).rstrip("/")), queue_target)
+                    detail = " ".join(text.split())[:160]
+                    events.log("routing", chosen_upstream=queue_target, model=model, status=status,
+                               client=request.client.host if request.client else None,
+                               why=(f"site refused this model: {site_name} answered {status} ({detail}); {model} treated as "
+                                    f"unavailable there for {ttl:.0f}s, other models stay routable, host health unchanged; re-picking"))
+                    request.state.site_refused_url = queue_target
+                    return JSONResponse({"error": f"site {site_name} has no PC for {model} right now ({detail})"},
+                                        status_code=status, headers={"Retry-After": "3"})
+                # Not a refusal: hand the already-read body on unchanged.
+                resp = httpx.Response(status, headers=resp.headers, stream=httpx.ByteStream(raw), request=resp.request)
             if (routed and gpu is not None and target != UPSTREAM
                     and not getattr(request.state, "tried", None)
                     and (status in (404, 502, 503, 504))

@@ -33,6 +33,7 @@ Policy (unchanged from the scheduler, applied to the fallbacks):
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -42,6 +43,17 @@ from gpu_monitor import usable_models
 
 
 SOFT_EXCLUSIONS = ("circuit", "failing this model recently", "cooling down after an upstream error")
+
+# A site controller (fleet_site.py) answers 503 "no PC available for this request" when none of
+# its PCs can take THIS model right now; "no PC is locked and free" is its whole-site yield
+# wording. Both are capacity answers about the request, never a sick host.
+SITE_REFUSAL = re.compile(r"no pc (?:is )?available|no pc is locked and free", re.I)
+
+
+def is_site_refusal(status, text) -> bool:
+    """True when a site controller declined the request for capacity rather than failing it."""
+    return status in (429, 503) and bool(SITE_REFUSAL.search(text or ""))
+
 
 def _num(name: str, default: float) -> float:
     try:
@@ -59,6 +71,7 @@ def knobs() -> dict:
         "default_hold_s": _num("FLEET_DEFAULT_HOLD_S", 30.0),
         "pc_slots": max(1, int(_num("FLEET_MEDIANET_PC_SLOTS", 1))),
         "accept_legacy": os.environ.get("FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY", "1") != "0",
+        "site_refusal_ttl_s": max(0.0, _num("FLEET_SITE_MODEL_REFUSAL_TTL_S", 300.0)),
     }
 
 
