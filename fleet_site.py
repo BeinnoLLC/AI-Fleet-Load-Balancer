@@ -26,6 +26,7 @@ import fleet_client as fc
 import fleet_models as fm
 import fleet_node as fn
 import fleet_platform as fp
+import fleet_site_pcmodels
 
 log = logging.getLogger("fleet_site")
 DEFAULT_PROFILES = [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192},
@@ -296,6 +297,7 @@ class Site:
             p["_model_inventory_received_monotonic"] = time.monotonic()
             vram = max([g.get("memory_total_mb", 0) for g in p["gpus"]] + [0]) / 1024.0 or p.get("vram_gb", 0)
             p["vram_gb"] = round(vram, 1)
+        fleet_site_pcmodels.note_sync(self, name, status)   # outside the lock: it takes site.lock itself
         jobs = [j for j in self.jobs.values() if j["node"] == name and j["status"] == "queued"]
         for j in jobs:
             j["status"] = "sent"
@@ -428,7 +430,8 @@ class Site:
         gp, models, slots, nodes, ygl = [], {}, 0, [], 0
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
-            nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")} | self._node_extra(n))
+            nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")} | self._node_extra(n)
+                         | fleet_site_pcmodels.node_fields(self, n))
             if not (on and p.get("ollama_ok") is True and self.inventory_routing(p) != "blocked"):
                 continue
             if y:
@@ -456,7 +459,7 @@ class Site:
     # ---- router ----
     @staticmethod
     def _model_gb(p: dict, model: str | None):
-        for m in p.get("models", []) or []:
+        for m in (p.get("pc_models") if isinstance(p.get("pc_models"), list) else p.get("models", [])) or []:
             if model and m.get("name") in (model, model + ":latest") and isinstance(m.get("size"), (int, float)) and m["size"] > 0:
                 return m["size"] / 1e9
         return None
@@ -471,7 +474,8 @@ class Site:
                 continue
             if self.fst._read()["nodes"].get(n, {}).get("status") != "approved":
                 continue
-            if model and not any(m.get("name") in (model, model + ":latest") for m in p.get("models", [])):
+            own = p.get("pc_models") if isinstance(p.get("pc_models"), list) else p.get("models", [])   # the PC's own list first
+            if model and not any(m.get("name") in (model, model + ":latest") for m in own or []):
                 continue
             if p.get("inflight", 0) >= 1:      # parallel 1 per PC: never queue behind a running job on a customer PC
                 continue

@@ -124,6 +124,8 @@ def cmd_site(a) -> int:
     if a.site_cmd == "enable":
         return subprocess.call([sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), "postinstall.py")])
     site = fleet_site.Site()
+    import fleet_site_pcmodels
+    fleet_site_pcmodels.start(site)   # per-PC model lists from each PC's own Ollama (heartbeat nodes)
     fleet_site.serve_lan(site, int(cfg.get("FLEET_SITE_PORT", "8097")))
     api = fleet_siteapi.Api(site, fleet_gizmo.Creds(), (cfg.get("FLEET_PC_FROM", "192.168.1.101"), cfg.get("FLEET_PC_TO", "192.168.1.111")))
     fleet_siteapi.serve_api(api, int(cfg.get("FLEET_API_PORT", "8098")), cfg.get("FLEET_API_BIND") or None, fleet_siteapi.edge_from_conf(cfg))
