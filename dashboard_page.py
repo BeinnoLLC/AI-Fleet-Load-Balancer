@@ -1072,7 +1072,7 @@ function renderHosts(d=OV){
 }
 function enrolledDevice(h){const ids=[h.device_id,h.node_id].filter(Boolean);if(ids.length)return DEV.devices.find(d=>ids.includes(d.id));const matches=DEV.devices.filter(d=>d.name===h.name&&(h.site?d.site===h.site:d.site==='home'));return matches.length===1?matches[0]:undefined}
 function inventoryVerified(d){if(d?.models_collected!==true||!Array.isArray(d.models))return false;const age=d.model_inventory_age_s;return d.model_inventory_status==='verified'&&Number.isFinite(age)&&age>=0&&age+(performance.now()-(d._receivedAt??0))/1000<(d.kind==='pc'?40:180)}
-function inventoryLabel(d){if(d?.model_inventory_status==='reported'&&Array.isArray(d.models))return d.models.length+' models · '+(d.model_inventory_label||'Reported by controller, not verified by agent');return inventoryVerified(d)?d.models.length+' models':'Inventory '+String(d?.model_inventory_status==='verified'?'stale':d?.model_inventory_status||'unverified').replace(/_/g,' ')}
+function inventoryLabel(d){if(d?.kind==='pc'&&d?.pc_models_source&&!inventoryVerified(d)&&Array.isArray(d.models)&&d.models.length)return flPcModels(d);if(d?.model_inventory_status==='reported'&&Array.isArray(d.models))return d.models.length+' models · '+(d.model_inventory_label||'Reported by controller, not verified by agent');return inventoryVerified(d)?d.models.length+' models':'Inventory '+String(d?.model_inventory_status==='verified'?'stale':d?.model_inventory_status||'unverified').replace(/_/g,' ')}
 function modelChip(h){const d=enrolledDevice(h);return `<a class="models-chip" href="#device/${encodeURIComponent(d?.id||'server:'+h.name)}">${esc(inventoryLabel(d))}</a>`}
 function hostAdditions(h){const d=enrolledDevice(h);return d?`<div class="device-states">${stateIcons(d)}</div><span class="sub">Heartbeat: ${d.states?.heartbeat_online===true?'online':d.states?.heartbeat_online===false?'offline':'unknown'} · inference: ${d.states?.inference_ready===true?'ready':d.states?.inference_ready===false?'not ready':'unknown'}</span>`:''}
 function hostSuccess(h,g){const d=enrolledDevice(h),gpu=d?.gpus.find(x=>x.index===g?.index);return successCell(gpu||{})}
@@ -2002,11 +2002,13 @@ function flPcState(d){
   if(s.heartbeat_online===true)return {c:'g',t:s.inference_ready===true?'ready':'online'};
   return {c:'d',t:'not collected'};
 }
+function flPcAge(s){return !Number.isFinite(s)?'age unknown':s<90?Math.round(s)+'s old':s<5400?Math.round(s/60)+'m old':Math.round(s/3600)+'h old'}
+function flPcModels(d){const n=Array.isArray(d?.models)?d.models.length:0,st=d?.model_inventory_status; if(d?.models_collected===true&&Array.isArray(d?.models))return n+' models verified'+(Number.isFinite(d.model_inventory_at)?' · '+new Date(d.model_inventory_at*1000).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit',second:'2-digit'}):''); if((st==='stale'||st==='offline'||st==='verified')&&d?.pc_models_source&&n)return n+' models · last PC list, '+flPcAge(d.model_inventory_age_s); if(st==='reported'&&n)return n+' models reported · unverified (controller list)'; return 'models unverified'}
 function flPcsHTML(pcs){
   if(!pcs.length)return '';
   const on=pcs.filter(d=>d.states&&d.states.heartbeat_online===true).length,busy=pcs.filter(d=>flNum(d.inflight)>0).length;
   return '<h4>Medianet PCs <span>'+on+' / '+pcs.length+' online · '+busy+' in use · requests are routed through the site controller, so per-PC chips are not collected</span></h4><div class="fl-pcgrid">'
-   +pcs.map(d=>{const s=flPcState(d);return '<div class="fl-pc '+s.c+'" data-k="'+esc(d.id)+'"><b title="'+esc(d.name)+'">'+esc(d.name)+'</b><span>'+esc(s.t)+(flNum(d.inflight)>0?' · '+d.inflight+' running':'')+'</span><br><span>'+(d.models_collected===true?(d.models||[]).length+' models verified':'models unverified')+'</span></div>'}).join('')+'</div>';
+   +pcs.map(d=>{const s=flPcState(d);return '<div class="fl-pc '+s.c+'" data-k="'+esc(d.id)+'"><b title="'+esc(d.name)+'">'+esc(d.name)+'</b><span>'+esc(s.t)+(flNum(d.inflight)>0?' · '+d.inflight+' running':'')+'</span><br><span title="'+esc((d.models||[]).map(m=>m&&m.name||m).join(', '))+'">'+esc(flPcModels(d))+'</span></div>'}).join('')+'</div>';
 }
 function flUnrepHTML(un,nr,epoch){
   if(!un.length&&!nr.length)return '';

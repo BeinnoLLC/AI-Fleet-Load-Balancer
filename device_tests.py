@@ -185,6 +185,9 @@ def inventory(hosts, nodes, sessions):
         inventory_source = p.get("model_inventory_source")
         if kind == "pc" and inventory_status == "reported":
             inventory_rows, inventory_source = legacy_inventory(p)
+        elif (kind == "pc" and inventory_status in ("stale", "offline") and p.get("pc_models_source")
+              and isinstance(p.get("model_inventory"), list)):
+            inventory_rows = p["model_inventory"]  # the PC's last own list, shown with its age; never routed while stale
         elif kind in ("pc", "server") and inventory_status != "verified":
             inventory_rows = []
         return {"id": identity, "name": p.get("name"), "kind": kind, "controller": controller,
@@ -198,6 +201,8 @@ def inventory(hosts, nodes, sessions):
                 "model_inventory_at": inventory_at, "model_inventory_age_s": pc_inventory_age(p) if kind == "pc" else (
                     round(time.time() - inventory_at, 1) if kind == "server" and inventory_at is not None else None),
                 "model_inventory_error": p.get("model_inventory_error"),
+                "pc_models_source": p.get("pc_models_source") if kind == "pc" else None,
+                "pc_models_stored": bool(p.get("pc_models_stored")) if kind == "pc" else None,
                 "_model_inventory_received_monotonic": time.monotonic(),
                 "gpus": [{"index": g.get("index"), "name": g.get("name"),
                           "vram_total_mb": g.get("memory_total_mb"), "vram_used_mb": g.get("memory_used_mb"),

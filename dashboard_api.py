@@ -603,7 +603,8 @@ def perf_summary(perf: dict, url: str) -> dict:
 TUNNEL_SUFFIX = ".tunnel.fleet"
 _SAFE_PC_KEYS = ("model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "installer_ok", "model_inventory", "name", "ip", "online", "status", "yielded", "yield_reason", "yield_until", "vram_gb", "gpu",
                  "gpus", "models", "loaded", "agent", "version", "last_seen_s_ago", "user", "customer_active",
-                 "gizmo", "gizmo_user", "installed", "ollama_ok", "slots", "inflight", "cpu_pct", "ram_used_mb", "ram_total_mb")
+                 "gizmo", "gizmo_user", "installed", "ollama_ok", "slots", "inflight", "cpu_pct", "ram_used_mb", "ram_total_mb",
+                 "pc_models_source", "pc_models_at", "pc_models_count", "pc_models_stored", "model_inventory_routing")
 
 
 def _host_of(url: Optional[str]) -> Optional[str]:
