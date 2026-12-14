@@ -29,6 +29,14 @@ import fleet_platform as fp
 import fleet_site_pcmodels
 
 log = logging.getLogger("fleet_site")
+def _request_max_s() -> float:
+    """Socket timeout for one relayed inference request (FLEET_REQUEST_MAX_S, default 1 h, as on the hub)."""
+    try:
+        return max(1.0, float(os.environ.get("FLEET_REQUEST_MAX_S", "3600")))
+    except ValueError:
+        return 3600.0
+
+
 def _is_embedding(model) -> bool:
     m = str(model or "").lower()
     return any(k in m for k in ("embed", "bge-", "bge:", "minilm", "e5-"))
@@ -578,7 +586,7 @@ class Site:
                 p["inflight"] += 1
             owner = _SiteResponse(self, n, p)
             try:
-                conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=300)
+                conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=_request_max_s())
                 owner.conn = conn
                 with self.lock:
                     self.conns.setdefault(n, set()).add(conn)

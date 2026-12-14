@@ -46,6 +46,15 @@ class Registry:
         return host.endswith(SUFFIX) and host[: -len(SUFFIX)] in self.sessions
 
 
+def _request_max_s() -> float:
+    """Longest a tunnelled request may wait for its response head (FLEET_REQUEST_MAX_S, default 1 h)."""
+    import os
+    try:
+        return max(1.0, float(os.environ.get("FLEET_REQUEST_MAX_S", "3600")))
+    except ValueError:
+        return 3600.0
+
+
 def _httpx():
     import httpx
     return httpx
@@ -92,7 +101,7 @@ def make_transport(reg: Registry):
             try:
                 await sess.send({"t": "req", "id": rid, "m": request.method, "p": request.url.raw_path.decode(), "h": hdrs,
                                  "b64": base64.b64encode(body).decode()})
-                rt = (request.extensions.get("timeout") or {}).get("read") or 300
+                rt = (request.extensions.get("timeout") or {}).get("read") or _request_max_s()
                 head = await asyncio.wait_for(q.get(), timeout=rt)
             except asyncio.TimeoutError:
                 sess.pending.pop(rid, None)
