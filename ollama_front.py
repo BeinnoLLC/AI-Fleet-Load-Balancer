@@ -2041,7 +2041,11 @@ def _build_app() -> FastAPI:
     async def fleet_live_feed(limit: int = 40):
         """Read-only Live-tab feed: admission queue, in-flight per host, route lifecycle, recent decisions."""
         import fleet_live_view
-        collected = fleet_live_view.collect(state.get("gpu"), state.get("queue"), _fleet_view(), _dash_name_of())
+        try:
+            devices = await device_inventory()
+        except Exception:
+            devices = None
+        collected = fleet_live_view.collect(state.get("gpu"), state.get("queue"), _fleet_view(), _dash_name_of(), devices)
         return await asyncio.to_thread(fleet_live_view.build, dash.db_path, collected, _dash_name_of(), limit=limit)
 
     @app.get("/gpu/events")
@@ -3161,18 +3165,19 @@ def _build_app() -> FastAPI:
             return 'url:' + str(qkey or tgt), cfg
         route_device, route_cfg = _route_device_for(target, queue_target)
         route_done = False
-        def emit_route(phase):
+        route_pc = None
+        def emit_route(phase, keep_start=False):
             nonlocal route_start, route_done
             if phase in ('finished', 'error'):
                 if route_done:
                     return  # exactly one terminal event per request
                 route_done = True
-            if phase == 'started':
+            if phase == 'started' and not keep_start:
                 route_start = time.time()
             if routed:
                 route_event(events, route_id, model, phase, device=route_device,
                             gpu_index=route_cfg.get('gpu_index'), queued_at=route_queued,
-                            started_at=route_start,
+                            started_at=route_start, pc=route_pc,
                             fallback_from=getattr(request.state, 'route_previous_device', None))
                 if phase == 'error':
                     request.state.route_previous_device = route_device
@@ -3306,6 +3311,7 @@ def _build_app() -> FastAPI:
                     else:
                         headers.pop(HOP_HEADER, None)
                     route_device, route_cfg = _route_device_for(target, queue_target)
+                    route_pc = None
                     if granted_url != first_choice:
                         route_reason = f"re-picked {granted_url} after {time.monotonic() - t0:.1f}s (first choice {first_choice} busy)"
                     route_headers = _route_headers_for(target, route_reason)
@@ -3407,6 +3413,12 @@ def _build_app() -> FastAPI:
                 # load the model) triggers a pick_host cooldown so the next
                 # burst of traffic stops landing here.
                 gpu.note_upstream_fail(queue_target)
+            if routed and (route_cfg.get('tunnel') or str(route_device).startswith('controller:')):
+                served = re.sub(r'[^A-Za-z0-9._-]', '', resp.headers.get('x-served-by') or resp.headers.get('x-fleet-pc') or '')[:64]
+                if served and served != str(route_device).split(':', 1)[-1]:
+                    route_pc = served  # the controller named the PC that serves this request
+                    if not route_done:
+                        emit_route('started', keep_start=True)  # same request, same start: the running row now names its PC
             fwd = {k: v for k, v in resp.headers.items() if k.lower() not in HOP}
             # Set only headers; leave the streaming iterator untouched. A peer's
             # serving identity is more precise (e.g. a controller's worker).

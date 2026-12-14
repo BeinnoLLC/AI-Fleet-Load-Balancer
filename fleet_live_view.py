@@ -11,17 +11,22 @@ Values the front does not measure stay None / "not collected"; nothing is
 estimated. This module has no import-time side effects and never writes.
 """
 
+import hashlib
+import json
+import os
 import re
 import sqlite3
 import time
 from typing import Any, Callable, Optional
+from urllib.parse import urlsplit
 
 from dashboard_api import ROUTE_EXPIRE_S, route_fields
 
 try:  # priority names live next to the admission queue
-    from fleet_lb import PRIORITY_NAMES
+    from fleet_lb import PRIORITY_NAMES, model_key
 except Exception:  # pragma: no cover - keeps the feed alive if the queue module moves
     PRIORITY_NAMES = {}
+    model_key = lambda name: name  # noqa: E731
 
 ROUTE_WINDOW_S = 3600          # lifecycle events considered
 ACTIVE_MAX_AGE_S = ROUTE_EXPIRE_S   # queued/routed/started with no finished/error this old: "outcome not reported"
@@ -34,8 +39,17 @@ DECISION_KINDS = ("routing", "error")
 NOT_COLLECTED = [
     "per-request tokens/s (only per-host recent medians exist)",
     "per-request GPU index on hosts that serve several GPUs behind one URL",
-    "request attribution for site/Medianet PCs (their work is routed through a controller)",
+    "per-PC slot capacity and queue depth (the controller does not report them)",
+    "which PC served a request when neither the controller header nor its per-PC busy state settles it (left on the site row)",
 ]
+EXPECTED_PCS = {"medianet-vm": [f"medianet{n}" for n in range(1, 12)]}
+LOADED_SOURCE = "controller report (Ollama /api/ps)"
+BASIS_HEADER = "x-served-by header"
+BASIS_BUSY = "controller per-PC busy state (unambiguous)"
+BASIS_DEVICE = "route device is the PC"
+INFLIGHT_BUSY_SOURCE = "controller per-PC busy state"
+PC_STATES = ("online", "offline", "user_active", "in_use", "not_reported", "unknown")
+_GPU_SUFFIX = re.compile(r"[\s_-]*(g|gpu)\s*\d+$", re.IGNORECASE)
 
 _URL = re.compile(r"https?://[^\s,;)]+")
 _SECRETISH = re.compile(
@@ -137,13 +151,15 @@ def read_decisions(db_path: str, name_of: Callable, limit: int, now: float) -> l
     return out
 
 
-def read_routes(db_path: str, now: float, limit: int = 4000) -> list[dict]:
+def read_routes(db_path: str, now: float, limit: int = 4000, strict: bool = False) -> list[dict]:
     """Latest lifecycle record per request id, newest first, with the first-seen queue time."""
     try:
         rows = _read(db_path,
                      "SELECT id,ts,model,why,duration_ms FROM events WHERE ts>=? AND kind='route' "
                      "ORDER BY id DESC LIMIT ?", (now - ROUTE_WINDOW_S, limit))
     except Exception:
+        if strict:
+            raise
         return []
     latest: dict = {}
     for eid, ts, model, why, duration in rows:          # newest first
@@ -175,7 +191,7 @@ def _decorate_route(item: dict, device_names: dict, now: float) -> dict:
     return {"request_id": item["request_id"], "short_id": _short(item["request_id"]), "model": item.get("model"),
             "state": state, "outcome": outcome, "stale": stale,
             "device": _device_id(item.get("device")), "device_name": device_names.get(item.get("device")),
-            "gpu_index": item.get("gpu_index"),
+            "gpu_index": item.get("gpu_index"), "pc": item.get("pc"),
             "from_device": _device_id(item.get("fallback_from")),
             "from_device_name": device_names.get(item.get("fallback_from")),
             "ts": item["ts"], "queued_at": item.get("queued_at"), "started_at": item.get("started_at"),
@@ -228,7 +244,62 @@ def _waiter_urls(w: Any) -> list:
     return [w.url] if getattr(w, "url", None) else []
 
 
-def collect(gpu: Any, queue: Any, view: dict, name_of: Callable) -> dict:
+def _machine_base(name: Any) -> str:
+    base = _GPU_SUFFIX.sub("", str(name or "")).strip()
+    return base or str(name or "")
+
+
+def _group_machines(hosts: list) -> None:
+    """Tag every host row with its physical machine: same declared machine or same address = same machine.
+
+    The address only decides the grouping; the key exposed to the page is a hash, never the address."""
+    parent: dict = {}
+
+    def root(k):
+        parent.setdefault(k, k)
+        while parent[k] != k:
+            parent[k] = parent[parent[k]]
+            k = parent[k]
+        return k
+
+    def tokens(h):
+        t = []
+        if h.get("_address"):
+            t.append("addr:" + str(h["_address"]).lower())
+        if h.get("_machine"):
+            t.append("machine:" + str(h["_machine"]).strip().lower())
+        return t or ["solo:" + str(h.get("name"))]
+
+    for h in hosts:
+        toks = tokens(h)
+        for other in toks[1:]:
+            parent[root(other)] = root(toks[0])
+        root(toks[0])
+    groups: dict = {}
+    for h in hosts:
+        groups.setdefault(root(tokens(h)[0]), []).append(h)
+    for members in groups.values():
+        declared = next((str(m["_machine"]).strip() for m in members if m.get("_machine") and str(m["_machine"]).strip()), None)
+        if declared:
+            key = "machine:" + re.sub(r"[^a-z0-9]+", "-", declared.lower()).strip("-")
+            name = declared
+        else:
+            if len(members) == 1:
+                name = str(members[0].get("name"))
+            else:
+                bases = list(dict.fromkeys(_machine_base(m.get("name")) for m in members))
+                name = bases[0] if len(bases) == 1 else " + ".join(bases)
+            anchor = next((m["_address"] for m in members if m.get("_address")), None)
+            key = ("host:" + hashlib.sha1(str(anchor).lower().encode()).hexdigest()[:10]) if anchor else "solo:" + str(members[0].get("name"))
+        name = host_label(name) or UNNAMED
+        for m in members:
+            m["machine"], m["machine_key"] = name, key
+    for h in hosts:
+        h.pop("_machine", None)
+        h.pop("_address", None)
+
+
+def collect(gpu: Any, queue: Any, view: dict, name_of: Callable, devices: Any = None) -> dict:
     """Pull plain data out of the live objects; the only place that touches their internals."""
     name_of = safe_names(name_of)
     now_wall, now_mono = time.time(), time.monotonic()
@@ -258,10 +329,15 @@ def collect(gpu: Any, queue: Any, view: dict, name_of: Callable) -> dict:
         cfg = cfg_by_url.get(url, {})
         name = row.get("name") or name_of(url)
         device_id = cfg.get("device_id") or ("server:" + name if name else None)
+        gi = cfg.get("gpu_index")
         hosts.append({"name": name, "device_id": device_id, "state": row.get("state"),
                       "slots": row.get("slots"), "inflight_count": row.get("inflight"),
                       "queue_depth": row.get("queued"), "route": row.get("route"),
-                      "booked_at": booked.get(url, [])})
+                      "booked_at": booked.get(url, []),
+                      "gpu_index": gi if isinstance(gi, int) and not isinstance(gi, bool) else None,
+                      "_machine": cfg.get("machine") or row.get("machine"),
+                      "_address": urlsplit(url).hostname if url else None})
+    _group_machines(hosts)
     waiters = None
     if queue is not None:
         try:
@@ -283,9 +359,244 @@ def collect(gpu: Any, queue: Any, view: dict, name_of: Callable) -> dict:
             snap = queue.snapshot()
         except Exception:
             snap = {}
-    return {"hosts": hosts, "waiters": waiters,
+    return {"hosts": hosts, "waiters": waiters, "devices": devices,
             "limits": (snap.get("limits") or None), "counters": (snap.get("counters") or None),
             "wait_s_last_500": snap.get("wait_s_last_500") or None}
+
+
+def expected_pcs() -> dict:
+    """Roster of PCs each controller should report; FLEET_LIVE_EXPECTED_PCS (JSON) overrides, invalid -> default."""
+    raw = os.environ.get("FLEET_LIVE_EXPECTED_PCS")
+    if raw:
+        try:
+            val = json.loads(raw)
+            if isinstance(val, dict) and all(isinstance(k, str) and isinstance(v, list) and all(isinstance(n, str) and n for n in v)
+                                             for k, v in val.items()):
+                return {k: list(v) for k, v in val.items()}
+        except Exception:
+            pass
+    return {k: list(v) for k, v in EXPECTED_PCS.items()}
+
+
+def _num(v: Any) -> Any:
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf") else None
+
+
+def _pc_roster(devices: Any) -> dict:
+    """Medianet PCs (inventory kind 'pc') plus placeholders for expected names the inventory lacks."""
+    if isinstance(devices, dict):
+        rows, ctrls = devices.get("devices") or [], devices.get("controllers") or []
+    elif isinstance(devices, list):
+        rows, ctrls = devices, []
+    else:
+        return {"collected": False, "pcs": [], "controllers": {}}
+    controllers: dict = {}
+    for c in ctrls:
+        if isinstance(c, dict) and c.get("name"):
+            controllers[str(c["name"])] = c.get("online") if isinstance(c.get("online"), bool) else None
+    pcs = []
+    for d in rows:
+        if not isinstance(d, dict):
+            continue
+        if d.get("kind") == "controller" and d.get("name"):
+            hb = (d.get("states") or {}).get("heartbeat_online")
+            controllers.setdefault(str(d["name"]), hb if isinstance(hb, bool) else None)
+        elif d.get("kind") == "pc":
+            site = d.get("site") or (d.get("controller") or {}).get("name")
+            pcs.append({"id": str(d.get("id") or d.get("name")), "name": host_label(str(d.get("name") or d.get("id")))[:64],
+                        "site": host_label(site) if site else None, "device": d})
+    have = {(e["site"], k) for e in pcs for k in (e["id"], e["name"])}
+    for site, names in expected_pcs().items():
+        for n in names:
+            if (site, n) not in have:
+                pcs.append({"id": n, "name": n, "site": site, "device": None})
+    return {"collected": True, "pcs": pcs, "controllers": controllers}
+
+
+def _attribute(r: dict, pc_by_key: dict, site_by_key: dict, pc_by_site: dict) -> None:
+    """Route -> PC (named by the controller's header, or the device is the PC) -> site controller. Never guessed."""
+    named = r.get("pc")
+    r["pc"], r["site"], r["attribution_basis"] = None, None, None
+    device = r.get("device")
+    site = site_by_key.get(device)
+    if site is None and isinstance(device, str) and device.startswith("controller:"):
+        site = host_label(device.split(":", 1)[1][:64])    # a controller the inventory does not list: still its site row
+    entry, basis = None, None
+    if isinstance(named, str) and named:
+        entry = pc_by_site.get((site, named)) if site else pc_by_key.get(named)
+        basis = BASIS_HEADER
+    if entry is None and device:
+        entry, basis = pc_by_key.get(device), BASIS_DEVICE
+    if entry is not None:
+        r["pc"], r["site"], r["device_name"], r["attribution_basis"] = entry["name"], entry["site"], entry["name"], basis
+    elif site is not None:
+        r["site"] = site
+
+
+def _controller_inflight(d: Any) -> Optional[int]:
+    """Per-PC busy count the controller reported for a PC that is online; None when it did not say."""
+    if not isinstance(d, dict):
+        return None
+    hb = (d.get("states") or {}).get("heartbeat_online")
+    v = d.get("inflight")
+    return v if hb is True and isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _attribute_by_busy_state(routes: list, roster: dict) -> None:
+    """Controller route with no PC name: attribute only when the controller's own busy state leaves one answer.
+
+    After the header-named requests are accounted for, exactly one started route through the controller must be
+    left and exactly one PC of that site must still report more in-flight work than the requests already placed on
+    it (and, when its model list is verified, hold the route's model). Anything else stays on the site row."""
+    for site in roster["controllers"]:
+        running = [r for r in routes if r["site"] == site and r["state"] in ("routed", "started") and not r["stale"]]
+        left = [r for r in running if not r["pc"]]
+        if len(left) != 1 or left[0]["state"] != "started":
+            continue
+        placed: dict = {}
+        for r in running:
+            if r["pc"]:
+                placed[r["pc"]] = placed.get(r["pc"], 0) + 1
+        busy = []
+        for e in roster["pcs"]:
+            n = _controller_inflight(e["device"]) if e["site"] == site else None
+            if n is not None and n - placed.get(e["name"], 0) >= 1:
+                busy.append(e)
+        if len(busy) != 1:
+            continue
+        e, r = busy[0], left[0]
+        d = e["device"]
+        if d.get("model_inventory_status") == "verified":
+            have = {model_key(m.get("name")) for m in d.get("models") or [] if isinstance(m, dict)}
+            if model_key(r.get("model")) not in have:
+                continue
+        r["pc"], r["device_name"], r["attribution_basis"] = e["name"], e["name"], BASIS_BUSY
+
+
+def _chip(r: dict, now: float) -> dict:
+    return {"request_id": r["request_id"], "short_id": r["short_id"], "model": r["model"], "state": r["state"],
+            "gpu_index": r["gpu_index"], "started_at": r["started_at"] or r["ts"],
+            "elapsed_s": round(max(0.0, now - (r["started_at"] or r["ts"])), 1),
+            "tokens_per_s": None, "outcome": r["outcome"], "rerouted_from": r["from_device_name"]}
+
+
+def _pc_chip(r: dict, now: float) -> dict:
+    return {**_chip(r, now), "attribution_basis": r.get("attribution_basis")}
+
+
+def _last_route(rows: list) -> Optional[dict]:
+    done = [r for r in rows if r["state"] in ("finished", "error", "started") and not r["stale"]]
+    if not done:
+        return None
+    r = max(done, key=lambda x: x["ts"])
+    return {"outcome": r["outcome"], "model": r["model"], "ts": r["ts"], "device": r["device_name"], "pc": r["pc"]}
+
+
+def _gpu_row(g: dict) -> dict:
+    return {"index": g.get("index") if isinstance(g.get("index"), (int, str)) and not isinstance(g.get("index"), bool) else None,
+            "name": str(g["name"])[:80] if g.get("name") else None,
+            "memory_total_mb": _num(g.get("vram_total_mb")), "memory_used_mb": _num(g.get("vram_used_mb")),
+            "utilization_pct": _num(g.get("gpu_util_pct")), "temperature_c": _num(g.get("gpu_temp_c"))}
+
+
+def _pc_state(hb: Any, user_active: Any, busy: bool) -> str:
+    if hb is False:
+        return "offline"
+    if user_active is True:
+        return "user_active"
+    if busy:
+        return "in_use"
+    return "online" if hb is True else "unknown"
+
+
+def _loaded_view(d: dict, now: float) -> dict:
+    lm = d.get("loaded_models")
+    names = [str(m["name"])[:60] for m in lm if isinstance(m, dict) and m.get("name")] if isinstance(lm, list) else None
+    at = _num(d.get("loaded_models_at"))
+    return {"loaded_models": names, "loaded_source": LOADED_SOURCE if names is not None else "not collected",
+            "loaded_age_s": round(max(0.0, now - at), 1) if names is not None and at is not None else None}
+
+
+def _build_pcs(roster: dict, routes: list, now: float, route_feed: bool) -> tuple:
+    running = [r for r in routes if r["state"] in ("routed", "started") and not r["stale"]]
+    pcs = []
+    for e in roster["pcs"]:
+        mine = [r for r in routes if r["pc"] == e["name"] and r["site"] == e["site"]]
+        chips = [_pc_chip(r, now) for r in sorted((r for r in running if r["pc"] == e["name"] and r["site"] == e["site"]),
+                                                  key=lambda r: r["started_at"] or r["ts"], reverse=True)] if route_feed else []
+        d = e["device"]
+        base = {"id": e["id"], "name": e["name"], "site": e["site"], "inflight_source": "route events", "inflight_unmatched": None,
+                "slots": None, "queue_depth": None, "last_route": _last_route(mine)}
+        if d is None:
+            pcs.append({**base, "reported": False, "online": None, "state": "not_reported", "inference_ready": None,
+                        "last_heartbeat": None, "gpus": [], "gpu_reported": False, "models_count": None,
+                        "models_status": "not_collected", "models_read_at": None, "models_age_s": None,
+                        "loaded_models": None, "loaded_source": "not collected", "loaded_age_s": None,
+                        "inflight_count": len(chips) if chips else None, "inflight": chips})
+            continue
+        states = d.get("states") or {}
+        hb = states.get("heartbeat_online") if isinstance(states.get("heartbeat_online"), bool) else None
+        gpus = [_gpu_row(g) for g in (d.get("gpus") or []) if isinstance(g, dict)]
+        models = d.get("models") if isinstance(d.get("models"), list) else []
+        status = d.get("model_inventory_status")
+        ctl = _controller_inflight(d)
+        if ctl is not None:
+            count, source, unmatched = ctl, INFLIGHT_BUSY_SOURCE, max(0, ctl - len(chips))
+        else:
+            count, source, unmatched = (len(chips) if route_feed else None), "route events", None
+        pcs.append({**base, "reported": True, "online": hb is True,
+                    "state": _pc_state(hb, states.get("user_active"), bool(chips) or (count or 0) >= 1),
+                    "inference_ready": states.get("inference_ready") if isinstance(states.get("inference_ready"), bool) else None,
+                    "last_heartbeat": (d.get("last_seen") or {}).get("heartbeat") or None,
+                    "gpus": gpus, "gpu_reported": bool(gpus),
+                    "models_count": len(models) if d.get("models_collected") is True or models else None,
+                    "models_status": status if status in ("verified", "stale", "reported", "offline") else "not_collected",
+                    "models_read_at": _num(d.get("model_inventory_at")),
+                    "models_age_s": round(_num(d.get("model_inventory_age_s")), 1) if _num(d.get("model_inventory_age_s")) is not None else None,
+                    **_loaded_view(d, now),
+                    "inflight_count": count, "inflight_source": source, "inflight_unmatched": unmatched, "inflight": chips})
+    online_of = dict(roster["controllers"])
+    for r in running:       # a controller named only by routes still gets its row: its requests never go to "device not reported"
+        if r["site"] and r["site"] not in online_of:
+            online_of[r["site"]] = None
+    sites = []
+    for name, online in online_of.items():
+        members = [p for p in pcs if p["site"] == name]
+        through = [r for r in routes if r["site"] == name]
+        unnamed = sorted((r for r in running if r["site"] == name and not r["pc"]), key=lambda r: r["started_at"] or r["ts"], reverse=True)
+        sites.append({"name": name, "online": online, "pcs_total": len(members),
+                      "pcs_online": sum(1 for p in members if p["online"]),
+                      "pcs_reported": sum(1 for p in members if p["reported"]),
+                      "inflight_count": len(unnamed) if route_feed else None,
+                      "inflight": [_chip(r, now) for r in unnamed] if route_feed else [],
+                      "last_route": _last_route(through)})
+    return pcs, sites
+
+
+def _sum_or_none(values: list) -> Any:
+    return None if any(not isinstance(v, int) or isinstance(v, bool) for v in values) else sum(values)
+
+
+def _build_machines(out_hosts: list) -> list:
+    """One entry per physical machine; aggregates are None as soon as one member is not collected."""
+    groups: dict = {}
+    for h in out_hosts:
+        groups.setdefault(h["machine_key"], []).append(h)
+    machines = []
+    for key, members in groups.items():
+        states = [m["state"] for m in members]
+        if any(st is None for st in states):
+            state = None
+        elif len(set(states)) == 1:
+            state = states[0]
+        else:
+            state = "degraded"
+        machines.append({"key": key, "name": members[0]["machine"], "kind": "server", "state": state,
+                         "hosts": [m["name"] for m in members],
+                         "slots": _sum_or_none([m["slots"] for m in members]),
+                         "inflight_count": _sum_or_none([m["inflight_count"] for m in members]),
+                         "queue_depth": _sum_or_none([m["queue_depth"] for m in members])})
+    return machines
 
 
 def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, now: Optional[float] = None) -> dict:
@@ -296,7 +607,10 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
     hosts = collected.get("hosts") or []
     device_names = {h["device_id"]: h["name"] for h in hosts if h.get("device_id")}
     decisions = read_decisions(db_path, name_of, limit, now)
-    raw_routes = read_routes(db_path, now)
+    try:
+        raw_routes, route_feed = read_routes(db_path, now, strict=True), True
+    except Exception:
+        raw_routes, route_feed = [], False
     for r in raw_routes:  # names for devices only seen in events (PCs, retired hosts)
         for key in ("device", "fallback_from"):
             if r.get(key) and r[key] not in device_names:
@@ -334,7 +648,19 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
                             "queued_at": r["queued_at"],
                             "targets": [r["device_name"]] if r["device_name"] else [], "any_capable": not r["device_name"]})
 
-    running = [r for r in routes if r["state"] in ("routed", "started") and not r["stale"]]
+    roster = _pc_roster(collected.get("devices"))
+    pc_by_key, site_by_key, pc_by_site = {}, {}, {}
+    for e in roster["pcs"]:
+        for k in (e["id"], e["name"]):
+            pc_by_key.setdefault(k, e)
+            pc_by_site.setdefault((e["site"], k), e)
+    for name in roster["controllers"]:
+        site_by_key["controller:" + name] = site_by_key["server:" + name] = name
+    for r in routes:
+        _attribute(r, pc_by_key, site_by_key, pc_by_site)
+    _attribute_by_busy_state(routes, roster)
+
+    running = [r for r in routes if r["state"] in ("routed", "started") and not r["stale"] and not r["pc"] and not r["site"]]
     by_device: dict = {}
     for r in running:
         by_device.setdefault(r["device"], []).append(r)
@@ -345,28 +671,32 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
         confirmed = isinstance(count, int)
         if confirmed:
             chips_src = chips_src[:count]
-        chips = [{"request_id": r["request_id"], "short_id": r["short_id"], "model": r["model"], "state": r["state"],
-                  "gpu_index": r["gpu_index"], "started_at": r["started_at"] or r["ts"],
-                  "elapsed_s": round(max(0.0, now - (r["started_at"] or r["ts"])), 1),
-                  "tokens_per_s": None, "outcome": r["outcome"], "rerouted_from": r["from_device_name"]} for r in chips_src]
+        chips = [_chip(r, now) for r in chips_src]
         out_hosts.append({"name": h["name"], "device_id": h["device_id"], "state": h["state"], "slots": h["slots"],
                           "inflight_count": count, "queue_depth": h["queue_depth"], "route": h["route"],
                           "booked_at": h["booked_at"], "inflight": chips,
+                          "machine": h.get("machine") or h["name"],
+                          "machine_key": h.get("machine_key") or "solo:" + str(h["name"]),
+                          "gpu_index": h.get("gpu_index"),
                           "inflight_unmatched": max(0, count - len(chips)) if confirmed else None})
     unattributed = [{"request_id": r["request_id"], "short_id": r["short_id"], "model": r["model"], "state": r["state"],
                      "device_reported": bool(r["device"]),
                      "device": r["device_name"] or r["device"], "started_at": r["started_at"] or r["ts"],
                      "elapsed_s": round(max(0.0, now - (r["started_at"] or r["ts"])), 1)}
                     for rows in by_device.values() for r in rows]
+    pcs, sites = _build_pcs(roster, routes, now, route_feed)
     return {"ts": now, "sample": False,
-            "collected": {"queue": waiters is not None, "inflight_counts": any(isinstance(h.get("inflight_count"), int) for h in hosts)},
+            "collected": {"queue": waiters is not None, "inflight_counts": any(isinstance(h.get("inflight_count"), int) for h in hosts),
+                          "pcs": roster["collected"]},
             "queue": {"source": source, "depth": len(entries), "entries": entries[:100],
                       "limits": collected.get("limits"), "counters": collected.get("counters"),
                       "wait_s_last_500": collected.get("wait_s_last_500")},
-            "hosts": out_hosts, "unattributed_inflight": unattributed,
+            "hosts": out_hosts, "machines": _build_machines(out_hosts), "pcs": pcs, "sites": sites,
+            "unattributed_inflight": unattributed,
             "routes": [r for r in routes if r["state"] in ("finished", "error", "routed", "started") and not r["stale"]][:80],
             "not_reported": [{"request_id": r["request_id"], "short_id": r["short_id"], "model": r["model"], "last_state": r["state"],
-                              "device_reported": bool(r["device"]), "device": r["device_name"] or r["device"],
+                              "site": r["site"], "device_reported": bool(r["device"]) and not (r["site"] and not r["pc"]),
+                              "device": r["device_name"] or r["device"],
                               "last_event_at": r["ts"], "age_s": round(max(0.0, now - r["ts"]), 1),
                               "outcome": "not_reported"} for r in routes if r["stale"]][:30],
             "decisions": decisions,

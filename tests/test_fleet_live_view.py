@@ -76,7 +76,7 @@ def test_snapshot_shape_queue_inflight_and_decisions(tmp_path):
     data = fleet_live_view.build(log.db_path, fleet_live_view.collect(gpu, queue, _view(), name_of), name_of, limit=20)
 
     assert set(data) >= {"ts", "sample", "collected", "queue", "hosts", "routes", "decisions", "unattributed_inflight", "not_collected"}
-    assert data["sample"] is False and data["collected"] == {"queue": True, "inflight_counts": True}
+    assert data["sample"] is False and data["collected"] == {"queue": True, "inflight_counts": True, "pcs": False}
     q = data["queue"]
     assert q["source"] == "admission queue" and q["depth"] == 1
     entry = q["entries"][0]
@@ -135,7 +135,7 @@ def test_without_live_objects_values_are_not_collected(tmp_path):
     log = EventLog(str(tmp_path / "e.db"))
     route_event(log, "r1", "m", "queued", queued_at=time.time() - 2)
     data = fleet_live_view.build(log.db_path, fleet_live_view.collect(None, None, {"hosts": []}, name_of), name_of)
-    assert data["collected"] == {"queue": False, "inflight_counts": False}
+    assert data["collected"] == {"queue": False, "inflight_counts": False, "pcs": False}
     assert data["queue"]["source"] == "route events" and data["queue"]["entries"][0]["client"] is None
     assert data["hosts"] == []
     log.close()
@@ -191,7 +191,9 @@ def test_fleet_live_endpoint_shape_and_read_only(tmp_path, monkeypatch):
     ok, bad = asyncio.run(run())
     assert ok.status_code == 200
     body = ok.json()
-    assert set(body) >= {"ts", "sample", "collected", "queue", "hosts", "routes", "decisions", "not_collected"}
+    assert set(body) >= {"ts", "sample", "collected", "queue", "hosts", "routes", "decisions", "not_collected", "pcs", "sites", "machines"}
+    assert isinstance(body["collected"]["pcs"], bool) and isinstance(body["pcs"], list) and isinstance(body["sites"], list)
+    assert "http://" not in json.dumps(body["pcs"] + body["sites"])
     assert body["sample"] is False and body["collected"]["queue"] is False   # staging has no admission queue
     assert body["queue"]["source"] == "route events" and body["hosts"] == []
     assert bad.status_code in (403, 405)
@@ -339,12 +341,10 @@ const un=flUnrepHTML([{request_id:'b50e642e38c24697ac2b6b650c94fc00',model:'qwen
   [{request_id:'old',model:'llama3.2:3b',last_state:'started',device_reported:false,device:null,age_s:900}],epoch);
 assert(un.includes('Device not reported')&&un.includes('device not reported · started')&&un.includes('outcome not reported')&&un.includes('qwen3:0.6b')&&!un.includes('Unassigned'));
 assert.equal(flUnrepHTML([],[],epoch),'');
-// ticker, pcs, kpis
+// ticker, kpis
 const row=flTickerHTML({id:1,ts:1,outcome:'shed',model:'glm',host:null,client:null,why:'all <busy>'});
 assert(row.includes('fl-oc shed')&&row.includes('Shed')&&row.includes('all &lt;busy&gt;'));
 assert(flTickerHTML({id:2,ts:1,outcome:'not_reported'}).includes('Outcome not reported'));
-const pcs=flPcsHTML([{id:'p1',name:'pc1',states:{heartbeat_online:true,inference_ready:true},inflight:0,models_collected:false},{id:'p2',name:'pc2',states:{heartbeat_online:false},inflight:null,models_collected:false}]);
-assert(pcs.includes('1 / 2 online')&&pcs.includes('models unverified')&&pcs.includes('offline'));
 const g={tx:7,ly:100,anchors:new Map([['A',{cx:50,top:200,rail:184}],['B',{cx:300,top:200,rail:184}],['C',{cx:50,top:400,rail:384}]])};
 assert.equal(flPathTo(g,'C'),'M7 100V384H50.0V400.0');
 assert.equal(flReroutePath(g,'B','C'),'M300.0 200.0V184H7V384H50.0V400.0');
@@ -361,9 +361,6 @@ const tie=[mk('X',1,2,0),mk('Y',1,2,0),mk('Z',1,2,0)];
 const first=flSortCards(tie,null,[]).map(c=>c.key);
 assert.deepEqual(flSortCards(tie.slice().reverse(),null,first).map(c=>c.key),first);   // same scores, shuffled input: unchanged order
 assert.deepEqual(flSortCards(tie,null,['Z','X','Y']).map(c=>c.key),['Z','X','Y']);
-const pcOrder=flSortPcs([{id:'a',name:'a',inflight:0},{id:'b',name:'b',inflight:1},{id:'c',name:'c',inflight:0},{id:'d',name:'d',inflight:null}],[]);
-assert.deepEqual(pcOrder.map(p=>p.id),['b','a','c','d']);
-assert.deepEqual(flSortPcs([{id:'a',name:'a',inflight:0},{id:'c',name:'c',inflight:0}].reverse(),['a','c']).map(p=>p.id),['a','c']);
 console.log('render ok');
 """
 

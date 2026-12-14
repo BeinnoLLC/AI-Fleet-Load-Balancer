@@ -41,6 +41,10 @@ HOSTS = [  # name, device url, slots, GPU, loaded models, tok/s median
 ]
 MODELS = ["glm-4.7-flash", "qwen3:8b", "llama3.2:3b", "gemma3:1b", "qwen3.5:9b", "nomic-embed-text"]
 CLIENTS = ["hermes-root", "hermes-sp", "beinno-api", "codex-review", "10.0.0.x|python-httpx"]
+PC_MODELS = ["qwen3:8b", "qwen3:4b", "qwen3:1.7b", "qwen3:0.6b", "llama3.2:3b", "llama3.2:1b", "gemma3:1b", "gemma3:4b", "phi4-mini",
+             "mistral:7b", "deepseek-r1:7b", "deepseek-r1:1.5b", "smollm2:1.7b", "nomic-embed-text", "granite3.3:2b", "qwen2.5-coder:3b", "tinyllama"]
+SITE = "medianet-vm"
+LAB = "medianet-lab"
 T0 = time.time() - 90
 STEP = 0.25
 
@@ -131,7 +135,77 @@ def write_db(path, reqs, events, now):
     for i, st in enumerate(("queued", "routed", "started")):   # same shape, but 15 minutes old: expired
         at(now - 900 + i, "route", model="llama3.2:3b", why=json.dumps({"request_id": "old-" + "ab" * 14, "model": "llama3.2:3b", "state": st, "device": None,
                                                                       "queued_at": now - 900, "started_at": now - 898 if st == "started" else None}))
+    pc_routes(at, now)
     log.close()
+
+
+def pc_routes(at, now):
+    """Medianet traffic: through the controller with the PC named by its x-served-by header, through it unnamed where its
+    per-PC busy state leaves one answer (medianet-vm), and through a second controller whose two busy PCs make it ambiguous."""
+    ctrl, lab = "controller:" + SITE, "controller:" + LAB
+    def life(rid, model, device, pc, queued, started, finished=None, error=False):
+        base = {"request_id": rid, "model": model, "device": device, "gpu_index": None, "queued_at": queued}
+        if pc:
+            base["pc"] = pc
+        at(queued, "route", model=model, why=json.dumps({**base, "state": "queued"}))
+        at(queued + .2, "route", model=model, why=json.dumps({**base, "state": "routed"}))
+        at(started, "route", model=model, why=json.dumps({**base, "state": "started", "started_at": started}))
+        if finished:
+            st = "error" if error else "finished"
+            at(finished, "route", model=model, why=json.dumps({**base, "state": st, "started_at": started, "finished_at": finished,
+                                                              "latency_ms": round((finished - started) * 1000)}))
+    life("pcrun-0003", "qwen3:4b", ctrl, "medianet3", now - 20, now - 18)                   # x-served-by header named medianet3
+    life("pcrun-0007", "llama3.2:3b", ctrl, None, now - 12, now - 11)                       # no PC named; medianet7 is the only other busy PC
+    life("pcrun-lab01", "gemma3:4b", lab, None, now - 9, now - 8)                           # two requests, two busy PCs: not guessed
+    life("pcrun-lab02", "qwen3:1.7b", lab, None, now - 5, now - 4)
+    for i, (n, model, dt) in enumerate([(1, "qwen3:1.7b", 40), (2, "gemma3:1b", 65), (4, "llama3.2:1b", 90), (6, "qwen3:8b", 120),
+                                        (8, "phi4-mini", 150), (10, "mistral:7b", 200), (3, "qwen3:4b", 260)]):
+        life(f"pcdone-{i:02d}", model, ctrl, f"medianet{n}", now - dt - 12, now - dt - 10, now - dt, error=(n == 8))
+
+
+def _ps(*names):
+    """What the controller forwards from a PC's Ollama /api/ps."""
+    return [{"name": m, "size_vram": 1_800_000_000 + 100_000_000 * i, "expires_at": "2026-12-14T07:00:00Z"} for i, m in enumerate(names)]
+
+
+def sample_pcs(now):
+    """Eleven PCs shaped like the controller's node rows; device_tests.inventory turns them into the real device rows."""
+    rtx, gtx = "NVIDIA GeForce RTX 3070", "NVIDIA GeForce GTX 1650"
+    serving = {3: "qwen3:4b", 7: "llama3.2:3b"}              # the PCs that hold the model they are serving
+    idle = {1: "qwen3:1.7b", 4: "gemma3:1b", 8: "phi4-mini"}
+    rows = []
+    for n in range(1, 12):
+        online = n != 11
+        gpus = [] if n == 5 else [{"index": 0, "name": gtx if n <= 4 else rtx, "memory_total_mb": 4096 if n <= 4 else 8192,
+                                   "memory_used_mb": round((4096 if n <= 4 else 8192) * (.2 + .05 * n)),
+                                   "utilization_pct": 8 + 5 * n, "temperature_c": 44 + 2 * n}]
+        if n == 3:
+            gpus[0]["temperature_c"] = None
+        if n == 8:
+            gpus[0]["utilization_pct"] = None
+        count = 13 + (n * 3) % 5
+        age = 300.0 if n == 6 else 2.0 + n
+        row = {"name": f"medianet{n}", "node_id": f"medianet{n}", "online": online, "inflight": (1 if n in serving else 0) if online else None,
+               "user_active": n == 9, "ollama_ok": online and n != 2, "heartbeat_at": now - 2 - n,
+               "model_inventory_source": "own_ollama", "model_inventory_status": "verified",
+               "model_inventory_at": now - age, "model_inventory_age_s": age, "pc_models_source": "own_ollama",
+               "model_inventory": [{"name": m, "digest": "sample", "size": 1} for m in PC_MODELS[:count]], "gpus": gpus}
+        if n != 10:                                          # medianet10 stands for an older controller that sends no loaded list
+            row.update(loaded=_ps(serving[n]) if n in serving else _ps(idle[n]) if n in idle else [] if online else None,
+                       loaded_at=now - 3 - n if online else None)
+        rows.append(row)
+    return rows
+
+
+def sample_lab_pcs(now):
+    """A second controller with two busy PCs and two requests through it: nothing can be attributed, so it stays on the site row."""
+    return [{"name": f"medianet-lab{i}", "node_id": f"medianet-lab{i}", "online": True, "inflight": 1, "user_active": False, "ollama_ok": True,
+             "heartbeat_at": now - 2, "model_inventory_source": "own_ollama", "model_inventory_status": "verified",
+             "model_inventory_at": now - 4, "model_inventory_age_s": 4.0, "pc_models_source": "own_ollama",
+             "model_inventory": [{"name": m, "digest": "sample", "size": 1} for m in PC_MODELS[:14]],
+             "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 3070", "memory_total_mb": 8192, "memory_used_mb": 3000 + 400 * i,
+                       "utilization_pct": 40 + 10 * i, "temperature_c": 58 + i}],
+             "loaded": _ps(m), "loaded_at": now - 4} for i, m in ((1, "gemma3:4b"), (2, "qwen3:1.7b"))]
 
 
 def sample_payloads(db_path):
@@ -157,14 +231,18 @@ def sample_payloads(db_path):
         _waiters = waiters
         def snapshot(self): return {"limits": {"max_total": 64, "max_per_client": 16}, "counters": {}, "wait_s_last_500": {}}
     class Hosts:
-        def load(self): return [{"url": u, "name": n, "device_id": "server:" + n} for u, n in urls.items()]
+        def load(self):
+            return [{"url": u, "name": n, "device_id": "server:" + n,
+                     **({"machine": "Vulcan", "gpu_index": int(n[-1])} if n.startswith("Vulcan") else {})} for u, n in urls.items()]
     class G:
         hosts = Hosts()
         inflight = {u: [mono - (now - r["start"]) for r in running[k]] for k, u in enumerate(urls)}
     view = {"hosts": [{"name": h[0], "url": "http://sample-%d:11434" % k, "state": "up", "inflight": len(running[k]),
                        "slots": h[1], "queued": sum(1 for w in waiters if w.url.endswith("sample-%d:11434" % k)), "route": True}
                       for k, h in enumerate(HOSTS)]}
-    collected = fleet_live_view.collect(G(), Q(), view, name_of)
+    devices = device_tests.inventory([], {"sites": [{"name": SITE, "online": True, "tunnel": True, "pcs": sample_pcs(now)},
+                                                    {"name": LAB, "online": True, "tunnel": True, "pcs": sample_lab_pcs(now)}]}, {})
+    collected = fleet_live_view.collect(G(), Q(), view, name_of, devices)
     live = fleet_live_view.build(db_path, collected, name_of, limit=100, now=now)
     live["sample"] = True
     ov_hosts = []
@@ -172,17 +250,11 @@ def sample_payloads(db_path):
         warm = sorted({r["model"] for r in running[k]}) or ([MODELS[0]] if gpus else [])
         ov_hosts.append({"name": name, "url": "http://sample-%d:11434" % k, "state": "up", "online": True, "inflight": len(running[k]),
                          "slots": slots, "yielded": False, "route": True, "mode": "sample",
-                         "gpus": [{"index": 0, "name": g[0], "memory_total_mb": g[1], "memory_used_mb": round(g[1] * (.35 + .5 * min(1, len(running[k]) / slots))),
+                         "gpus": [{"index": int(name[-1]) if name.startswith("Vulcan") else 0, "name": g[0], "memory_total_mb": g[1], "memory_used_mb": round(g[1] * (.35 + .5 * min(1, len(running[k]) / slots))),
                                    "utilization_pct": min(100, 12 + 24 * len(running[k])), "temperature_c": g[2] + 4 * len(running[k])} for g in gpus],
                          "loaded": [{"name": m, "size_gb": 8.1} for m in warm] if gpus else None,
                          "perf": {"tok_s_p50": tok}, "queue": {"depth": 0}})
     overview = {"ts": now, "sample": True, "status": "ok", "hosts": ov_hosts, "queue": {"depth": len(waiters)}, "stats": {}}
-    pcs = []
-    for n in range(1, 12):
-        online = n != 11
-        pcs.append({"name": f"medianet{n}", "node_id": f"medianet{n}", "online": online, "inflight": 1 if n in (3, 7) else 0,
-                    "user_active": n in (5, 9), "ollama_ok": online and n not in (2,), "model_inventory_status": "unverified", "gpus": []})
-    devices = device_tests.inventory([], {"sites": [{"name": "medianet-vm", "online": True, "tunnel": True, "pcs": pcs}]}, {})
     return overview, devices, live
 
 

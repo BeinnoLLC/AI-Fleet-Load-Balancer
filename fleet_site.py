@@ -96,6 +96,30 @@ class _SiteResponse:
                     log.warning("worker response cleanup failed")
 
 
+_PC_SAFE = re.compile(r"[^A-Za-z0-9._-]")
+
+
+def _safe_pc(name) -> str:
+    """A PC name that is safe to put in a response header."""
+    return _PC_SAFE.sub("", str(name or ""))[:64]
+
+
+def _loaded_view(loaded) -> list:
+    """Sanitized Ollama /api/ps rows for the hub: name, VRAM bytes and expiry only (max 20 rows)."""
+    out = []
+    for m in loaded if isinstance(loaded, list) else []:
+        if not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"]:
+            continue
+        sv = m.get("size_vram")
+        exp = m.get("expires_at")
+        out.append({"name": m["name"][:60],
+                    "size_vram": sv if isinstance(sv, (int, float)) and not isinstance(sv, bool) and sv >= 0 else None,
+                    "expires_at": exp[:40] if isinstance(exp, str) else None})
+        if len(out) >= 20:
+            break
+    return out
+
+
 class Site:
     def __init__(self, data_dir: str | None = None, cache_dir: str | None = None):
         self.dir = data_dir or os.path.join(fp.DATA_DIR, "site")
@@ -408,14 +432,15 @@ class Site:
                         "model_inventory": (p.get("models") or []) if self.inventory_status(p) == "verified" else [], "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
-                        "gizmo": self._gizmo_view(n), "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
+                        "gizmo": self._gizmo_view(n), "inflight": max(0, int(p.get("inflight") or 0)) if self.online(p) else None,
+                        "loaded": _loaded_view(p.get("loaded")) if self.online(p) else None, "loaded_at": p.get("ts") if self.online(p) else None, "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
                         "boot_id": int((p.get("ts", 0) - (p.get("uptime_s") or 0)) // 30) if p.get("uptime_s") else None,
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed")
+    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at")
 
     def _node_extra(self, n) -> dict:
         """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
@@ -550,6 +575,7 @@ class Site:
                 if r.status >= 500 and r.status != 503:
                     raise ConnectionError(f"PC answered {r.status}")
                 response_headers = {k: v for k, v in r.getheaders() if k.lower() in ("content-type",)}
+                response_headers["x-served-by"] = response_headers["x-fleet-pc"] = _safe_pc(n)   # which PC answered, for the hub's Live cards
             except BaseException as e:
                 owner.close()
                 if not isinstance(e, Exception):

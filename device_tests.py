@@ -27,6 +27,23 @@ def models(rows):
             if isinstance(m, dict) else {"name": m, "digest": None, "size": None} for m in rows or []]
 
 
+def loaded_rows(value):
+    """The controller's /api/ps view of a PC: [{name, size_vram, expires_at}] (max 20), or None when it sent none."""
+    if not isinstance(value, list):
+        return None
+    out = []
+    for m in value:
+        if not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"]:
+            continue
+        sv, exp = m.get("size_vram"), m.get("expires_at")
+        out.append({"name": m["name"][:60],
+                    "size_vram": sv if isinstance(sv, (int, float)) and not isinstance(sv, bool) and sv >= 0 else None,
+                    "expires_at": exp[:40] if isinstance(exp, str) else None})
+        if len(out) >= 20:
+            break
+    return out
+
+
 def finite_nonnegative(value):
     if not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
@@ -194,6 +211,8 @@ def inventory(hosts, nodes, sessions):
                 "site": controller["name"] if controller else "home", "host_label": p.get("name"), "machine_id": physical_host(p, controller),
                 "last_error": p.get("last_error"), "tokens_per_s": p.get("tokens_per_s"),
                 "inflight": p.get("inflight"), "cpu_pct": p.get("cpu_pct"),
+                "loaded_models": loaded_rows(p.get("loaded")) if kind in ("pc", "server") else None,
+                "loaded_models_at": finite_nonnegative(p.get("loaded_at")) if kind in ("pc", "server") else None,
                 "ram_used_mb": p.get("ram_used_mb"), "ram_total_mb": p.get("ram_total_mb"),
                 "models_collected": inventory_status == "verified" if kind in ("pc", "server") else inventory_rows is not None,
                 "model_inventory_source": inventory_source, "model_inventory_status": inventory_status,
