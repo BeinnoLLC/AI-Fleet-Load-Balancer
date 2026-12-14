@@ -745,7 +745,7 @@ def _build_app() -> FastAPI:
                 best = (key, h["url"])
         return best[1] if best else None
 
-    def _fleet_chooser(model, primary, hint, hermes, deadline, primary_cap, box):
+    def _fleet_chooser(model, primary, hint, hermes, deadline, primary_cap, box, enqueued_at=None):
         """choices() for AdmissionQueue.acquire_any: every host that may take this request now, best first.
 
         Re-evaluated on each dispatch, so the eligible set (free slots, health,
@@ -761,7 +761,9 @@ def _build_app() -> FastAPI:
         ctx = fleet_admission.REQUEST_CTX.get()
         sent_host = fleet_admission.sent_variant(model, site=False) if model else None
         sent_site = fleet_admission.sent_variant(model, site=True) if model else None
-        started = time.monotonic()
+        # Queue time is measured from the request's first enqueue (carried across failover re-picks),
+        # never from this builder or a dispatch tick.
+        started = enqueued_at if enqueued_at is not None else time.monotonic()
         k = fleet_admission.knobs()
         box.update(tier=tier, size_gb=size)
         norm = lambda u: (u or "").rstrip("/")
@@ -845,6 +847,7 @@ def _build_app() -> FastAPI:
             box["plan"] = p
             return p.choices
         return choose
+    state["fleet_chooser"] = _fleet_chooser
 
     class _PlanFailed:
         """Stands in for a Plan when the planner itself crashed: no claim about capability."""
@@ -2990,6 +2993,8 @@ def _build_app() -> FastAPI:
         request.state.route_id = route_id
         route_start = None
         route_queued = time.time()  # LIVE ROUTING: real admission start, reused by every phase.
+        if getattr(request.state, "enqueued_at", None) is None:
+            request.state.enqueued_at = time.monotonic()  # stamped once; later failover attempts keep it
         def _route_device_for(tgt, qkey):
             """Dashboard device id for a route event; never null (ghost rows had device=None
             when this host served from its own Ollama, whose URL has no registry entry)."""
@@ -3053,7 +3058,7 @@ def _build_app() -> FastAPI:
             choose = None
             if fleet_wide:
                 choose = _fleet_chooser(model, queue_target, hint, hermes_req, time.monotonic() + wait_s,
-                                        selection_cap or cap, admit_box)
+                                        selection_cap or cap, admit_box, enqueued_at=request.state.enqueued_at)
                 try:
                     choose()
                 except Exception:
