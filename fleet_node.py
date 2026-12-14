@@ -6,6 +6,8 @@ FLEET_STATE_DIR (default ./fleet-state, mode 0700, secrets 0600):
   root.key / root.pub  Ed25519 release-signing key (private half never leaves the hub)
   releases/<channel>/<version>.zip + latest.json   signed manifests
   audit.log          JSON lines: every join / approve / revoke / publish / admin call
+  dropbox/           one-way upload inbox: codes.json (one-time upload codes, sha256 only) + received files (0600).
+                     PUT /fleet/dropbox/<name> with X-Fleet-Upload-Code; nothing here is listed or served over HTTP.
 Admin HTTP (/fleet/admin/call) needs the admin token AND a direct private/loopback/tailnet client
 (requests that came through a proxy - X-Forwarded-For / CF-Connecting-IP - are refused).
 """
@@ -58,6 +60,7 @@ class FleetState:
         self._lk = threading.RLock()
         self._cache = (None, None)
         self.live: dict[str, dict] = {}  # name -> last heartbeat (memory only)
+        self.dropbox = Dropbox(self.dir, self.audit)
 
     # ---- storage ----
     def _read(self) -> dict:
@@ -408,6 +411,255 @@ class FleetState:
             return []
 
 
+DROPBOX_MAX_BYTES = 8 * 1024 * 1024
+DROPBOX_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+DROPBOX_CODE_RE = re.compile(r"^fdc-([0-9a-f]{12})-[A-Za-z0-9_-]{20,80}$")
+DROPBOX_MAX_FAILS = 5          # wrong secrets for one code id -> that code is locked for good
+DROPBOX_UNKNOWN_MAX = 20       # codes with no matching id inside DROPBOX_UNKNOWN_WINDOW_S -> 429 for such codes
+DROPBOX_UNKNOWN_WINDOW_S = 600.0
+
+
+class Dropbox:
+    """One-way upload inbox under <state>/dropbox. A sender holds a one-time code `fdc-<id>-<secret>`; only
+    sha256(code) is stored. The id (not secret) selects the record so wrong secrets can be counted per code; the
+    whole code is then compared in constant time. Authentication never looks at the client address, so it works
+    the same through Cloudflare. codes.json is shared by the front (uploads) and fleetctl (new codes): every
+    read-modify-write holds an exclusive flock."""
+
+    def __init__(self, state_dir: str, audit=None):
+        self.dir = os.path.join(state_dir, "dropbox")
+        self.codes_path = os.path.join(self.dir, "codes.json")
+        self._audit = audit or (lambda *a, **k: None)
+        self._lk = threading.RLock()
+        self._busy: set[str] = set()      # code ids with an upload in progress (this process)
+        self._unknown: list[float] = []   # times of recent attempts with an unknown code id
+
+    # ---- storage ----
+    def _mkdir(self) -> None:
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(self.dir, 0o700)
+        except OSError:
+            pass
+
+    def _load(self) -> dict:
+        try:
+            with open(self.codes_path, encoding="utf-8") as fh:
+                d = json.load(fh)
+            return d if isinstance(d, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _mutate(self, fn):
+        self._mkdir()
+        with self._lk:
+            lf = os.open(os.path.join(self.dir, ".lock"), os.O_WRONLY | os.O_CREAT, 0o600)
+            try:
+                try:
+                    import fcntl
+                    fcntl.flock(lf, fcntl.LOCK_EX)
+                except ImportError:  # the hub is Linux; keep the module importable elsewhere
+                    pass
+                d = self._load()
+                out = fn(d)
+                fp.write_private(self.codes_path, json.dumps(d, indent=1))
+                return out
+            finally:
+                os.close(lf)
+
+    @staticmethod
+    def name_ok(name: str) -> bool:
+        # no leading dot (., .., temp/lock files) and never the code store or its temp files
+        return bool(isinstance(name, str) and DROPBOX_NAME_RE.match(name)) and not name.startswith(".") and not name.lower().startswith("codes.json")
+
+    # ---- codes ----
+    def create_code(self, ttl_s: int = 86400, name: str = "", by: str = "local") -> dict:
+        if name and not self.name_ok(name):
+            raise FleetError("bad file name (letters, digits, . _ - ; 1-80 chars; no leading dot)")
+        ttl_s = max(60, min(int(ttl_s), 30 * 86400))
+        cid = secrets.token_hex(6)
+        code = f"fdc-{cid}-{secrets.token_urlsafe(32)}"
+        rec = {"hash": _sha(code), "created": time.time(), "expires": time.time() + ttl_s, "name": name or "", "fails": 0, "used": None, "locked": False}
+
+        def fn(d):
+            now = time.time()
+            for k in [k for k, v in d.items() if v.get("expires", 0) < now - 30 * 86400]:  # drop long-dead records
+                del d[k]
+            d[cid] = rec
+        self._mutate(fn)
+        self._audit("dropbox_code_created", id=cid, name=name or "", expires=rec["expires"], by=by)
+        return {"code": code, "id": cid, "name": name or "(any)", "expires": rec["expires"]}
+
+    def list_codes(self) -> list:
+        now = time.time()
+        return [{"id": k, "name": v.get("name") or "(any)", "expires": v.get("expires"), "fails": v.get("fails", 0),
+                 "state": "used" if v.get("used") else "locked" if v.get("locked") else "expired" if v.get("expires", 0) < now else "active"}
+                for k, v in sorted(self._load().items(), key=lambda kv: kv[1].get("created", 0))]
+
+    def begin(self, code: str, name: str) -> str:
+        """Authorise one upload of `name`. Returns the code id (reserved until finish/abort) or raises FleetError.
+        Every refusal for a bad / expired / used / locked code is the same 401, so nothing about a code leaks."""
+        code = code if isinstance(code, str) else ""
+        m = DROPBOX_CODE_RE.match(code)
+        cid = m.group(1) if m else ""
+        now = time.time()
+        if not cid or cid not in self._load():
+            with self._lk:
+                self._unknown = [t for t in self._unknown if now - t < DROPBOX_UNKNOWN_WINDOW_S]
+                if len(self._unknown) >= DROPBOX_UNKNOWN_MAX:
+                    raise FleetError("too many bad upload codes; try again later", 429)
+                self._unknown.append(now)
+            hmac.compare_digest(_sha(code), _sha(""))  # same work as a real check
+            self._audit("dropbox_denied", reason="unknown code")
+            raise FleetError("bad upload code", 401)
+
+        def fn(d):
+            rec = d.get(cid)
+            if not rec:
+                return "unknown", 401
+            if rec.get("locked"):
+                return "locked", 429
+            good = hmac.compare_digest(_sha(code), str(rec.get("hash", "")))
+            if not good:
+                rec["fails"] = int(rec.get("fails", 0)) + 1
+                if rec["fails"] >= DROPBOX_MAX_FAILS:
+                    rec["locked"] = True
+                    return "locked", 429
+                return "wrong code", 401
+            if rec.get("used"):
+                return "already used", 401
+            if rec.get("expires", 0) < now:
+                return "expired", 401
+            if rec.get("name") and rec["name"] != name:
+                return "code is for another file name", 403
+            if cid in self._busy:
+                return "upload in progress", 409
+            self._busy.add(cid)
+            return "", 0
+        reason, status = self._mutate(fn)
+        if status:
+            self._audit("dropbox_denied", id=cid, reason=reason)
+            if status == 429:
+                raise FleetError("upload code locked after too many bad attempts", 429)
+            if status in (403, 409):
+                raise FleetError(reason, status)
+            raise FleetError("bad upload code", 401)
+        return cid
+
+    def abort(self, cid: str) -> None:
+        with self._lk:
+            self._busy.discard(cid)
+
+    def part_path(self, cid: str) -> str:
+        self._mkdir()
+        return os.path.join(self.dir, f".part-{cid}-{secrets.token_hex(4)}")
+
+    def finish(self, cid: str, name: str, part: str, size: int, sha256: str, ip: str = "") -> dict:
+        """Move a fully received temp file into place (never over an existing file) and burn the code."""
+        dst = os.path.join(self.dir, name)
+        try:
+            with self._lk:
+                os.chmod(part, 0o600)
+                try:
+                    os.link(part, dst)  # atomic, fails if the name exists
+                except FileExistsError:
+                    raise FleetError("a file with this name was already received; use another name", 409)
+                os.unlink(part)
+
+                def fn(d):
+                    if cid in d:
+                        d[cid]["used"] = time.time()
+                        d[cid]["file"] = name
+                self._mutate(fn)
+        finally:
+            self.abort(cid)
+            try:
+                os.unlink(part)
+            except OSError:
+                pass
+        # the address is recorded for the log only; it is never part of any access decision
+        self._audit("dropbox_put", name=name, size=size, sha256=sha256, ip=(ip or "")[:64], code_id=cid)
+        return {"ok": True, "size": size, "sha256": sha256}
+
+    def list_files(self) -> list:
+        out = []
+        try:
+            names = sorted(os.listdir(self.dir))
+        except OSError:
+            return out
+        for n in names:
+            p = os.path.join(self.dir, n)
+            if not self.name_ok(n) or not os.path.isfile(p) or os.path.islink(p):
+                continue
+            h = hashlib.sha256()
+            with open(p, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            st = os.stat(p)
+            out.append({"name": n, "size": st.st_size, "sha256": h.hexdigest(), "received": round(st.st_mtime, 3), "path": p})
+        return out
+
+
+def mount_dropbox(app, fst) -> Dropbox:
+    """PUT /fleet/dropbox/<name>: the only HTTP surface of the dropbox (no GET, no listing, no delete)."""
+    from fastapi import Request
+    from fastapi.responses import JSONResponse
+
+    dbx = fst.dropbox
+
+    def err(msg, code):
+        return JSONResponse({"ok": False, "error": msg}, status_code=code)
+
+    @app.put("/fleet/dropbox/{name}")
+    async def f_dropbox_put(req: Request, name: str):
+        if not dbx.name_ok(name):
+            return err("bad file name", 400)
+        try:
+            declared = int(req.headers.get("content-length") or -1)
+        except ValueError:
+            return err("bad content-length", 400)
+        try:
+            cid = dbx.begin(req.headers.get("x-fleet-upload-code", ""), name)
+        except FleetError as e:
+            return err(str(e), e.code)
+        if declared > DROPBOX_MAX_BYTES:
+            dbx.abort(cid)
+            return err(f"too large (limit {DROPBOX_MAX_BYTES} bytes)", 413)
+        if os.path.lexists(os.path.join(dbx.dir, name)):
+            dbx.abort(cid)
+            return err("a file with this name was already received; use another name", 409)
+        part, size, h, fh = dbx.part_path(cid), 0, hashlib.sha256(), None
+        try:
+            fh = os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb")
+            async for chunk in req.stream():
+                size += len(chunk)
+                if size > DROPBOX_MAX_BYTES:
+                    raise FleetError(f"too large (limit {DROPBOX_MAX_BYTES} bytes)", 413)
+                h.update(chunk)
+                fh.write(chunk)
+            fh.flush(); os.fsync(fh.fileno()); fh.close(); fh = None
+            if size == 0:
+                raise FleetError("empty body", 400)
+            if 0 <= declared != size:
+                raise FleetError("body shorter than content-length", 400)
+            ip = req.headers.get("cf-connecting-ip") or req.headers.get("x-forwarded-for") or (req.client.host if req.client else "")
+            return dbx.finish(cid, name, part, size, h.hexdigest(), ip)
+        except FleetError as e:
+            return err(str(e), e.code)
+        except Exception:  # client went away mid-upload, disk error: the code stays usable
+            return err("upload failed", 400)
+        finally:
+            if fh:
+                fh.close()
+            dbx.abort(cid)
+            try:
+                os.unlink(part)
+            except OSError:
+                pass
+
+    return dbx
+
+
 _PRIV_NETS = [ipaddress.ip_network(n) for n in ("127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "fd7a:115c:a1e0::/48")]
 
 
@@ -610,6 +862,8 @@ def mount(app, static_names_fn=lambda: (), state=None):
         except (KeyError, TypeError):
             return err("bad args", 400)
         return {"ok": True, "result": res}
+
+    mount_dropbox(app, fst)
 
     import fleet_tunnel
     fleet_tunnel.mount_tunnel(app, fst, state)

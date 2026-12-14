@@ -227,6 +227,12 @@ def cmd_hub(a) -> int:
         out({"staged": d})
     elif act == "site-cmd":
         return _site_cmd(st, a)
+    elif act == "dropbox-code":
+        r = st.dropbox.create_code(_ttl(a.ttl), a.name, by="fleetctl")
+        out({"upload_code": r["code"], "id": r["id"], "file_name": r["name"], "expires": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(r["expires"])),
+             "note": "shown once, single use; only its sha256 is stored. Send with: PUT /fleet/dropbox/<name>, header X-Fleet-Upload-Code"})
+    elif act == "dropbox-list":
+        out({"dir": st.dropbox.dir, "files": st.dropbox.list_files(), "codes": st.dropbox.list_codes()})
     elif act == "site-cmds":
         out(st.commands(a.node, a.id, a.n))
     elif act == "config":
@@ -350,6 +356,8 @@ def build_parser() -> argparse.ArgumentParser:
     sc = hs.add_parser("site-cmd", help="signed remote operation on a site controller (see fleet_remote.py)")
     sc.add_argument("node"); sc.add_argument("op"); sc.add_argument("args", nargs="*")
     sc.add_argument("--ttl", default="10m"); sc.add_argument("--wait", type=int, default=120, help="seconds to wait for the result"); sc.add_argument("--no-wait", action="store_true")
+    dc = hs.add_parser("dropbox-code", help="print a fresh one-time upload code for PUT /fleet/dropbox/<name>"); dc.add_argument("--ttl", default="24h"); dc.add_argument("--name", default="", help="accept only this file name")
+    hs.add_parser("dropbox-list", help="files received in fleet-state/dropbox (size, sha256) and the state of the codes")
     sl = hs.add_parser("site-cmds", help="list queued/finished site commands and their results"); sl.add_argument("--node"); sl.add_argument("--id"); sl.add_argument("-n", type=int, default=20)
     return p
 
