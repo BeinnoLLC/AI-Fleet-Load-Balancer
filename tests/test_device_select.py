@@ -424,7 +424,12 @@ def test_controller_member_capacity(monkeypatch):
         row = next(d for d in m.device_candidates('tiny') if d['name'] == 'sonic')
         assert row['controller'] and row['slots'] == 11
         assert slots_for(row, 2) == 11
-        assert row['power_rank'] == power_rank({'gpu_name': 'RTX 3060'})
+        # A site controller is the bottom band while any PC can take the request (FLEET_SITE_RANK=bottom);
+        # FLEET_SITE_RANK=weakest ranks it by its weakest eligible PC instead.
+        assert row['power_rank'] == 0
+        monkeypatch.setenv('FLEET_SITE_RANK', 'weakest')
+        assert next(d for d in m.device_candidates('tiny') if d['name'] == 'sonic')['power_rank'] == power_rank({'gpu_name': 'RTX 3060'})
+        monkeypatch.delenv('FLEET_SITE_RANK')
         stats = ModelStats()
         stats.record('tiny', row['url'], 'ok')
         m.device_metrics = stats.device_metrics

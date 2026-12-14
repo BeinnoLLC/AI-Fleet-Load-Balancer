@@ -21,14 +21,23 @@ Policy (unchanged from the scheduler, applied to the fallbacks):
     inventory (gpu_monitor.usable_models). Medianet controllers only advertise
     models of PCs whose inventory is routable, so blocked PCs never count.
   * weakest band first: non-reserved hosts ordered by capability band, then
-    load. Reserved hosts (Raider / reserved_heavy) come last and only when
-    every non-reserved eligible host is full; light work never uses them.
-    For heavy work a reserved host keeps FLEET_SELF_HERMES_RESERVE slots free
-    for Hermes traffic.
-  * warm first: the primary and hosts with the model resident are preferred.
-    A cold host is used only when the best warm host's estimated wait is
+    warmth, then load. A site controller (Medianet) is the bottom band whenever
+    any of its PCs can take the request (FLEET_SITE_RANK=bottom, default; or
+    "weakest": its weakest eligible PC's rank). Reserved hosts (Raider /
+    reserved_heavy) come last and only when every non-reserved eligible host is
+    full. Heavy work may use them at once; light work only as the last resort,
+    after waiting FLEET_LIGHT_RESERVED_AFTER_S (default 15 s) or near the end of
+    the caller's wait window, or at once when nothing else could ever take it.
+    A reserved host keeps FLEET_SELF_HERMES_RESERVE slots free for Hermes.
+  * warm first, inside a band only: the primary and hosts with the exact model
+    variant resident are preferred over cold hosts of the SAME band. A cold host
+    of a band is used only when that band's best warm host's estimated wait is
     longer than the cold-load estimate (size GB x FLEET_COLD_LOAD_S_PER_GB) or
-    longer than what is left of the caller's wait window.
+    than what is left of the caller's wait window. A warm host never outranks a
+    free host of a weaker band.
+  * trials: when every eligible host is full (or none is eligible), every
+    soft-excluded host (circuit, recent model failure, upstream cool-down) with
+    a free slot is offered, weakest band first, before queueing or shedding.
 """
 from __future__ import annotations
 
@@ -39,7 +48,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import device_select
-from fleet_lb import model_key
+from fleet_lb import model_key, variant_key
 from gpu_monitor import usable_models
 
 
@@ -74,12 +83,34 @@ def knobs() -> dict:
         "accept_legacy": os.environ.get("FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY", "1") != "0",
         "site_refusal_ttl_s": max(0.0, _num("FLEET_SITE_MODEL_REFUSAL_TTL_S", 300.0)),
         "site_kv_bytes": max(1.0, _num("FLEET_SITE_KV_BYTES_PER_TOKEN", 131072.0)),
+        "site_rank": "weakest" if os.environ.get("FLEET_SITE_RANK", "bottom").strip().lower() == "weakest" else "bottom",
+        "light_reserved_after_s": max(0.0, _num("FLEET_LIGHT_RESERVED_AFTER_S", 15.0)),
     }
 
 
 # The request's context window for per-PC fits, set by the front for each routed request:
 # {"want": n, "min": floor, "adjust": bool} or None (static fit). Read by both schedulers.
 REQUEST_CTX: contextvars.ContextVar = contextvars.ContextVar("fleet_request_ctx", default=None)
+# The exact model names the front will send, set per routed request: {"host": name for a plain
+# host (e.g. "glm-4.7-flash:latest-ctx64k" for /v1), "site": name for a site controller (served
+# natively, never a pinned variant)} or None. Only that exact variant being resident makes a host
+# warm; another variant of the same model means a second load.
+REQUEST_VARIANT: contextvars.ContextVar = contextvars.ContextVar("fleet_request_variant", default=None)
+
+
+def sent_variant(model, site: bool):
+    v = REQUEST_VARIANT.get() or {}
+    return variant_key(v.get("site" if site else "host") or model)
+
+
+def site_rank(eligible: list, k: dict):
+    """Band rank of a site controller for this request: 0 (the bottom band) while any PC can take it
+    (FLEET_SITE_RANK=bottom), or its weakest eligible PC's rank (FLEET_SITE_RANK=weakest)."""
+    if not eligible:
+        return 0
+    if k.get("site_rank", "bottom") == "bottom":
+        return 0
+    return min(device_select.power_rank(g) for g in eligible)
 
 
 def site_num_ctx_min() -> int:
@@ -217,7 +248,8 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
         elif why is None and want and want not in _names(rows):
             why = "model not on its inventory"
         card, win = None, None
-        resident = bool(want and want in _names(m.get("loaded")))
+        sent = sent_variant(model, site=True)
+        resident = bool(sent and sent in {variant_key(x.get("name") if isinstance(x, dict) else x) for x in m.get("loaded") or []})
         if why is None and ctx:
             lo = int(ctx["min"]) if ctx.get("adjust") else int(ctx["want"])
             win, card, why = _ctx_fits(m.get("gpus"), size_gb, k["hot_c"], resident, k.get("site_kv_bytes", 131072.0),
@@ -238,6 +270,7 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
         gpus.append({"name": name, "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
                      "temp": card.get("temperature_c"), "routing": source,
                      **({"num_ctx": chosen} if chosen is not None else {})})
+    gpus.sort(key=lambda g: (device_select.power_rank(g), g["name"]))  # weakest capable PC first
     return slots, gpus, skipped
 
 
@@ -280,7 +313,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
          counts: dict, loaded: set, excluded: dict, remaining_s: float, hermes: bool,
          primary_cap: Optional[int] = None, depth: Optional[dict] = None,
          hold: Optional[dict] = None, oldest: Optional[dict] = None, k: Optional[dict] = None,
-         ctx: Optional[dict] = None) -> Plan:
+         ctx: Optional[dict] = None, waited_s: Optional[float] = None, other_variant: Optional[set] = None) -> Plan:
     """Which hosts may take this request right now. rows: snapshot rows + registry fields + 'cap'.
 
     primary (the scheduler's pick) is preferred only while it is itself eligible;
@@ -288,6 +321,10 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
     primary=None plans without a preference (used when the scheduler found nothing free).
     ctx: the request's context window for per-PC fits (controller_members); a controller's
     report row carries the window it would be served at as "num_ctx".
+    waited_s: how long the request has already queued (light work may take a reserved host after
+    FLEET_LIGHT_RESERVED_AFTER_S). other_variant: hosts with ANOTHER variant of the model resident
+    (e.g. :latest-ctx64k for a plain-tag request); they are cold, and while busy a second copy must
+    fit next to it in free memory.
     """
     k = k or knobs()
     depth, hold, oldest = depth or {}, hold or {}, oldest or {}
@@ -300,8 +337,9 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             members_of[r["url"]] = (slots, gpus, skipped)
             r["cap"] = slots
             ranks = sorted(device_select.power_rank(g) for g in gpus)
-            r["power_rank"] = ranks[len(ranks) // 2] if ranks else 0
+            r["power_rank"] = site_rank(gpus, k)
             r["temp"] = max((g["temp"] for g in gpus if isinstance(g.get("temp"), (int, float))), default=None)
+    other_variant = other_variant or set()
     bands = device_select.capability_bands(rows, tier, {**device_select.DEFAULTS}) if rows else {}
     out = Plan(cold_load_s=round((size_gb or 0.0) * k["cold_s_per_gb"], 1))
     eligible = []
@@ -310,7 +348,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         reserved = is_reserved(r)
         cap = primary_cap if (url == primary and primary_cap and url not in members_of) else int(r.get("cap") or 0)
         eff = cap
-        if reserved and tier == "heavy" and not hermes and cap > 0:
+        if reserved and not hermes and cap > 0:
             eff = max(0, cap - k["self_reserve"])
         inflight = counts.get(url, 0)
         temp = r.get("temp")
@@ -355,14 +393,16 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             why = "model not on its verified inventory"
         elif size_gb and r.get("max_model_gb") and size_gb > float(r["max_model_gb"]):
             why = f"too small for {size_gb:.0f} GB (max_model_gb {r['max_model_gb']})"
-        elif reserved and tier != "heavy" and url != primary:
-            why = "reserved for heavy jobs"
+        elif url in other_variant and inflight > 0 and size_gb and not _fits(r.get("gpus"), size_gb, k["hot_c"])[0]:
+            why = (f"another variant of {model} is resident and busy; a second load does not fit "
+                   f"({_fits(r.get('gpus'), size_gb, k['hot_c'])[1]})")
         trial = False
         if why is None and circuit_block:
             why, trial = circuit_block, True
         band = (bands.get(url) or (reserved, 0))[1]
         row = {"name": r.get("name") or url, "url": url, "inflight": inflight, "cap": cap, "eff_cap": eff,
-               "est_wait_s": round(est, 1), "band": band, "warm": url == primary or url in loaded,
+               "est_wait_s": round(est, 1), "band": band,
+               "warm": (url == primary or url in loaded) and url not in other_variant,
                "reserved": reserved, "reason": why, "trial": trial}
         if url in members_of:
             row["pcs"] = {"eligible": [g["name"] + _LABEL.get(g["routing"], "") for g in members_of[url][1]],
@@ -375,47 +415,72 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
     normal = [e for e in eligible if not e["reserved"]]
     warm_waits = [e["est_wait_s"] for e in normal if e["warm"]]
     out.best_warm_wait_s = min(warm_waits) if warm_waits else None
-    cold_ok = (out.best_warm_wait_s is None or out.best_warm_wait_s > out.cold_load_s
-               or out.best_warm_wait_s > max(0.0, remaining_s))
-    reserved_ok = not any(e["eff_cap"] <= 0 or e["inflight"] < e["eff_cap"] for e in normal)
+    others_full = not any(e["eff_cap"] <= 0 or e["inflight"] < e["eff_cap"] for e in normal)
+    trial_hosts = [r for r in out.report.values() if r["trial"]]
+    if tier == "heavy":
+        reserved_ok = others_full
+    else:
+        # Light work: the reserved host is the LAST resort, never the first choice. Taken only once
+        # every other capable host is full (or none can run it) AND the request has waited its turn,
+        # or at once when nothing else could ever take it (no other eligible host, no trial).
+        nothing_else = not normal and not trial_hosts
+        waited_enough = (waited_s is not None and waited_s >= k.get("light_reserved_after_s", 15.0)) or remaining_s <= 1.0
+        reserved_ok = others_full and (nothing_else or waited_enough)
 
     def key(e):
-        return (e["url"] != primary, e["band"], e["inflight"] / max(1, e["eff_cap"] or 1), e["name"])
-    order = sorted([e for e in normal if e["warm"]], key=key)
-    if cold_ok:
-        order += sorted([e for e in normal if not e["warm"]], key=key)
-    if reserved_ok:
-        order += sorted([e for e in eligible if e["reserved"]], key=key)
-    out.candidates = [e["url"] for e in sorted(normal, key=key) + sorted([e for e in eligible if e["reserved"]], key=key)
-                      if e["eff_cap"] > 0 or e["cap"] <= 0]
+        # band first; inside a band warm (exact variant resident / the scheduler's pick) before cold
+        return (e["band"], not e["warm"], e["url"] != primary, e["inflight"] / max(1, e["eff_cap"] or 1), e["name"])
+    order, band_warm = [], {}
+    for b in sorted({e["band"] for e in normal}):
+        inb = [e for e in normal if e["band"] == b]
+        waits = [e["est_wait_s"] for e in inb if e["warm"]]
+        best = min(waits) if waits else None
+        band_warm[b] = best
+        order += sorted([e for e in inb if e["warm"]], key=key)
+        if best is None or best > out.cold_load_s or best > max(0.0, remaining_s):
+            order += sorted([e for e in inb if not e["warm"]], key=key)
+    def is_full(e):
+        return e["cap"] > 0 and e["inflight"] >= e["eff_cap"]
+    reserved_rows = sorted([e for e in eligible if e["reserved"]], key=key)
+    # Trials: once every healthy host in play is full (heavy: all eligible incl. reserved; light: all
+    # non-reserved, since the reserved host is the light last resort), every soft-excluded host with a
+    # free slot is offered (weakest band first) before queueing or shedding. With no healthy host at all
+    # every soft-excluded host is offered, free ones first. A circuit still inside its open back-off
+    # goes after half_open / cooling-down hosts. "already failed this request" is never a trial.
+    healthy = eligible if tier == "heavy" else normal
+    none_healthy = not healthy
+    trials = []
+    if trial_hosts and all(is_full(e) for e in healthy):
+        pool = trial_hosts if none_healthy else [t for t in trial_hosts if not is_full(t)]
+        trials = sorted(pool, key=lambda e: (is_full(e), str(e["reason"]).startswith("circuit open"), e["band"],
+                                             e["url"] != primary, e["name"]))
+        suffix = (" - last-resort trial: no other capable host" if none_healthy
+                  else " - last-resort trial: every healthy capable host is full")
+        for t in trials:
+            t["reason"] += suffix
+    final = list(order)
+    if tier == "heavy":
+        final += (reserved_rows if reserved_ok else []) + trials
+    else:
+        final += trials + (reserved_rows if reserved_ok else [])
+    if none_healthy and trials:
+        out.candidates = [t["url"] for t in trials] + [e["url"] for e in reserved_rows if e["eff_cap"] > 0 or e["cap"] <= 0]
+    else:
+        out.candidates = [e["url"] for e in sorted(normal, key=key) + reserved_rows if e["eff_cap"] > 0 or e["cap"] <= 0]
     for e in eligible:
-        full = e["cap"] > 0 and e["inflight"] >= e["eff_cap"]
-        if full:
+        if is_full(e):
             e["reason"] = (f"full {e['inflight']}/{e['eff_cap']}"
                            + (f" (+{e['cap'] - e['eff_cap']} kept for Hermes)" if e["eff_cap"] < e["cap"] else "")
                            + f", est wait {e['est_wait_s']:.0f}s")
-        elif e not in order:
-            e["reason"] = (f"free but cold: warm wait {out.best_warm_wait_s:.0f}s <= cold-load {out.cold_load_s:.0f}s"
-                           if not e["reserved"] else "reserved: used only when every other capable host is full")
+        elif e not in final:
+            e["reason"] = (f"free but cold: warm wait {band_warm.get(e['band']) or 0:.0f}s in its band <= cold-load {out.cold_load_s:.0f}s"
+                           if not e["reserved"] else
+                           "reserved: used only when every other capable host is full" if tier == "heavy" else
+                           "reserved: last resort for light work, used only after the queue wait when every other capable host is full")
         else:
-            e["reason"] = f"free {e['inflight']}/{e['eff_cap']}" + (" (warm)" if e["warm"] else " (cold)")
-    out.choices = [(e["url"], e["eff_cap"] if e["cap"] > 0 else None) for e in order]
-    if eligible and all(e["cap"] > 0 and e["inflight"] >= e["eff_cap"] for e in eligible):
-        # Every healthy capable host is full: a broken-circuit host with a FREE slot is taken
-        # (last, as a trial) instead of shedding the request while it sits idle. A full one is
-        # never waited on. "already failed this request" is never a trial (see above). A circuit
-        # still inside its open back-off goes after half_open / cooling-down hosts.
-        for t in sorted([r for r in out.report.values() if r["trial"] and (r["cap"] <= 0 or r["inflight"] < r["eff_cap"])],
-                        key=lambda e: (str(e["reason"]).startswith("circuit open"), e["url"] != primary, e["band"], e["name"])):
-            t["reason"] += " - last-resort trial: every healthy capable host is full"
-            out.choices.append((t["url"], t["eff_cap"] if t["cap"] > 0 else None))
-    if not eligible:
-        trials = sorted([r for r in out.report.values() if r["trial"]], key=lambda e: (e["url"] != primary, e["band"], e["name"]))
-        if trials:
-            t = trials[0]
-            t["reason"] += " - last-resort trial: no other capable host"
-            out.choices = [(t["url"], t["eff_cap"] if t["cap"] > 0 else None)]
-            out.candidates = [t["url"]]
+            e["reason"] = (f"free {e['inflight']}/{e['eff_cap']}" + (" (warm)" if e["warm"] else " (cold)")
+                           + (" - light last resort: every other capable host is full" if e["reserved"] and tier != "heavy" else ""))
+    out.choices = [(e["url"], e["eff_cap"] if e["cap"] > 0 else None) for e in final]
     return out
 
 

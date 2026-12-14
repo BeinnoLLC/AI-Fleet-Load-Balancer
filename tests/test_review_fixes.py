@@ -209,7 +209,8 @@ def test_front_spoofed_header_cannot_bypass_lease_or_pin_elsewhere(pinned, manua
                  _read_lease=lambda: {'holder': 'user'}, events=Mock(), _proxy_lease_retry_after=lambda: 10,
                  _proxy_read_timeout=lambda: 120, _host_cfg_for=lambda _: {},
                  _num_ctx_variant=AsyncMock(return_value=None), httpx=__import__('httpx'), device_select=__import__('device_select'), os=__import__('os'),
-                 fleet_admission=__import__('fleet_admission'), _site_ctx=lambda path, body: None)
+                 fleet_admission=__import__('fleet_admission'), _site_ctx=lambda path, body: None,
+                 _send_variants=lambda path, body: None)
     exec(compile(ast.Module(body=[fn], type_ignores=[]), 'ollama_front.py', 'exec'), scope)
     req = SimpleNamespace(url=SimpleNamespace(path='/gpu/diagnostic/generate' if pinned else '/api/generate'),
         state=SimpleNamespace(pinned_diagnostic=pinned, manual_diagnostic=manual),

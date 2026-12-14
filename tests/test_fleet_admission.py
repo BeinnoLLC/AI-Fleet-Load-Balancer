@@ -118,7 +118,7 @@ def test_pinned_device_stays_strict():
     # tests/test_fleet_admission_e2e.py::test_pinned_test_request_stays_on_its_host.
 
 
-def test_raider_used_last_for_glm_and_never_for_light():
+def test_raider_used_last_for_glm_and_last_resort_for_light():
     rows = fleet()
     r = url("raider", rows)
     some_free = {url("sonic", rows): 2, url("vulcan-g0", rows): 2}
@@ -129,8 +129,21 @@ def test_raider_used_last_for_glm_and_never_for_light():
     choices = dict(plan(rows, GLM, "sonic", all_full, 19.0).choices)
     assert choices[r] == 2                                     # heavy may use Raider, keeping 1 slot for Hermes
     assert dict(plan(rows, GLM, "sonic", all_full, 19.0, hermes=True).choices)[r] == 3
-    light = plan(rows, SMALL, "sonic", all_full, 0.5)
-    assert r not in [u for u, _ in light.choices] and light.report[r]["reason"] == "reserved for heavy jobs"
+    # Light work: Raider is the LAST resort (Hazem, 2026-12-14), never "never": not while the request
+    # has only just queued, but taken after the normal queue wait instead of a 503, still keeping the
+    # Hermes slot.
+    light = plan(rows, SMALL, "sonic", all_full, 0.5, waited_s=0.0)
+    assert r not in [u for u, _ in light.choices]
+    assert light.report[r]["reason"].startswith("reserved: last resort for light work")
+    late = plan(rows, SMALL, "sonic", all_full, 0.5, waited_s=16.0)
+    assert [u for u, _ in late.choices][-1] == r and dict(late.choices)[r] == 2
+    assert "light last resort" in late.report[r]["reason"]
+    assert r in [u for u, _ in plan(rows, SMALL, "sonic", all_full, 0.5, remaining=0.5).choices]   # window ending
+    # A free Vulcan slot always wins over Raider for light work, however long it waited.
+    assert r not in [u for u, _ in plan(rows, SMALL, "sonic", some_free, 0.5, waited_s=60.0).choices]
+    # Raider's own user yield stays a hard stop.
+    yielded = [dict(x, yielded=True) if x["name"] == "raider" else x for x in rows]
+    assert r not in [u for u, _ in plan(yielded, SMALL, "sonic", all_full, 0.5, waited_s=60.0).choices]
 
 
 def test_inventory_gate_and_fit_are_model_agnostic():

@@ -411,6 +411,30 @@ def _is_site(gpu, url) -> bool:
     return False
 
 
+def _send_variants(path: str, body) -> dict | None:
+    """The exact model names _num_ctx_variant will send, for warm checks: {"host", "site"}.
+
+    Native routes send the caller's name unchanged. /v1 sends a pinned "<model>:latest-ctxNk"
+    variant to a plain host (N from the caller's num_ctx, else FLEET_MIN_NUM_CTX; a deliberate
+    window <= 4096 keeps the name) and the base model to a site controller (served natively).
+    A predicted name: the dynamic VRAM fit can still pick a smaller window on the target.
+    """
+    if not isinstance(body, dict) or not isinstance(body.get("model"), str) or not body["model"].strip():
+        return None
+    model = body["model"].strip()
+    if not path.startswith("/v1/"):
+        return {"host": model, "site": model}
+    base = re.sub(r"(?:-ctx\d+k)+$", "", model) or model
+    opts = body.get("options") if isinstance(body.get("options"), dict) else {}
+    hint = opts.get("num_ctx") if isinstance(opts.get("num_ctx"), int) and not isinstance(opts.get("num_ctx"), bool) else None
+    if hint is not None and hint <= 4096:
+        return {"host": model, "site": base}
+    n = min(1 << (hint - 1).bit_length(), 262144) if hint else NUM_CTX_MIN
+    if NUM_CTX_MAX and n > NUM_CTX_MAX:
+        n = NUM_CTX_MAX
+    return {"host": f"{base if ':' in base else base + ':latest'}-ctx{n // 1024}k", "site": base}
+
+
 def _remote_keep_alive():
     """keep_alive added to requests routed to a remote host that carry none (FLEET_REMOTE_KEEP_ALIVE,
     default "30m"; empty/"off" disables). Digits mean seconds, as Ollama reads a JSON number."""
@@ -697,7 +721,9 @@ def _build_app() -> FastAPI:
         health, gpu = state.get("health"), state.get("gpu")
         if health is None or gpu is None or not model:
             return None
-        loaded = health.loaded_on(model)
+        # Only the exact variant this request will send counts as resident (a -ctx64k load does
+        # not serve the plain tag without a second load).
+        loaded = health.loaded_exact_on(fleet_admission.sent_variant(model, site=False))
         if not loaded:
             return None
         no_route = {h.get("name") for h in gpu.hosts.load() if h.get("route") is False}
@@ -731,6 +757,9 @@ def _build_app() -> FastAPI:
         tier = device_select.infer_tier(model, size, hint)
         failed = {u.rstrip("/") for u in _EXCLUDE_URLS.get()}  # captured now: dispatch runs outside this request
         ctx = fleet_admission.REQUEST_CTX.get()
+        sent_host = fleet_admission.sent_variant(model, site=False) if model else None
+        sent_site = fleet_admission.sent_variant(model, site=True) if model else None
+        started = time.monotonic()
         k = fleet_admission.knobs()
         box.update(tier=tier, size_gb=size)
         norm = lambda u: (u or "").rstrip("/")
@@ -785,14 +814,23 @@ def _build_app() -> FastAPI:
                         excluded.setdefault(r["url"], "failing this model recently")
             except Exception:
                 pass
-            loaded_n = {norm(u) for u in (health.loaded_on(model) if (health is not None and model) else set())}
+            any_n = {norm(u) for u in (health.loaded_on(model) if (health is not None and model) else set())}
+            exact_host = {norm(u) for u in health.loaded_exact_on(sent_host)} if (health is not None and model) else set()
+            exact_site = {norm(u) for u in health.loaded_exact_on(sent_site)} if (health is not None and model) else set()
+            loaded_set, other_variant = set(), set()
+            for r in rows:
+                u = norm(r["url"])
+                if u in any_n:
+                    # warm only when the exact variant this request sends is resident there
+                    hit = u in (exact_site if r.get("members") is not None else exact_host)
+                    (loaded_set if hit else other_variant).add(r["url"])
             urls = [r["url"] for r in rows]
             # Match the scheduler's pick to its snapshot row by normalised URL (device
             # candidates strip a trailing slash, the snapshot may not): one host, one entry.
             prim = next((r["url"] for r in rows if primary and norm(r["url"]) == norm(primary)), None)
             p = fleet_admission.plan(
                 rows, model=model, primary=prim, tier=tier, size_gb=size, counts=gpu.inflight_counts(),
-                loaded={r["url"] for r in rows if norm(r["url"]) in loaded_n}, excluded=excluded,
+                loaded=loaded_set, other_variant=other_variant, waited_s=time.monotonic() - started, excluded=excluded,
                 remaining_s=deadline - time.monotonic(), hermes=hermes, primary_cap=primary_cap,
                 depth={u: queue.depth(u) for u in urls} if queue is not None else {},
                 hold={u: gpu.hold_estimate(u, k["default_hold_s"]) for u in urls},
@@ -2649,6 +2687,7 @@ def _build_app() -> FastAPI:
         if not isinstance(model, str):
             model = None
         fleet_admission.REQUEST_CTX.set(_site_ctx(path, with_suppress) if routed else None)
+        fleet_admission.REQUEST_VARIANT.set(_send_variants(path, with_suppress) if routed else None)
         hint = {}
         hermes_req = False
         if routed and isinstance(with_suppress, dict):

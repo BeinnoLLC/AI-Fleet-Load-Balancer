@@ -888,14 +888,15 @@ class FleetMonitor:
                 slots, eligible, _skipped = controller_members(members, model, size, _fa_knobs(),
                                                                aggregate=h.get("models"), ctx=REQUEST_CTX.get())
                 row.update(controller=True, cafe=True, slots=slots, has_model=bool(eligible))
-                if self.site_refused(url, model):
-                    row.update(has_model=False, site_refused=True)
-                ranks = sorted(power_rank(g) for g in eligible)
-                row["power_rank"] = ranks[len(ranks) // 2] if ranks else 0
+                # Bottom band while any PC can take it (FLEET_SITE_RANK, fleet_admission.site_rank).
+                from fleet_admission import site_rank
+                row["power_rank"] = site_rank(eligible, _fa_knobs())
                 # Unavailable members must not make the whole controller hot.
                 row["temp"] = max((g["temp"] for g in eligible if g.get("temp") is not None), default=None)
             else:
                 row["power_rank"] = cfg.get("power_rank", power_rank(row))
+            if self.site_refused(url, model):
+                row.update(has_model=False, site_refused=True)
             row["cafe"] = row.get("cafe", cfg.get("cafe", False))
             row["model_loaded"] = model_key(model) in loaded
             rows.append(row)

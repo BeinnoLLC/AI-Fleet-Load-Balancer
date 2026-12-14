@@ -399,6 +399,17 @@ def model_key(name: Optional[str]) -> Optional[str]:
     return n if ":" in n else f"{n}:latest"
 
 
+def variant_key(name) -> Optional[str]:
+    """The exact variant a request names: only a missing tag is completed (glm -> glm:latest).
+    Unlike model_key, glm-4.7-flash:latest and glm-4.7-flash:latest-ctx64k stay distinct:
+    they are separate loads in Ollama (different num_ctx), so one being resident does not
+    make the other warm."""
+    if not name or not isinstance(name, str):
+        return None
+    n = name.strip()
+    return n if ":" in n else f"{n}:latest"
+
+
 @dataclass
 class HostHealth:
     url: str
@@ -416,6 +427,7 @@ class HostHealth:
     probe_ms: Optional[float] = None
     probe_ts: Optional[float] = None
     loaded: set = field(default_factory=set)
+    loaded_exact: Optional[set] = None  # exact variants from /api/ps (None: never probed)
 
 
 class HealthRegistry:
@@ -515,6 +527,22 @@ class HealthRegistry:
             return set()
         return {u for u, h in self.hosts.items() if key in h.loaded and self.routable(u)}
 
+    def loaded_exact_on(self, variant: Optional[str]) -> set:
+        """Hosts with this EXACT variant resident (a -ctx64k variant does not count for the plain tag)."""
+        v = variant_key(variant)
+        if not v:
+            return set()
+        out = set()
+        for u, h in self.hosts.items():
+            if not self.routable(u):
+                continue
+            if h.loaded_exact is None:
+                if model_key(v) in h.loaded:   # no exact view yet (fed without /api/ps names)
+                    out.add(u)
+            elif v in h.loaded_exact:
+                out.add(u)
+        return out
+
     async def probe_once(self, client, targets: list) -> None:
         """targets: [(key_url, probe_base_url, name)]; GET <probe_base>/api/ps for each, concurrently."""
         timeout = setting("FLEET_PROBE_TIMEOUT_S")
@@ -528,6 +556,7 @@ class HealthRegistry:
                     raise RuntimeError(f"/api/ps answered {r.status_code}")
                 models = (r.json() or {}).get("models") or []
                 h.loaded = {model_key(m.get("name") or m.get("model")) for m in models if isinstance(m, dict)} - {None}
+                h.loaded_exact = {variant_key(m.get("name") or m.get("model")) for m in models if isinstance(m, dict)} - {None}
                 h.probe_ms = round((time.monotonic() - t0) * 1000, 1)
                 h.probe_ts = time.time()
                 self.record_success(key, source="probe")
@@ -535,6 +564,7 @@ class HealthRegistry:
                 h.probe_ms = round((time.monotonic() - t0) * 1000, 1)
                 h.probe_ts = time.time()
                 h.loaded = set()
+                h.loaded_exact = set()
                 self.record_failure(key, f"{type(exc).__name__}: {exc}"[:200], source="probe")
         await asyncio.gather(*(one(*t) for t in targets), return_exceptions=True)
 
