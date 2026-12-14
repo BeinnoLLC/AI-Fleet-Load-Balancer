@@ -694,6 +694,27 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 @media(max-width:760px){.fq-box{--w:min(244px,calc(100vw - 110px));--h:76px}}
 @media(prefers-reduced-motion:reduce){.fq-box .fl-cube,.fl-card.fq-woke{transition:none!important;animation:none!important}}
 </style>
+<style id="achievements-css">
+/* Achievements: five measured awards. Colours come from the theme tokens, so light and dark both read. */
+.ach-head{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.ach-head p{margin:4px 0 0;color:var(--muted-foreground);font-size:13px}
+.ach-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr));gap:16px}
+.ach-card{--c:var(--primary);position:relative;overflow:hidden;border:1px solid color-mix(in srgb,var(--c) 38%,var(--border));border-radius:14px;padding:18px;background:radial-gradient(120% 90% at 100% 0%,color-mix(in srgb,var(--c) 16%,transparent),transparent 60%),var(--card);display:grid;gap:10px;align-content:start;min-width:0}
+.ach-card.zeus{--c:var(--warning)}.ach-card.hammer{--c:var(--coral)}.ach-card.aegis{--c:var(--cyan)}.ach-card.falcon{--c:var(--purple)}.ach-card.atlas{--c:var(--success)}
+.ach-top{display:flex;align-items:center;gap:12px}
+.ach-ico{flex:none;width:44px;height:44px;border-radius:12px;display:grid;place-items:center;color:var(--c);background:color-mix(in srgb,var(--c) 15%,transparent);border:1px solid color-mix(in srgb,var(--c) 40%,transparent)}
+.ach-ico svg{width:24px;height:24px}
+.ach-top h3{margin:0;font-size:17px;letter-spacing:-.01em}.ach-top small{display:block;color:var(--muted-foreground);font-size:12px}
+.ach-win{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 0 2px;border-top:1px dashed var(--border)}
+.ach-name{font-size:15px;font-weight:700;overflow-wrap:anywhere;min-width:0}
+.ach-val{font-size:30px;font-weight:800;letter-spacing:-.03em;color:var(--c);font-variant-numeric:tabular-nums;white-space:nowrap}.ach-val small{font-size:13px;font-weight:600;color:var(--muted-foreground);margin-left:4px}
+.ach-meta{font-size:12px;color:var(--muted-foreground);display:flex;flex-wrap:wrap;gap:4px 12px}.ach-meta b{color:var(--foreground);font-variant-numeric:tabular-nums}
+.ach-runners{list-style:none;margin:0;padding:0;display:grid;gap:4px;font-size:12px}.ach-runners li{display:flex;justify-content:space-between;gap:8px;color:var(--muted-foreground)}.ach-runners li span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--foreground)}
+.ach-none{padding:12px;border:1px dashed var(--border);border-radius:10px;font-size:13px;color:var(--muted-foreground)}
+.ach-def{font-size:11.5px;color:var(--muted-foreground);margin:0;line-height:1.45}
+.ach-bar{height:6px;border-radius:3px;background:var(--muted);overflow:hidden}.ach-bar i{display:block;height:100%;background:var(--c)}
+.ach-foot{margin-top:14px;font-size:12px;color:var(--muted-foreground)}
+</style>
 </head>
 <body>
 <header><div class="hdr">
@@ -712,6 +733,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
       <button class="tab" data-tab="models">Models</button>
       <button class="tab" data-tab="tests">Tests</button>
       <button class="tab" data-tab="events">Events</button>
+      <button class="tab" data-tab="achievements">Achievements</button>
     </nav>
     <span class="live" id="live"><i></i><span id="livetxt">connecting…</span></span>
   </div>
@@ -855,6 +877,13 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
   <div class="tbl-wrap"><table id="t-table"><thead><tr><th>PC / device</th><th>GPU</th><th>Model</th><th>Result</th><th>Latency</th><th>Generation speed</th><th class="row-actions" aria-label="Actions"></th></tr></thead><tbody></tbody></table></div>
 </section>
 <section id="device-detail" class="hide card" style="padding:1rem"></section>
+<!-- ================= ACHIEVEMENTS ================= -->
+<section id="tab-achievements" class="hide">
+  <div class="ach-head"><div><div class="eyebrow">Hall of fame</div><h2>Achievements</h2><p>Five awards measured from the events log. A candidate needs a minimum sample count, so one lucky request never wins.</p></div>
+    <label>Window <select id="ach-window" class="in"><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="30d">Last 30 days</option></select></label></div>
+  <div id="ach-grid" class="ach-grid" aria-live="polite"></div>
+  <p id="ach-foot" class="ach-foot"></p>
+</section>
 <!-- ================= EVENTS ================= -->
 <section id="tab-events" class="hide">
   <h2>Events</h2><p class="muted">Recorded fleet activity</p>
@@ -2525,6 +2554,48 @@ function fqWoke(){
   FQ.idle=now;
 }
 /* FLEET-QUEUE-END */
+/* ACHIEVEMENTS-BEGIN: five awards measured from events.db (GET /gpu/achievements); no number is made up here. */
+const ACH={data:null,window:'7d',loading:false,err:null};
+const ACH_ICON={
+  zeus:'<path d="M13 2 4 14h7l-1 8 9-12h-7z" fill="currentColor"/>',
+  hammer:'<path d="M3 8l5-5 4 4-2 2 9 9-3 3-9-9-2 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
+  aegis:'<path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m8.5 12 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  falcon:'<path d="M2 12c6-1 9-5 12-9 0 4-1 7-3 9l10 1-11 2c-2 3-5 5-8 6 2-3 3-5 3-7z" fill="currentColor"/>',
+  atlas:'<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" fill="none" stroke="currentColor" stroke-width="1.6"/>'};
+function achFmt(v,unit){if(v==null)return '—';return unit==='tok/s'||unit==='req/h'?(v>=100?Math.round(v):v.toFixed(1)):v.toFixed(1)}
+function achRange(a){const f=t=>new Date(t*1000).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});return f(a.since)+' → '+f(a.until)}
+function achCardHTML(a){
+  const w=a.winner,isModel=a.id==='zeus'||a.id==='atlas',pct=a.unit.startsWith('%');
+  const nm=w?(isModel?modelBadge(w.name):a.id==='falcon'?modelBadge(w.model)+' <span class="muted">on '+esc(w.worker)+'</span>':esc(w.name)):'';
+  const n=w?(a.id==='aegis'?fmtN(w.available)+' of '+fmtN(w.samples)+' samples available':a.id==='falcon'?fmtN(w.samples)+' speed readings':a.id==='atlas'?fmtN(w.requests)+' requests':fmtN(w.ok)+' ok · '+fmtN(w.fail)+' failed'+(w.neutral?' · '+fmtN(w.neutral)+' not counted':'')):'';
+  return '<article class="ach-card '+esc(a.id)+'" data-k="'+esc(a.id)+'"><div class="ach-top"><span class="ach-ico"><svg viewBox="0 0 24 24" aria-hidden="true">'+(ACH_ICON[a.id]||'')+'</svg></span><div><h3>'+esc(a.title)+'</h3><small>'+esc(a.metric)+'</small></div></div>'
+   +(w?'<div class="ach-win"><span class="ach-name">'+nm+'</span><span class="ach-val">'+achFmt(w.value,a.unit)+'<small>'+esc(a.unit)+'</small></span></div>'
+      +(pct?'<div class="ach-bar" role="img" aria-label="'+esc(w.value+' '+a.unit)+'"><i style="width:'+Math.max(0,Math.min(100,w.value))+'%"></i></div>':'')
+      +'<div class="ach-meta"><span>'+esc(n)+'</span></div>'
+      +(a.runners_up.length?'<ol class="ach-runners" aria-label="Runners-up">'+a.runners_up.map((r,i)=>'<li><span>'+(i+2)+'. '+esc(r.name)+'</span><span class="tnum">'+achFmt(r.value,a.unit)+' '+esc(a.unit)+' · n='+fmtN(r.samples)+'</span></li>').join('')+'</ol>':'')
+     :'<div class="ach-none">No winner in this window: no candidate reached '+fmtN(a.min_samples)+' samples ('+a.candidates+' candidate'+(a.candidates===1?'':'s')+' seen, '+fmtN(a.samples)+' samples in total).</div>')
+   +'<div class="ach-meta"><span>Window <b>'+esc(achRange(a))+'</b></span><span>Samples <b>'+fmtN(a.samples)+'</b></span><span>Minimum <b>'+fmtN(a.min_samples)+'</b></span><span>Eligible <b>'+a.eligible+' / '+a.candidates+'</b></span></div>'
+   +'<p class="ach-def">'+esc(a.definition)+'</p></article>';
+}
+function renderAchievements(){
+  const box=$('#ach-grid');if(!box)return;
+  if(ACH.err&&!ACH.data){setHTML(box,'<div class="ach-none" data-k="err">Achievements unavailable: '+esc(ACH.err)+'</div>');return}
+  if(!ACH.data){setHTML(box,'<div class="ach-none" data-k="wait">Loading measured awards…</div>');return}
+  const d=ACH.data;
+  if(d.available===false){setHTML(box,'<div class="ach-none" data-k="err">Events database unavailable'+(d.error?': '+esc(d.error):'')+'</div>');return}
+  setHTML(box,(d.awards||[]).map(achCardHTML).join(''));
+  setText($('#ach-foot'),'Measured from '+(d.source||'events')+' · '+fmtN(d.requests_counted)+' client requests in the window · refreshed '+new Date().toLocaleTimeString()+(ACH.err?' · last refresh failed: '+ACH.err:''));
+}
+async function loadAchievements(){
+  if(ACH.loading)return;ACH.loading=true;
+  try{const r=await fetch('/gpu/achievements?window='+encodeURIComponent(ACH.window),{cache:'no-store',signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error('HTTP '+r.status);ACH.data=await r.json();ACH.err=null}
+  catch(e){ACH.err=String(e.message||e)}
+  finally{ACH.loading=false}
+  renderAchievements();
+}
+$('#ach-window').onchange=e=>{ACH.window=e.target.value;ACH.data=null;renderAchievements();loadAchievements()};
+setInterval(()=>{if(tab==='achievements'&&!document.hidden)loadAchievements()},60000);
+/* ACHIEVEMENTS-END */
 
 function refreshThemeCharts(){Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];for(const k in WCOL)delete WCOL[k];if(OV){renderKPIs(OV);renderTraffic(OV);renderGpuPanels()}}
 function applyTheme(value){let saved='dark';try{saved=localStorage.getItem('fleetTheme')||'dark'}catch(_){}
@@ -2540,7 +2611,7 @@ async function routeHash(){
   if(parts[0]==='device'||parts[0]==='gpu'){
     show('nodes');history.replaceState(null,'','#'+h);$('#tab-nodes').classList.add('hide');const panel=$('#device-detail');panel.classList.remove('hide');panel.textContent='Loading device…';
     try{const r=await fetch('/gpu/devices/'+encodeURIComponent(decodeURIComponent(parts[1])));if(!r.ok)throw Error('Device unavailable');const d=await r.json();d._receivedAt=performance.now();if(location.hash==='#'+h)renderDeviceDetail(d,parts[0]==='gpu'?decodeURIComponent(parts[2]):null,'#'+h)}catch(e){if(location.hash==='#'+h)panel.textContent=String(e)}
-  }else{if(h==='events'&&raw.includes('?')){const q=new URLSearchParams(raw.split('?')[1]);for(const [key,id] of [['type','evtype'],['severity','evseverity'],['device','evdevice'],['gpu','evgpu'],['model','evmodel'],['q','evq']])if(q.has(key))$('#'+id).value=q.get(key);eventsPage=Number(q.get('page')||1)}show(['overview','live','nodes','models','tests','events'].includes(h)?h:'overview')}
+  }else{if(h==='events'&&raw.includes('?')){const q=new URLSearchParams(raw.split('?')[1]);for(const [key,id] of [['type','evtype'],['severity','evseverity'],['device','evdevice'],['gpu','evgpu'],['model','evmodel'],['q','evq']])if(q.has(key))$('#'+id).value=q.get(key);eventsPage=Number(q.get('page')||1)}show(['overview','live','nodes','models','tests','events','achievements'].includes(h)?h:'overview')}
 }
 window.addEventListener('hashchange',routeHash);
 
@@ -2577,13 +2648,14 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();sc
 function show(t){
   if(tab!==t){routing.suppressMotion=true;rtStopMotion()}
   tab=t;document.querySelectorAll('.tab').forEach(b=>{const on=b.dataset.tab===t;if(b.classList.contains('active')!==on)b.classList.toggle('active',on)});
-  ['overview','live','nodes','models','tests','events'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
+  ['overview','live','nodes','models','tests','events','achievements'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
   if(t==='overview'&&OV){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);loadHistory();loadMiniEvents();Object.values(charts).forEach(c=>c.resize())}
   if(t==='live'){routingLayout();refreshDevices().then(routingLayout);loadWorkloads();FL.primed=false;flKick()}
   if(t==='models')loadRouterStats(true).then(renderModels);
   if(t==='nodes')loadNodes();
   if(t==='events')refreshDevices().then(loadEvents);
   if(t==='tests')loadDevices();
+  if(t==='achievements'){renderAchievements();loadAchievements()}
   $('#device-detail').classList.add('hide');
   liveTick($('#tab-'+t));
   history.replaceState(null,'','#'+t);

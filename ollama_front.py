@@ -2024,6 +2024,31 @@ def _build_app() -> FastAPI:
     if staging:
         app.add_middleware(StagingGuard)
 
+    @app.get("/gpu/achievements")
+    async def gpu_achievements(window: str = "7d"):
+        """Five measured awards (achievements.py). Staging reads the production events DB read-only."""
+        import achievements
+        if window not in achievements.WINDOWS:
+            return JSONResponse({"error": "window must be one of " + ", ".join(achievements.WINDOWS)}, status_code=400)
+        live_name = _dash_name_of()
+        cfg = {}
+        try:  # names for upstream URLs when no monitor runs (staging); never reads anything but url/name
+            with open(FLEET_HOSTS_FILE) as fh:
+                raw = json.load(fh)
+            cfg = {(h.get("url") or "").rstrip("/"): h.get("name") for h in (raw.get("hosts", []) if isinstance(raw, dict) else raw)
+                   if isinstance(h, dict) and h.get("url") and h.get("name")}
+        except Exception:
+            pass
+
+        def name_of(u):
+            n = live_name(u)
+            if n == "local":
+                return FLEET_SELF_NAME or n
+            return cfg.get((u or "").rstrip("/"), n) if n == (u or "").rstrip("/") else n
+        db = DB_PATH if staging else events.db_path
+        data = await asyncio.to_thread(achievements.cached, db, window, name_of)
+        return {**data, "source": "production events (read-only)" if staging else "events"}
+
     @app.get("/gpu/feed")
     async def gpu_feed(cats: str = "", hours: float = 24, limit: int = 150, q: str = ""):
         """Filtered operational events (yield/resume, failover, circuit, shed, error, lease[, request])."""
