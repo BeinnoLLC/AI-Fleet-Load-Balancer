@@ -26,14 +26,14 @@ import fleet_sign as fs
 CHANNELS = {
     "site-controller": [
         "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_update.py", "fleetctl.py", "VERSION",
-        "fleet_node.py", "fleet_remote.py", "fleet_site.py", "fleet_siteapi.py", "fleet_access.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
+        "fleet_node.py", "fleet_remote.py", "fleet_site.py", "fleet_site_pcmodels.py", "fleet_siteapi.py", "fleet_access.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
         "fleet_nodeagent.py", "fleet_diagnostic.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
         "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service", "fleet-pkg/phase2/SWARM-TAB.md",
         "fleet-pkg/phase1/openjev-fleet-update.timer",
     ],
     # sonic (push host, user units): the GPU reporter + the LAN proxy its routing goes through, plus the updater itself
     "home-sonic": [
-        "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_update.py", "fleet_homeupdate.py", "VERSION",
+        "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_remote.py", "fleet_gizmo.py", "fleet_update.py", "fleet_homeupdate.py", "VERSION",
         "fleet-agent.py", "user_gpu.py", "fleet/ollama-proxy.py",
     ],
     # vulcan (.12) runs from its git checkout: the bundle carries a git bundle of main (repo.bundle, added by the
@@ -147,9 +147,21 @@ def prune(keep: int = KEEP_RELEASES) -> None:
             shutil.rmtree(os.path.join(rel, d), ignore_errors=True)
 
 
+def site_expected() -> bool:
+    """True when this machine is meant to run the site service (unit enabled), even if it is crashed right now."""
+    if os.name != "posix":
+        return False
+    try:
+        import subprocess
+        return subprocess.run(["systemctl", "is-enabled", "--quiet", f"{fp.SERVICE_PREFIX}site"], capture_output=True, timeout=10).returncode == 0
+    except Exception:
+        return False
+
+
 def default_restart() -> None:
     fp.service_restart("heartbeat")
-    if fp.service_active("site"):
+    # enabled, not just active: a site service that crashed on a bad release must come back after the rollback
+    if fp.service_active("site") or site_expected():
         fp.service_restart("site")
 
 
@@ -201,11 +213,32 @@ def default_health(since: float, timeout: float = 120.0) -> bool:
             with open(hb, encoding="utf-8") as fh:
                 d = json.load(fh)
             if d.get("ts", 0) > since and d.get("ok"):
-                return True
+                return site_health(end)
         except (OSError, ValueError):
             pass
         time.sleep(3)
     return False
+
+
+def site_health(end: float, stable_s: float = 20.0, expected=None, active=None, sleep=time.sleep) -> bool:
+    """Where the site service is enabled it must also stay up: active for `stable_s` in a row before `end`.
+    2026-12-14: a release missing one module left the heartbeat fine and the site controller crash-looping,
+    so the update was kept and every cafe PC dropped off the fleet. Not a site machine -> healthy."""
+    expected = site_expected if expected is None else expected
+    active = (lambda: fp.service_active("site")) if active is None else active
+    if not expected():
+        return True
+    up_since = None
+    while True:
+        if active():
+            up_since = up_since or time.time()
+            if time.time() - up_since >= stable_s:
+                return True
+        else:
+            up_since = None
+        if time.time() >= max(end, (up_since or 0) + stable_s):
+            return False
+        sleep(2)
 
 
 def rollback(reason: str = "manual", restart=default_restart) -> dict:
