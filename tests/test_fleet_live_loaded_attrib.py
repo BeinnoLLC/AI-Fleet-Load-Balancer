@@ -240,52 +240,46 @@ def test_no_route_feed_keeps_site_and_pc_counts_unknown_but_controller_busy_is_s
 # ---- page ------------------------------------------------------------------------------------------------------------
 
 NODE_LOADED = r"""
-// --- every PC card carries the host-card telemetry block incl. Loaded now (per-field not collected)
+// --- PC cards: loaded models are bricks on the card's shelf; unknown values are simply not shown
 let h=flPcCardHTML(pc({loaded_models:['qwen3:4b','gemma3:1b'],loaded_source:'controller report (Ollama /api/ps)',loaded_age_s:4}),epoch);
-assert(h.includes('<div class="fl-k">Loaded now</div>')&&h.includes('<span title="qwen3:4b">qwen3:4b</span>')&&h.includes('gemma3:1b')&&!h.includes('as of'));
-assert(h.includes('GPU 0 · GTX 1650')&&h.includes('55°C')&&h.includes('<b>1.5</b> / 4 GB')&&h.includes('util 40%')&&h.includes('fl-vram')&&h.includes('tok/s not collected')&&h.includes('queue not collected'));
+assert(h.includes('class="fl-shelf"')&&h.includes('data-slot="p:medianet-vm/medianet1"')&&h.includes('data-model="qwen3:4b"')&&h.includes('data-model="gemma3:1b"')&&!h.includes('as of'));
+assert(h.includes('GPU 0 · GTX 1650')&&h.includes('55°C')&&h.includes('<b>1.5</b> / 4 GB')&&h.includes('util 40%')&&h.includes('fl-vram'));
+assert(!/not collected|waiting here|Loaded now|none loaded/.test(h),h);
 noBad(h);
-assert(flPcCardHTML(pc({loaded_models:[],loaded_age_s:3}),epoch).includes('none loaded'));
-assert(flPcCardHTML(pc({loaded_models:null}),epoch).includes('<div class="fl-models"><span>not collected</span></div>'));
-assert(flPcCardHTML(pc({}),epoch).includes('<div class="fl-models"><span>not collected</span></div>'));
-assert(flPcCardHTML(pc({loaded_models:['a'],loaded_age_s:400}),epoch).includes('as of 7m old'));
+h=flPcCardHTML(pc({loaded_models:[],loaded_age_s:3}),epoch);assert(!h.includes('none loaded')&&!h.includes('data-model='));
+assert(!flPcCardHTML(pc({loaded_models:null}),epoch).includes('not collected'));
+assert(flPcCardHTML(pc({loaded_models:['a'],loaded_age_s:400}),epoch).includes('as of 7m old'));            // age goes in the brick's hover text
 h=flPcCardHTML(pc({loaded_models:['<img src=x>']}),epoch);assert(!h.includes('<img')&&h.includes('&lt;img'));
-// per-field not collected, each independently
+// each GPU value only when known: no placeholders
 h=flPcCardHTML(pc({gpus:[{index:0,name:'NVIDIA GeForce RTX 3070',memory_total_mb:8192,memory_used_mb:2048,utilization_pct:null,temperature_c:null}]}),epoch);
-assert(h.includes('temp not collected')&&h.includes('util not collected')&&h.includes('<b>2.0</b> / 8 GB'));noBad(h);
+assert(h.includes('<b>2.0</b> / 8 GB')&&!h.includes('util ')&&!h.includes('°C')&&!h.includes('not collected'));noBad(h);
 h=flPcCardHTML(pc({gpus:[{index:0,name:'X',memory_total_mb:8192,memory_used_mb:null,utilization_pct:30,temperature_c:60}]}),epoch);
-assert(h.includes('used not collected / 8 GB')&&h.includes('util 30%')&&h.includes('60°C'));noBad(h);
-h=flPcCardHTML(pc({gpus:[{index:0,name:'X',memory_total_mb:null,memory_used_mb:2048,utilization_pct:30,temperature_c:60}]}),epoch);
-assert(h.includes('<b>2.0</b> GB / total not collected'));noBad(h);
-h=flPcCardHTML(pc({gpus:[{index:0,name:null,memory_total_mb:null,memory_used_mb:null,utilization_pct:null,temperature_c:null}]}),epoch);
-assert(h.includes('name not collected')&&h.includes('temp not collected')&&h.includes('VRAM not collected')&&h.includes('util not collected'));noBad(h);
-// no GPU row at all still shows the block, field by field
-h=flPcCardHTML(pc({gpus:[],gpu_reported:false}),epoch);
-assert(h.includes('no GPU reported by this PC')&&h.includes('temp not collected')&&h.includes('VRAM not collected')&&h.includes('util not collected')&&h.includes('Loaded now'));noBad(h);
-// host cards use the same Loaded now markup
+assert(!h.includes('VRAM')&&h.includes('util 30%')&&h.includes('60°C'));noBad(h);
+h=flPcCardHTML(pc({gpus:[],gpu_reported:false}),epoch);assert(!h.includes('fl-gpus')&&!h.includes('not collected')&&h.includes('fl-shelf'));noBad(h);
+// host cards use the same model bricks
 const hostCard={key:'Sonic',name:'Sonic',host:{name:'Sonic',inflight:0,slots:2,online:true,state:'up',gpus:[gpuT('NVIDIA GeForce GTX 1660 Super',6144,1000,10,50)],loaded:[{name:'qwen3:8b'}],perf:{},queue:{depth:0}},live:null};
-assert(flCardHTML(hostCard,epoch,null,[]).includes('<div class="fl-models"><span title="qwen3:8b">qwen3:8b</span></div>'));
-// in-flight: controller busy state, attribution basis on the chip, unmatched remainder
+assert(flCardHTML(hostCard,epoch,null,[]).includes('data-model="qwen3:8b"'));
+// in-flight: task bricks keyed by request id on the PC shelf; provenance only in the hover text; unmatched remainder as one grey brick
 const chip=(id,basis)=>({request_id:id,short_id:id,model:'qwen3:4b',state:'started',gpu_index:null,elapsed_s:7,outcome:'routed',rerouted_from:null,attribution_basis:basis});
 h=flPcCardHTML(pc({state:'in_use',inflight_count:3,inflight_source:'controller per-PC busy state',inflight_unmatched:2,inflight:[chip('h1','x-served-by header')]}),epoch);
-assert(h.includes('3 in flight · from controller per-PC busy state')&&h.includes('PC: x-served-by header')&&h.includes('+2 running (request details not collected)')&&h.includes('data-k="ghost"'));noBad(h);
-h=flPcCardHTML(pc({state:'in_use',inflight_count:1,inflight_source:'controller per-PC busy state',inflight_unmatched:0,inflight:[chip('u1','controller per-PC busy state (unambiguous)')]}),epoch);
-assert(h.includes('PC: controller per-PC busy state (unambiguous)')&&!h.includes('request details not collected'));
+assert(h.includes('data-k="h1"')&&h.includes('bk fb bk-run')&&h.includes('PC match: x-served-by header')&&h.includes('+2 running')&&h.includes('data-k="ghost"'));noBad(h);
+assert(!h.includes('>PC: ')&&!h.includes('3 in flight'));
 h=flPcCardHTML(pc({inflight_count:0,inflight_source:'controller per-PC busy state',inflight_unmatched:0}),epoch);
-assert(h.includes('0 in flight · from controller per-PC busy state')&&h.includes('No request in flight (controller per-PC busy state)'));
-h=flPcCardHTML(pc({state:'in_use',inflight_count:1,inflight_unmatched:1,inflight_source:'controller per-PC busy state'}),epoch);
-assert(h.includes('+1 running (request details not collected)')&&!h.includes('In-flight not collected'));
-// the site row sits inside the Medianet PCs heading block, with its chips, and says where the PC is unknown
+assert(!/in flight|No request|busy state/.test(h.replace(/title="[^"]*"/g,'')),h);
+// a running model counts as loaded on the PC
+h=flPcCardHTML(pc({state:'in_use',inflight_count:1,loaded_models:[],inflight:[chip('r2',null)]}),epoch);assert(h.includes('data-model="qwen3:4b"'));
+// customer-active PC: dimmed shelf with a lock brick, no text
+h=flPcCardHTML(pc({state:'user_active'}),epoch);assert(h.includes('fl-shelf dim')&&h.includes('bk-lock'));
+// the site row: a shelf for requests whose PC is not named yet; nothing when there are none
 const row=(n,chips,online)=>({name:'medianet-vm',online:online!==false,pcs_total:11,pcs_online:10,pcs_reported:11,inflight_count:n,last_route:null,inflight:chips});
 h=flPcHeadHTML([pc({})],[row(2,[{request_id:'v1',model:'gemma3:4b',elapsed_s:8},{request_id:'v2',model:'qwen3:1.7b',elapsed_s:3}])],epoch);
-assert(h.startsWith('<h4>Medianet PCs')&&h.indexOf('medianet-vm · PC not reported yet — 2 running')>h.indexOf('</h4>')&&(h.match(/class="fl-nchip"/g)||[]).length===2&&!h.includes('Device not reported'));
-// "Device not reported" gives a stale controller route the site name, never "on <device>"
+assert(h.startsWith('<h4>Medianet PCs')&&h.includes('data-slot="s:medianet-vm"')&&(h.match(/class="bk fb /g)||[]).length===2&&!h.includes('Device not reported'));
+assert(!flPcHeadHTML([pc({})],[row(0,[])],epoch).includes('fl-pcnote'));
+// requests with no logged end: grey bricks, details on hover
 h=flUnrepHTML([],[{request_id:'o',model:'m6',last_state:'started',site:'medianet-vm',device_reported:false,device:'medianet-vm',age_s:900}],epoch);
-assert(h.includes('via the medianet-vm controller')&&!h.includes(' on medianet-vm')&&h.includes('outcome not reported'));
+assert(h.includes('via the medianet-vm controller')&&!h.includes(' on medianet-vm')&&h.includes('outcome not reported')&&h.includes('bk-gone'));
 h=flUnrepHTML([],[{request_id:'o',model:'m6',last_state:'started',site:'medianet-vm',device_reported:true,device:'medianet4',age_s:900}],epoch);
 assert(h.includes(' on medianet4')&&!h.includes('via the'));
-h=flUnrepHTML([{request_id:'n',model:'m',device_reported:false,device:null,elapsed_s:70}],[],epoch);
-assert(h.includes('running, device not reported')&&!h.includes('controller'));
 console.log('loaded ok');
 """
 
@@ -304,8 +298,8 @@ def test_page_pc_cards_show_loaded_now_attribution_and_the_site_row():
 def test_page_never_routes_a_site_request_to_the_generic_box():
     script = _script()
     render = script[script.index("function flRender()"):script.index("function flTick()")]
-    assert "flPcHeadHTML(pcs,sites,epoch)" in render and "flUnrepHTML(un,nr,epoch)" in render
-    assert "PC not reported yet" in script and "whose PC was not reported" not in script
+    assert "flPcHeadHTML(pcs,sites,epoch)" in render and "flUnrepHTML([],nr,epoch)" in render
+    assert "data-slot=\"'+esc(slot)+'\"" in script and "whose PC was not reported" not in script
 
 
 # ---- sample tool -----------------------------------------------------------------------------------------------------

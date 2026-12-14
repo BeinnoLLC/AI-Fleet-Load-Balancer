@@ -1,0 +1,588 @@
+{
+ "ts": 1797283363.2506752,
+ "sample": false,
+ "collected": {
+  "queue": true,
+  "inflight_counts": true,
+  "pcs": true
+ },
+ "queue": {
+  "source": "admission queue",
+  "depth": 0,
+  "entries": [],
+  "limits": {
+   "max_total": 48,
+   "max_per_client": 24
+  },
+  "counters": {
+   "admitted_direct": 63,
+   "admitted_after_queue": 11,
+   "shed_queue_full": 0,
+   "shed_wait_timeout": 32,
+   "abandoned_by_client": 0
+  },
+  "wait_s_last_500": {
+   "p50": 0.0,
+   "p95": 9.66,
+   "max": 19.95,
+   "samples": 74
+  }
+ },
+ "hosts": [
+  {
+   "name": "raider",
+   "device_id": "server:raider",
+   "state": "up",
+   "slots": 2,
+   "inflight_count": 0,
+   "queue_depth": 0,
+   "route": true,
+   "booked_at": [],
+   "inflight": [],
+   "machine": "raider",
+   "machine_key": "host:239b32be44",
+   "gpu_index": null,
+   "inflight_unmatched": 0
+  },
+  {
+   "name": "vulcan-g0",
+   "device_id": "server:vulcan-g0",
+   "state": "up",
+   "slots": 2,
+   "inflight_count": 0,
+   "queue_depth": 0,
+   "route": true,
+   "booked_at": [],
+   "inflight": [],
+   "machine": "vulcan",
+   "machine_key": "host:8e8a33351c",
+   "gpu_index": 0,
+   "inflight_unmatched": 0
+  },
+  {
+   "name": "vulcan-g1",
+   "device_id": "server:vulcan-g1",
+   "state": "half_open",
+   "slots": 2,
+   "inflight_count": 1,
+   "queue_depth": 0,
+   "route": true,
+   "booked_at": [
+    1797283316.291
+   ],
+   "inflight": [
+    {
+     "request_id": "7ac3d5a7261645bc9d52f4fadbd14069",
+     "short_id": "7ac3d5a7",
+     "model": "glm-4.7-flash:latest",
+     "state": "started",
+     "gpu_index": 1,
+     "started_at": 1797283316.2926035,
+     "elapsed_s": 47.0,
+     "tokens_per_s": null,
+     "outcome": "cold_load",
+     "rerouted_from": null
+    }
+   ],
+   "machine": "vulcan",
+   "machine_key": "host:8e8a33351c",
+   "gpu_index": 1,
+   "inflight_unmatched": 0
+  },
+  {
+   "name": "sonic",
+   "device_id": "server:sonic",
+   "state": "up",
+   "slots": 2,
+   "inflight_count": 1,
+   "queue_depth": 0,
+   "route": true,
+   "booked_at": [
+    1797283316.101
+   ],
+   "inflight": [
+    {
+     "request_id": "e6bf27b33d5d4651965fd3ef72b2e57b",
+     "short_id": "e6bf27b3",
+     "model": "glm-4.7-flash:latest",
+     "state": "started",
+     "gpu_index": null,
+     "started_at": 1797283316.103405,
+     "elapsed_s": 47.1,
+     "tokens_per_s": null,
+     "outcome": "routed",
+     "rerouted_from": null
+    }
+   ],
+   "machine": "sonic",
+   "machine_key": "host:a8babac1e9",
+   "gpu_index": null,
+   "inflight_unmatched": 0
+  }
+ ],
+ "machines": [
+  {
+   "key": "host:239b32be44",
+   "name": "raider",
+   "kind": "server",
+   "state": "up",
+   "hosts": [
+    "raider"
+   ],
+   "slots": 2,
+   "inflight_count": 0,
+   "queue_depth": 0
+  },
+  {
+   "key": "host:8e8a33351c",
+   "name": "vulcan",
+   "kind": "server",
+   "state": "degraded",
+   "hosts": [
+    "vulcan-g0",
+    "vulcan-g1"
+   ],
+   "slots": 4,
+   "inflight_count": 1,
+   "queue_depth": 0
+  },
+  {
+   "key": "host:a8babac1e9",
+   "name": "sonic",
+   "kind": "server",
+   "state": "up",
+   "hosts": [
+    "sonic"
+   ],
+   "slots": 2,
+   "inflight_count": 1,
+   "queue_depth": 0
+  }
+ ],
+ "sites": [
+  {
+   "name": "medianet-vm",
+   "online": true,
+   "pcs_total": 11,
+   "pcs_online": 11,
+   "pcs_reported": 11,
+   "inflight_count": 0,
+   "inflight": [],
+   "last_route": {
+    "outcome": "routed",
+    "model": "gemma3:1b",
+    "ts": 1797283320.0846243,
+    "device": "medianet8",
+    "pc": "medianet8"
+   }
+  }
+ ],
+ "unattributed_inflight": [],
+ "not_reported": [],
+ "pcs": [
+  {
+   "id": "medianet8",
+   "name": "medianet8",
+   "site": "medianet-vm",
+   "inflight_source": "controller per-PC busy state",
+   "inflight_unmatched": 0,
+   "slots": null,
+   "queue_depth": null,
+   "last_route": {
+    "outcome": "routed",
+    "model": "gemma3:1b",
+    "ts": 1797283320.0846243,
+    "device": "medianet8",
+    "pc": "medianet8"
+   },
+   "reported": true,
+   "online": true,
+   "state": "online",
+   "inference_ready": true,
+   "last_heartbeat": "2026-12-14T21:22:38.238796+00:00",
+   "gpus": [
+    {
+     "index": null,
+     "name": "NVIDIA GeForce RTX 3070",
+     "memory_total_mb": 8192.0,
+     "memory_used_mb": 2381.0,
+     "utilization_pct": 0.0,
+     "temperature_c": 42.97
+    }
+   ],
+   "gpu_reported": true,
+   "models_count": 17,
+   "models_status": "verified",
+   "models_read_at": 1797283348.46204,
+   "models_age_s": 14.8,
+   "loaded_models": [
+    "qwen3:1.7b"
+   ],
+   "loaded_source": "controller report (Ollama /api/ps)",
+   "loaded_age_s": 13.6,
+   "inflight_count": 0,
+   "inflight": []
+  },
+  {
+   "id": "medianet3",
+   "name": "medianet3",
+   "site": "medianet-vm",
+   "inflight_source": "controller per-PC busy state",
+   "inflight_unmatched": 0,
+   "slots": null,
+   "queue_depth": null,
+   "last_route": {
+    "outcome": "routed",
+    "model": "gemma3:1b",
+    "ts": 1797281161.5002604,
+    "device": "medianet3",
+    "pc": "medianet3"
+   },
+   "reported": true,
+   "online": true,
+   "state": "online",
+   "inference_ready": true,
+   "last_heartbeat": "2026-12-14T21:22:38.238821+00:00",
+   "gpus": [
+    {
+     "index": null,
+     "name": "NVIDIA GeForce GTX 1650",
+     "memory_total_mb": 4096.0,
+     "memory_used_mb": 1471.0,
+     "utilization_pct": 0.0,
+     "temperature_c": 37.4
+    }
+   ],
+   "gpu_reported": true,
+   "models_count": 13,
+   "models_status": "verified",
+   "models_read_at": 1797283347.9044209,
+   "models_age_s": 15.4,
+   "loaded_models": [
+    "gemma3:1b"
+   ],
+   "loaded_source": "controller report (Ollama /api/ps)",
+   "loaded_age_s": 14.4,
+   "inflight_count": 0,
+   "inflight": []
+  },
+  {
+   "id": "medianet9",
+   "name": "medianet9",
+   "site": "medianet-vm",
+   "inflight_source": "controller per-PC busy state",
+   "inflight_unmatched": 0,
+   "slots": null,
+   "queue_depth": null,
+   "last_route": {
+    "outcome": "routed",
+    "model": "gemma3:1b",
+    "ts": 1797283163.707851,
+    "device": "medianet9",
+    "pc": "medianet9"
+   },
+   "reported": true,
+   "online": true,
+   "state": "online",
+   "inference_ready": true,
+   "last_heartbeat": "2026-12-14T21:22:38.238848+00:00",
+   "gpus": [
+    {
+     "index": null,
+     "name": "NVIDIA GeForce RTX 3070",
+     "memory_total_mb": 8192.0,
+     "memory_used_mb": 1547.0,
+     "utilization_pct": 0.0,
+     "temperature_c": 33.75
+    }
+   ],
+   "gpu_reported": true,
+   "models_count": 17,
+   "models_status": "verified",
+   "models_read_at": 1797283349.412304,
+   "models_age_s": 13.9,
+   "loaded_models": [
+    "gemma3:1b"
+   ],
+   "loaded_source": "controller report (Ollama /api/ps)",
+   "loaded_age_s": 14.0,
+   "inflight_count": 0,
+   "inflight": []
+  }
+ ],
+ "routes": [
+  {
+   "request_id": "7ac3d5a7261645bc9d52f4fadbd14069",
+   "short_id": "7ac3d5a7",
+   "model": "glm-4.7-flash:latest",
+   "state": "started",
+   "outcome": "cold_load",
+   "stale": false,
+   "device": "server:vulcan-g1",
+   "device_name": "vulcan-g1",
+   "gpu_index": 1,
+   "pc": null,
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283316.2926228,
+   "queued_at": 1797283316.2894528,
+   "started_at": 1797283316.2926035,
+   "finished_at": null,
+   "wait_ms": 3.2,
+   "latency_ms": null,
+   "why": "re-pick after 0.0s: first choice sonic (full 1/1 (+1 kept for Hermes), est wait 66s); took vulcan-g1 (circuit open (recent failures) - last-resort trial: every healthy capable host is full); cold-load est 38.0s, best warm wait 66.2s; tier=heavy",
+   "outcome_basis": "pick decision announced a load",
+   "site": null,
+   "attribution_basis": null
+  },
+  {
+   "request_id": "e6bf27b33d5d4651965fd3ef72b2e57b",
+   "short_id": "e6bf27b3",
+   "model": "glm-4.7-flash:latest",
+   "state": "started",
+   "outcome": "routed",
+   "stale": false,
+   "device": "server:sonic",
+   "device_name": "sonic",
+   "gpu_index": null,
+   "pc": null,
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283316.1034188,
+   "queued_at": 1797283316.1002681,
+   "started_at": 1797283316.103405,
+   "finished_at": null,
+   "wait_ms": 3.1,
+   "latency_ms": null,
+   "why": null,
+   "outcome_basis": null,
+   "site": null,
+   "attribution_basis": null
+  },
+  {
+   "request_id": "fa55aff2286b41539ac8558ab2382c0e",
+   "short_id": "fa55aff2",
+   "model": "gemma3:1b",
+   "state": "finished",
+   "outcome": "routed",
+   "stale": false,
+   "device": "controller:medianet-vm",
+   "device_name": "medianet8",
+   "gpu_index": null,
+   "pc": "medianet8",
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283320.0846243,
+   "queued_at": 1797283303.329836,
+   "started_at": 1797283303.3322158,
+   "finished_at": 1797283320.0845976,
+   "wait_ms": 2.4,
+   "latency_ms": 16752.4,
+   "why": null,
+   "outcome_basis": null,
+   "site": "medianet-vm",
+   "attribution_basis": "x-served-by header"
+  },
+  {
+   "request_id": "c5ab6c4876904645ad99d9965bd977f9",
+   "short_id": "c5ab6c48",
+   "model": "qwen3:0.6b-ctx64k",
+   "state": "finished",
+   "outcome": "cold_load",
+   "stale": false,
+   "device": "controller:medianet-vm",
+   "device_name": "medianet8",
+   "gpu_index": null,
+   "pc": "medianet8",
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283303.2224834,
+   "queued_at": 1797283292.3120286,
+   "started_at": 1797283292.3149421,
+   "finished_at": 1797283303.2224681,
+   "wait_ms": 2.9,
+   "latency_ms": 10907.5,
+   "why": "re-pick after 0.0s: first choice vulcan-g1 (busy with another model; loading qwen3:0.6b-ctx64k would evict it (1.4 GB free of 24 GB, needs 2.1 GB)); took medianet-vm (free 0/8 (warm)); cold-load est 1.0s, best warm wait 0.0s; tier=light",
+   "outcome_basis": "pick decision announced a load",
+   "site": "medianet-vm",
+   "attribution_basis": "x-served-by header"
+  },
+  {
+   "request_id": "bac1cc27f03540c68f3365dbb581d169",
+   "short_id": "bac1cc27",
+   "model": "glm-4.7-flash:latest",
+   "state": "finished",
+   "outcome": "routed",
+   "stale": false,
+   "device": "server:sonic",
+   "device_name": "sonic",
+   "gpu_index": null,
+   "pc": null,
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283291.8248675,
+   "queued_at": 1797283176.8725505,
+   "started_at": 1797283176.879435,
+   "finished_at": 1797283291.8248448,
+   "wait_ms": 6.9,
+   "latency_ms": 114945.4,
+   "why": null,
+   "outcome_basis": null,
+   "site": null,
+   "attribution_basis": null
+  },
+  {
+   "request_id": "fff150543e9e4e0e875f2310284b3fcb",
+   "short_id": "fff15054",
+   "model": "llama3.2:3b",
+   "state": "finished",
+   "outcome": "routed",
+   "stale": false,
+   "device": "controller:medianet-vm",
+   "device_name": "medianet8",
+   "gpu_index": null,
+   "pc": "medianet8",
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283291.4734845,
+   "queued_at": 1797283260.4463181,
+   "started_at": 1797283260.449068,
+   "finished_at": 1797283291.47347,
+   "wait_ms": 2.7,
+   "latency_ms": 31024.4,
+   "why": null,
+   "outcome_basis": null,
+   "site": "medianet-vm",
+   "attribution_basis": "x-served-by header"
+  },
+  {
+   "request_id": "40c37d33a116405cba3503c388e5d98a",
+   "short_id": "40c37d33",
+   "model": "glm-4.7-flash:latest",
+   "state": "error",
+   "outcome": "error",
+   "stale": false,
+   "device": "server:vulcan-g1",
+   "device_name": "vulcan-g1",
+   "gpu_index": 1,
+   "pc": null,
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283315.5383565,
+   "queued_at": 1797283015.5328696,
+   "started_at": 1797283015.5359004,
+   "finished_at": 1797283315.5383286,
+   "wait_ms": 3.0,
+   "latency_ms": 300002.4,
+   "why": null,
+   "outcome_basis": null,
+   "site": null,
+   "attribution_basis": null
+  },
+  {
+   "request_id": "37b56ef32788415c812e717e330fd077",
+   "short_id": "37b56ef3",
+   "model": "glm-4.7-flash:latest",
+   "state": "error",
+   "outcome": "shed",
+   "stale": false,
+   "device": "server:sonic",
+   "device_name": "sonic",
+   "gpu_index": null,
+   "pc": null,
+   "from_device": null,
+   "from_device_name": null,
+   "ts": 1797283078.4680994,
+   "queued_at": 1797283058.4650176,
+   "started_at": null,
+   "finished_at": 1797283078.4680803,
+   "wait_ms": null,
+   "latency_ms": null,
+   "why": "no capable host had a free slot for 20s (queue wait limit; tier=heavy): medianet-vm: no Medianet PC can take it (medianet8: model not on this PC, medianet3: model not on this PC, medianet9: model not on this PC, medianet2: model not on this PC, medianet5: model not on this PC, medianet10: model not ",
+   "outcome_basis": "shed decision logged within 2s",
+   "site": null,
+   "attribution_basis": null
+  }
+ ],
+ "decisions": [
+  {
+   "id": 540092,
+   "ts": 1797283316.2909057,
+   "age_s": 47.0,
+   "kind": "routing",
+   "outcome": "cold_load",
+   "model": "glm-4.7-flash:latest",
+   "host": "vulcan-g1",
+   "status": null,
+   "duration_ms": null,
+   "client": "192.168.1.x|OpenAI/Python",
+   "why": "re-pick after 0.0s: first choice sonic (full 1/1 (+1 kept for Hermes), est wait 66s); took vulcan-g1 (circuit open (recent failures) - last-resort trial: every healthy capable host is full); cold-load est 38.0s, best warm wait 66.2s; tier=heavy"
+  },
+  {
+   "id": 540090,
+   "ts": 1797283316.2891781,
+   "age_s": 47.0,
+   "kind": "routing",
+   "outcome": "routed",
+   "model": "glm-4.7-flash:latest",
+   "host": "sonic",
+   "status": null,
+   "duration_ms": null,
+   "client": null,
+   "why": "remote wins: sonic capacity 1.2 pts (free 1.4GB, util 5.0%, max 45.53\u00b0C) vs local n/a pts; weak-fit: vulcan-g1 est=15.6s gen=0.2s best=15.6s tol=1.8 eligible=['vulcan-g1']"
+  },
+  {
+   "id": 540089,
+   "ts": 1797283316.2890446,
+   "age_s": 47.0,
+   "kind": "routing",
+   "outcome": "routed",
+   "model": "glm-4.7-flash:latest",
+   "host": "sonic",
+   "status": null,
+   "duration_ms": null,
+   "client": null,
+   "why": "model already loaded there (/api/ps) with a free slot"
+  },
+  {
+   "id": 540085,
+   "ts": 1797283316.0999215,
+   "age_s": 47.2,
+   "kind": "routing",
+   "outcome": "routed",
+   "model": "glm-4.7-flash:latest",
+   "host": "sonic",
+   "status": null,
+   "duration_ms": null,
+   "client": null,
+   "why": "remote wins: sonic capacity 1.2 pts (free 1.4GB, util 5.0%, max 45.53\u00b0C) vs local n/a pts; reusing recently completed model"
+  },
+  {
+   "id": 540084,
+   "ts": 1797283315.5387204,
+   "age_s": 47.7,
+   "kind": "error",
+   "outcome": "error",
+   "model": "glm-4.7-flash:latest",
+   "host": "vulcan-g1",
+   "status": 502,
+   "duration_ms": 300007.5,
+   "client": "192.168.1.x",
+   "why": "upstream timeout (ReadTimeout) \u2014 host accepted but never responded"
+  },
+  {
+   "id": 540078,
+   "ts": 1797283303.329464,
+   "age_s": 59.9,
+   "kind": "routing",
+   "outcome": "routed",
+   "model": "gemma3:1b",
+   "host": "medianet-vm",
+   "status": null,
+   "duration_ms": null,
+   "client": null,
+   "why": "remote wins: medianet-vm capacity 14.81 pts (free 39.0GB, util 0.4444444444444444%, max 41.88\u00b0C) vs local n/a pts; weak-fit: vulcan-g1 est=15.6s gen=0.2s best=15.6s tol=1.8 eligible=['vulcan-g1']"
+  }
+ ],
+ "_note": "Recorded from the live front /fleet/live on 2026-12-14 (trimmed: 3 PCs, 8 routes, 6 decisions). Used by tests/test_live_bricks.py."
+}

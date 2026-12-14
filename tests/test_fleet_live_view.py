@@ -206,9 +206,11 @@ def test_page_serves_new_live_view_and_keeps_classic_list():
     css = DASHBOARD_HTML[DASHBOARD_HTML.index('id="fleet-live-css"'):]
     css = css[:css.index("</style>")]
     assert "prefers-reduced-motion" in css and "max-width:760px" in css
-    for face in ("fl-ff", "fl-ft", "fl-fs"):                     # front, top, side faces of the 3D box
-        assert "." + face + "{" in css
-    assert "preserve-3d" in css and "perspective:" in css and "rotateX(90deg)" in css and "rotateY(90deg)" in css
+    brick = DASHBOARD_HTML[DASHBOARD_HTML.index('id="brick-css"'):]
+    brick = brick[:brick.index("</style>")]
+    # the brick: front face is the element, top and right side are its own ::before / ::after (they move with it)
+    assert ".bk{" in brick and ".bk::before{" in brick and ".bk::after{" in brick
+    assert "skewX(-45deg)" in brick and "skewY(-45deg)" in brick
     block = DASHBOARD_HTML[DASHBOARD_HTML.index("FLEET-LIVE-BEGIN"):DASHBOARD_HTML.index("FLEET-LIVE-END")]
     assert not re.search(r"https?://", css + block)            # no CDNs or external assets
     assert "/fleet/live" in block and "FL_TICKER_MAX=30" in block
@@ -303,6 +305,7 @@ const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replac
 const modelHue=()=>120,dur=s=>Math.round(s)+'s',hhmm=()=>'12:00:00',shortGpuName=n=>String(n||'GPU');
 const workerState=h=>({key:h.inflight>=h.slots?'busy':'available',cls:'p-ok',txt:h.inflight>=h.slots?'SATURATED':'UP'});
 const setText=()=>{},matchMedia=()=>({matches:false});
+/*BRICKS*/
 /*HELPERS*/
 const epoch=1000;
 const E=[
@@ -311,56 +314,31 @@ const E=[
  {model:'<img src=x onerror=alert(1)>',client:'c',wait_s:1,queued_at:992,targets:['A','B'],any_capable:false},
  {model:'orphan',client:'c',wait_s:1,queued_at:993,targets:['Gone'],any_capable:false}];
 assert.equal(flQKey(E[0]),'990.5|hermes-root');
-// lane vs per-GPU stack
-const sp=flSplitQueue(E,new Set(['Sonic','A']));
-assert.deepEqual(sp.lane.map(e=>e.queued_at),[991,992,993]);                       // any-capable, multi-target and unknown-card waits stay in the lane
-assert.deepEqual([...sp.stack.keys()],['Sonic']);
-// 3D box: three faces, model, ticking wait, escaping
-const big=flBoxHTML(E[0],epoch,false),nm=flBoxHTML(E[1],epoch,false),xss=flBoxHTML(E[2],epoch,true,3);
-assert(big.includes('fl-ff')&&big.includes('fl-ft')&&big.includes('fl-fs')&&big.includes('glm-4.7-flash')&&big.includes('data-el="995.0"')&&big.includes('waits for Sonic')&&big.includes('hermes-root'));
-assert(nm.includes('model not collected')&&nm.includes('client not collected')&&nm.includes('any capable GPU'));
-assert(!xss.includes('<img')&&xss.includes('&lt;img')&&xss.includes('fl-box sm')&&xss.includes('z-index:3')&&xss.includes('any of 2 GPUs'));
-assert(!flStackHTML([],epoch));
-const st=flStackHTML(Array.from({length:7},(_,i)=>({...E[0],queued_at:i,client:'c'+i})),epoch);
-assert(st.includes('Waiting for this GPU · 7')&&(st.match(/class="fl-box sm/g)||[]).length===5&&st.includes('+2 more waiting'));
-// card: stack, chips, honesty
+// card: task bricks on the shelf, model bricks, values only when known
 const card=flCardHTML({key:'Sonic',name:'Sonic',
   host:{name:'Sonic',inflight:2,slots:2,gpus:[{index:0,name:'GTX',memory_used_mb:5120,memory_total_mb:6144,utilization_pct:60,temperature_c:79}],loaded:[{name:'qwen3:8b'}],perf:{tok_s_p50:31.4},queue:{depth:3}},
-  live:{slots:2,inflight_count:2,queue_depth:3,inflight_unmatched:1,inflight:[{request_id:'r1',model:'qwen3:8b',elapsed_s:7,gpu_index:0,state:'started',outcome:'cold_load',rerouted_from:'Raider'}]}},epoch,{outcome:'rerouted',model:'m'},[E[0]]);
-assert(card.includes('2 / 2 slots')&&card.includes('SATURATED')&&card.includes('data-el="993.0"')&&card.includes('Waiting for this GPU · 1')&&card.includes('fl-box sm'));
-assert(card.includes('tok/s not collected')&&card.includes('+1 running')&&card.includes('request details not collected'));
-assert(card.includes('79°C')&&card.includes('fl-temp warn')&&card.includes('31 tok/s')&&card.includes('3 waiting here')&&card.includes('from Raider')&&card.includes('cold-load'));
-assert(card.includes('Rerouted')&&card.includes('color:var(--warning)'));
+  live:{slots:2,inflight_count:2,queue_depth:3,inflight_unmatched:1,inflight:[{request_id:'r1',model:'qwen3:8b',elapsed_s:7,gpu_index:0,state:'started',outcome:'cold_load',rerouted_from:'Raider'}]}},epoch,{outcome:'rerouted',model:'m'},[]);
+assert(card.includes('2 / 2')&&card.includes('SATURATED')&&card.includes('data-el="993.0"')&&card.includes('data-k="r1"')&&card.includes('+1 running'));
+assert(card.includes('79°C')&&card.includes('fl-temp warn')&&card.includes('31 tok/s')&&card.includes('rerouted from Raider')&&card.includes('cold load'));
+assert(!/waiting here|not collected|last route/.test(card.replace(/title="[^"]*"/g,'')),card);
+assert.equal((card.match(/data-model="qwen3:8b"/g)||[]).length,1);                  // the running model is already in the loaded set: one brick
 const bare=flCardHTML({key:'Acasia',name:'Acasia',host:{name:'Acasia',inflight:null,slots:null,gpus:[],loaded:null,perf:{}},live:null},epoch,null,[]);
-assert(bare.includes('slot capacity not collected')&&bare.includes('GPU telemetry not collected')&&bare.includes('<span>not collected</span>')&&bare.includes('tok/s not collected')&&bare.includes('queue not collected')&&bare.includes('no recent route'));
+assert(!/not collected|no recent route|none loaded|tok\/s/.test(bare)&&bare.includes('fl-shelf')&&!bare.includes('fl-slots')&&!bare.includes('fl-gpus'));
 assert(!/NaN|undefined|null/.test(bare),bare);
 const idle=flCardHTML({key:'V',name:'V',host:{name:'V',inflight:0,slots:2,gpus:[],loaded:[],perf:{}},live:{slots:2,inflight_count:0,queue_depth:0,inflight:[],inflight_unmatched:0}},epoch,null,[]);
-assert(idle.includes('Idle')&&idle.includes('none loaded')&&idle.includes('0 / 2 slots')&&!idle.includes('fl-stack'));
-// device not reported area
+assert(!idle.includes('Idle ·')&&!idle.includes('none loaded')&&idle.includes('0 / 2')&&!idle.includes('class="bk fb'));
+// requests with no logged end
 const un=flUnrepHTML([{request_id:'b50e642e38c24697ac2b6b650c94fc00',model:'qwen3:0.6b',device_reported:false,device:null,elapsed_s:30}],
   [{request_id:'old',model:'llama3.2:3b',last_state:'started',device_reported:false,device:null,age_s:900}],epoch);
-assert(un.includes('Device not reported')&&un.includes('device not reported · started')&&un.includes('outcome not reported')&&un.includes('qwen3:0.6b')&&!un.includes('Unassigned'));
+assert(un.includes('No outcome reported')&&un.includes('running, device not reported')&&un.includes('outcome not reported')&&un.includes('qwen3:0.6b')&&un.includes('bk-gone'));
 assert.equal(flUnrepHTML([],[],epoch),'');
 // ticker, kpis
 const row=flTickerHTML({id:1,ts:1,outcome:'shed',model:'glm',host:null,client:null,why:'all <busy>'});
 assert(row.includes('fl-oc shed')&&row.includes('Shed')&&row.includes('all &lt;busy&gt;'));
 assert(flTickerHTML({id:2,ts:1,outcome:'not_reported'}).includes('Outcome not reported'));
-const g={tx:7,ly:100,anchors:new Map([['A',{cx:50,top:200,rail:184}],['B',{cx:300,top:200,rail:184}],['C',{cx:50,top:400,rail:384}]])};
-assert.equal(flPathTo(g,'C'),'M7 100V384H50.0V400.0');
-assert.equal(flReroutePath(g,'B','C'),'M300.0 200.0V184H7V384H50.0V400.0');
-assert.equal(flPathTo(g,'Z'),null);assert.equal(flReroutePath(g,'B','Z'),null);
 assert(flKpis(null,[]).includes('not collected'));
 const cards=flCards({hosts:[{name:'Gone'}]},{hosts:[{name:'A'},{name:'PC',tunnel:true}]});
 assert.deepEqual(cards.map(c=>c.key),['A','Gone']);
-// busiest first: in flight + waiting, then slot utilisation, then recent rate; ties keep the previous order
-const mk=(name,used,slots,wait)=>({key:name,name,host:{name,inflight:used,slots,queue:{depth:wait}},live:null});
-const live={ts:1000,routes:[{device_name:'D',ts:990},{device_name:'D',ts:980},{device_name:'E',ts:995},{device_name:'E',ts:100}]};
-let order=flSortCards([mk('A',1,4,0),mk('B',2,2,1),mk('C',2,4,1),mk('D',1,2,0),mk('E',1,2,0),mk('F',null,null,0)],live,[]);
-assert.deepEqual(order.map(c=>c.key),['B','C','D','E','A','F']);                   // B 3 busy/100%, C 3/50%, D&E 1 busy/50% (D higher rate), A 1/25%, unknown last
-const tie=[mk('X',1,2,0),mk('Y',1,2,0),mk('Z',1,2,0)];
-const first=flSortCards(tie,null,[]).map(c=>c.key);
-assert.deepEqual(flSortCards(tie.slice().reverse(),null,first).map(c=>c.key),first);   // same scores, shuffled input: unchanged order
-assert.deepEqual(flSortCards(tie,null,['Z','X','Y']).map(c=>c.key),['Z','X','Y']);
 console.log('render ok');
 """
 
@@ -369,7 +347,8 @@ def test_live_view_render_functions():
     node = shutil.which("node")
     if not node:
         pytest.skip("Node.js is not installed")
-    script = DASHBOARD_HTML.split("<script>")[-1].split("<\/script>")[0]
+    script = DASHBOARD_HTML.split("<script>")[-1].split(r"<\/script>")[0]
     helpers = script[script.index("const FL_OUT="):script.index("function flDrawStatic(")]
-    out = subprocess.run([node, "-e", NODE_RENDER.replace("/*HELPERS*/", helpers)], capture_output=True, text=True, timeout=30)
+    from tests.test_fleet_live_pcs import _bricks
+    out = subprocess.run([node, "-e", NODE_RENDER.replace("/*HELPERS*/", helpers).replace("/*BRICKS*/", _bricks())], capture_output=True, text=True, timeout=30)
     assert out.returncode == 0 and "render ok" in out.stdout, out.stderr + out.stdout
