@@ -284,13 +284,20 @@ class YieldedHub(HubCase):
         self.assertIn("peer-b", results[2][1])
         self.assertEqual(self.local.served, [])                   # never the yielded host
 
-    def test_model_only_on_yielded_host_gets_yield_503_with_alternatives(self):
+    def test_model_only_on_yielded_host_gets_short_yield_503_details_in_events(self):
         status, body, took = self.chat("local-only:1b")
         self.assertEqual(status, 503, body)
         d = json.loads(body)
-        self.assertIn("alternatives", d)
-        self.assertIn("peer-a", d["alternatives"])
-        self.assertIn("not on its verified inventory", d["alternatives"]["peer-a"]["reason"])
+        # one line for editors that print the body (Zed); the per-host reasons live in events.db
+        self.assertEqual(set(d), {"error"})
+        self.assertRegex(d["error"], r"^All GPUs that can run local-only:1b are busy or reserved; retry in \d+ s$")
+        row = sqlite3.connect(self.db).execute(
+            "SELECT scores, why FROM events WHERE kind='routing' AND chosen_upstream='refused' "
+            "AND model='local-only:1b' ORDER BY id DESC").fetchone()
+        scores = json.loads(row[0])
+        self.assertIn("peer-a", scores)
+        self.assertIn("not on its verified inventory", scores["peer-a"]["reason"])
+        self.assertIn("yielded to a human user", row[1])
         self.assertLess(took, 3.0)
         self.assertEqual(self.local.served, [])
 

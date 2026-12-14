@@ -54,6 +54,17 @@ def via_cloudflare(headers) -> bool:
     return bool(headers.get("cf-ray") or headers.get("cf-connecting-ip"))
 
 
+def wanted(headers, interactive: bool = False) -> bool:
+    """Keepalives for this request: it came through Cloudflare, or it is an interactive editor/IDE
+    client that may now wait minutes in the queue (FLEET_KEEPALIVE_INTERACTIVE=1 default, 0 = off)."""
+    if mode() == "off":
+        return False
+    if via_cloudflare(headers):
+        return True
+    return interactive and (os.environ.get("FLEET_KEEPALIVE_INTERACTIVE", "1").strip().lower()
+                            not in ("0", "off", "no", "false"))
+
+
 def interval() -> float:
     try:
         return max(0.01, float(os.environ.get("FLEET_CF_KEEPALIVE_S", "20")))

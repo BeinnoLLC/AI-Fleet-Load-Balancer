@@ -110,7 +110,12 @@ class YieldRouting(unittest.TestCase):
         t0 = time.time(); code, hdr, body, dt = self.chat()
         self.assertEqual(code, 503); self.assertTrue(any(k.lower() == "retry-after" for k in hdr))
         self.assertTrue(any(k.lower() == "x-fleet-yielded" for k in hdr))
-        self.assertIn("peer", body); self.assertEqual(posts["local"], 0)
+        # one short line in the body (editors print it); the per-host reasons are in events.db
+        self.assertIn("All GPUs that can run qwen2.5:7b are busy or reserved", body); self.assertEqual(posts["local"], 0)
+        import sqlite3
+        why = sqlite3.connect(os.path.join(self.tmp, "e.db")).execute(
+            "SELECT scores FROM events WHERE chosen_upstream='refused' ORDER BY id DESC").fetchone()[0]
+        self.assertIn("peer", why)
         # 3. forwarded by a peer (hop header): immediate 503, never local
         code, hdr, body, dt = self.chat(headers={"X-Fleet-Hop": "1"})
         self.assertEqual(code, 503); self.assertLess(dt, 3.0); self.assertEqual(posts["local"], 0)

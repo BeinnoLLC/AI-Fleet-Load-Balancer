@@ -325,6 +325,11 @@ def _proxy_queue_wait(request: Request | None = None) -> float:
         server_max = max(0.0, float(os.environ.get("JEV_QUEUE_MAX_WAIT", "20")))
     except ValueError:
         server_max = 20.0
+    interactive = request is not None and fleet_lb.is_interactive(request.headers)
+    if interactive:
+        # A person in an editor/IDE (fleet_lb.is_interactive) waits up to FLEET_INTERACTIVE_MAX_WAIT
+        # (default 180 s) for a busy GPU instead of a fast shed; keepalives cover the silence.
+        server_max = max(server_max, _interactive_max_wait())
 
     if request is not None:
         header_val = request.headers.get("X-Client-Max-Wait")
@@ -340,13 +345,20 @@ def _proxy_queue_wait(request: Request | None = None) -> float:
             path = request.url.path
         except Exception:
             path = ""
-        if path.startswith("/v1/"):
+        if path.startswith("/v1/") and not interactive:
             try:
                 v1_wait = max(0.0, float(os.environ.get("JEV_V1_MAX_WAIT", "20")))
             except ValueError:
                 v1_wait = 20.0
             return min(v1_wait, server_max)
     return server_max
+
+
+def _interactive_max_wait() -> float:
+    try:
+        return max(0.0, float(os.environ.get("FLEET_INTERACTIVE_MAX_WAIT", "180")))
+    except ValueError:
+        return 180.0
 
 
 def _proxy_busy_retry_after() -> int:
@@ -1035,13 +1047,20 @@ def _build_app() -> FastAPI:
         st = _yield_status()
         left = max(1, int((st.get("yield_until") or 0) - time.time()))
         why = fb_plan.why() if fb_plan else "no hosts"
-        events.log("routing", chosen_upstream="refused", model=model,
-                   why=f"host yielded to a human user ({st.get('yield_reason')}); no other host can run {model}: {why}")
-        return JSONResponse({"error": "this host is reserved for its user's GPU use and no other fleet host can run "
-                                      f"this model; retry shortly or use another provider ({why})",
-                             "yield_until": st.get("yield_until"),
-                             "alternatives": fleet_admission.scores(fb_plan) if fb_plan else {}},
-                            status_code=503, headers={"Retry-After": str(min(left, 30)), "X-Fleet-Yielded": "1"})
+        ra = min(left, 30)
+        events.log("routing", chosen_upstream="refused", model=model, status=503,
+                   scores=fleet_admission.scores(fb_plan) if fb_plan else None,
+                   why=(f"host yielded to a human user ({st.get('yield_reason')}, until {st.get('yield_until')}); "
+                        f"no other host can run {model}: {why}"))
+        return _short_503(model, ra, {"X-Fleet-Yielded": "1"})
+
+    def _short_503(model, retry_after, headers=None, absent=False):
+        """A one-line 503 for clients that print the body (Zed did, in full); details go to events.db."""
+        ra = max(1, int(retry_after))
+        name = model or "this model"
+        msg = (f"No GPU in the fleet can run {name} right now; retry in {ra} s or use another provider" if absent
+               else f"All GPUs that can run {name} are busy or reserved; retry in {ra} s")
+        return JSONResponse({"error": msg}, status_code=503, headers={"Retry-After": str(ra), **(headers or {})})
 
     def _fleet_wide_on() -> bool:
         return fleet_admission.knobs()["enabled"] and hasattr(state.get("queue"), "acquire_any")
@@ -2915,10 +2934,11 @@ def _build_app() -> FastAPI:
         """_proxy with Cloudflare keepalives (see cf_keepalive): Cloudflare cuts a response after
         100 s without a byte from the origin (524)."""
         client = request.client.host if request.client else None
+        via = "through Cloudflare" if cf_keepalive.via_cloudflare(request.headers) else "interactive client"
 
         def on_error(status, why):
             events.log("error", path=request.url.path, model=k.model or None, client=client, status=status,
-                       why=(f"through Cloudflare: upstream answered {status} after the keepalive 200 was "
+                       why=(f"{via}: upstream answered {status} after the keepalive 200 was "
                             f"committed; sent a JSON error body instead: {why}")[:800])
 
         def backend_down(exc):
@@ -2938,10 +2958,11 @@ def _build_app() -> FastAPI:
         excluded for the retry (the local backend is the final fallback).
 
         Inference requests that came through Cloudflare (Cf-Ray / Cf-Connecting-Ip header,
-        FLEET_CF_KEEPALIVE=auto|on|off) run inside _proxy_cf's keepalives; LAN callers such
-        as Hermes never take that path.
+        FLEET_CF_KEEPALIVE=auto|on|off) or from an interactive editor/IDE (fleet_lb.is_interactive,
+        FLEET_KEEPALIVE_INTERACTIVE) run inside _proxy_cf's keepalives; Hermes never takes that path.
         """
-        if not getattr(request.state, "cf_keepalive", False) and cf_keepalive.via_cloudflare(request.headers):
+        if not getattr(request.state, "cf_keepalive", False) and cf_keepalive.wanted(
+                request.headers, fleet_lb.is_interactive(request.headers)):
             k = cf_keepalive.kind_of(request.method, request.url.path, await request.body())
             if k is not None:
                 return await _proxy_cf(request, k)
@@ -3062,23 +3083,27 @@ def _build_app() -> FastAPI:
                         return _yield_refusal(model, fb_plan)
                     else:
                         why = fb_plan.why() if fb_plan else "no hosts"
-                        events.log("routing", chosen_upstream="refused", model=model, why=f"no capable device: {why}")
-                        return JSONResponse({"error": (f"routing failed: {why}" if isinstance(fb_plan, _PlanFailed)
-                                                       else f"no capable device available: {why}"),
-                                             "alternatives": fleet_admission.scores(fb_plan) if fb_plan else {}},
-                                            status_code=503, headers={"Retry-After": "3"})
+                        events.log("routing", chosen_upstream="refused", model=model, status=503,
+                                   scores=fleet_admission.scores(fb_plan) if fb_plan and not isinstance(fb_plan, _PlanFailed) else None,
+                                   why=(f"routing failed: {why}" if isinstance(fb_plan, _PlanFailed) else f"no capable device: {why}"))
+                        return _short_503(model, 3, absent=True)
                 if target is None:
                     return JSONResponse({"error": "no capable device available"}, status_code=503,
                                         headers={"Retry-After": "3"})
+                if target == UPSTREAM and model and _local_hard_big(model) and _fleet_wide_on():
+                    # Too big for this GPU, but a capable peer that is merely busy can still take it:
+                    # queue there (up to the caller's wait limit) instead of shedding.
+                    fb, _bp = _fleet_fallback(model, hint, hermes_req, _proxy_queue_wait(request))
+                    if fb is not None and fb != _queue_key(UPSTREAM, state["gpu"].snapshot()):
+                        target, selection_cap = fb, None
+                        route_reason = "too big for this GPU; queueing on a busy capable host"
                 if target == UPSTREAM and model and _local_hard_big(model):
                     # The local GPU (fleet_hosts.json "max_model_gb" + "max_model_hard") cannot hold this model and
                     # nobody else can take it right now (yielded / busy / failing): shed with Retry-After rather than
                     # loading it here and spilling to CPU. Callers fail over to their next provider or retry.
-                    events.log("routing", chosen_upstream="shed", model=model,
+                    events.log("routing", chosen_upstream="shed", model=model, status=503,
                                why="model too big for this GPU (max_model_hard) and no other host can serve it now; Retry-After 30s")
-                    return JSONResponse({"error": "no host can serve this model right now (the local GPU is too small for it, "
-                                                  "other hosts busy or reserved); retry shortly"},
-                                        status_code=503, headers={"Retry-After": "30", "X-Fleet-Busy": "big-model"})
+                    return _short_503(model, 30, {"X-Fleet-Busy": "big-model"})
             # Only this host can pin a requested window (peer stores may be read-only), so a /v1
             # request asking for num_ctx stays local unless the GPU is leased for a render.
             # A peer FRONT (:11434) pins num_ctx itself (same code), so only raw-Ollama
@@ -3138,16 +3163,15 @@ def _build_app() -> FastAPI:
                 route_reason = getattr(state.get("gpu"), "_last_note", "selected")
                 selection_cap = getattr(state.get("gpu"), "_device_cap", None) if os.environ.get("DEVICE_SELECT") == "weakest_capable" else None
                 if target is None:
-                    return JSONResponse({"error": "no capable device available"}, status_code=503,
-                                        headers={"Retry-After": "3"})
+                    # every capable host busy right now (not absent): keep waiting until the deadline
+                    target = UPSTREAM
         if routed and target == UPSTREAM and _yield_status().get("yielded"):
             st = _yield_status()
             left = max(1, int((st.get("yield_until") or 0) - time.time()))
-            events.log("routing", chosen_upstream="refused", model=model,
-                       why=f"host yielded to a human user ({st.get('yield_reason')}); no other host could take it")
-            return JSONResponse({"error": "this host is reserved for its user's GPU use; retry shortly or use another provider",
-                                 "yield_until": st.get("yield_until")}, status_code=503,
-                                headers={"Retry-After": str(min(left, 30)), "X-Fleet-Yielded": "1"})
+            events.log("routing", chosen_upstream="refused", model=model, status=503,
+                       why=(f"host yielded to a human user ({st.get('yield_reason')}, until {st.get('yield_until')}); "
+                            f"no other host could take it"))
+            return _short_503(model, min(left, 30), {"X-Fleet-Yielded": "1"})
         def _route_headers_for(target, reason):
             if not (routed and os.environ.get("DEVICE_SELECT") == "weakest_capable"):
                 return {}
@@ -3314,11 +3338,9 @@ def _build_app() -> FastAPI:
                     emit_route('error')
                     if _yield_status().get("yielded"):
                         return _yield_refusal(model, p0)
-                    events.log("routing", chosen_upstream="refused", model=model, client=who,
+                    events.log("routing", chosen_upstream="refused", model=model, client=who, status=503,
                                scores=fleet_admission.scores(p0), why=f"no capable device: {p0.why()}")
-                    return JSONResponse({"error": f"no capable device available: {p0.why()}",
-                                         "alternatives": fleet_admission.scores(p0)},
-                                        status_code=503, headers={"Retry-After": "3"})
+                    return _short_503(model, 3, absent=True)
                 acq = asyncio.ensure_future(queue.acquire_any(queue_target, choose, priority=prio, client=who, timeout=wait_s))
             else:
                 acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s, capacity=selection_cap))
@@ -3372,6 +3394,9 @@ def _build_app() -> FastAPI:
                                f"{queue_target} at capacity {cap} for {wait_s:.0f}s (queue wait limit)")
                     events.log("routing", chosen_upstream="shed", model=model, client=who, scores=shed_scores,
                                why=f"{why}; {queue.depth()} still queued; Retry-After {ra}s")
+                    if fleet_lb.is_interactive(request.headers):
+                        # Editors print the body: one line; the per-host reasons are in events.db.
+                        return _short_503(model, ra)
                     return JSONResponse(
                         {"error": f"fleet busy: {why}; retry in {ra}s",
                          "retry_after": ra, "queue_depth": queue.depth()},
