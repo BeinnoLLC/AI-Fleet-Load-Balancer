@@ -25,6 +25,14 @@ BLOCKED = ("/api/pull", "/api/push", "/api/create", "/api/delete", "/api/copy", 
 VERSION = "node-1"
 
 
+def _request_max_s() -> float:
+    """Socket timeout for one relayed inference request (FLEET_REQUEST_MAX_S, default 1 h, as on the hub)."""
+    try:
+        return max(1.0, float(os.environ.get("FLEET_REQUEST_MAX_S", "3600")))
+    except ValueError:
+        return 3600.0
+
+
 def log(m):
     print(f"nodeagent: {m}", file=sys.stderr, flush=True)
 
@@ -448,7 +456,7 @@ class Agent:
                     except (ValueError, TypeError):
                         pass
                 u = urllib.parse.urlparse(agent.ollama)
-                conn = http.client.HTTPConnection(u.hostname, u.port, timeout=600)
+                conn = http.client.HTTPConnection(u.hostname, u.port, timeout=_request_max_s())
                 try:
                     with agent.inflight_lock:
                         agent.inflight.add(conn)

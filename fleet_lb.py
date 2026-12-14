@@ -74,8 +74,32 @@ def effective_settings() -> dict:
     return {k: setting(k, type(v)) for k, v in DEFAULTS.items()}
 
 
+# Editors / IDEs a person is typing into (2026-12-15: Zed got 54 of 72 glm requests shed after the
+# 20 s /v1 wait while Hermes kept sonic and vulcan-g1 busy). Substrings of the lower-cased
+# User-Agent; FLEET_INTERACTIVE_UA replaces the list ("off" or empty: none).
+DEFAULT_INTERACTIVE_UA = ("zed/", "cursor/", "vscode", "visual studio code", "code-oss", "jetbrains", "intellij",
+                          "pycharm", "webstorm", "goland", "continue/", "cline", "roo-code", "windsurf")
+
+
+def interactive_ua_patterns() -> tuple:
+    raw = os.environ.get("FLEET_INTERACTIVE_UA")
+    if raw is None:
+        return DEFAULT_INTERACTIVE_UA
+    if raw.strip().lower() in ("", "off", "none"):
+        return ()
+    return tuple(p.strip().lower() for p in raw.split(",") if p.strip())
+
+
+def is_interactive(headers) -> bool:
+    """A person waiting in an editor/IDE (User-Agent match). Hermes and automation never are."""
+    ua = (headers.get("user-agent") or "").lower()
+    if not ua or "hermes" in ua or headers.get("x-hermes-route"):
+        return False
+    return any(p in ua for p in interactive_ua_patterns())
+
+
 def classify_priority(headers, path: str = "") -> int:
-    """X-Fleet-Priority (name or 0-2) wins; a 'voice' user agent is interactive; else the default."""
+    """X-Fleet-Priority (name or 0-2) wins; a 'voice' or editor/IDE user agent is interactive; else the default."""
     raw = (headers.get("x-fleet-priority") or "").strip().lower()
     if raw:
         if raw.isdigit():
@@ -83,7 +107,7 @@ def classify_priority(headers, path: str = "") -> int:
         if raw in PRIORITIES:
             return PRIORITIES[raw]
     ua = (headers.get("user-agent") or "").lower()
-    if "voice" in ua:
+    if "voice" in ua or is_interactive(headers):
         return 0
     return PRIORITIES.get(str(setting("FLEET_DEFAULT_PRIORITY", str)).lower(), 1)
 
