@@ -209,7 +209,7 @@ def test_front_spoofed_header_cannot_bypass_lease_or_pin_elsewhere(pinned, manua
                  time=time, json=json, HOP=set(), HOP_HEADER='x-fleet-hop', UPSTREAM='http://local',
                  state={'gpu': None, 'client': SimpleNamespace(build_request=build_request)},
                  _read_lease=lambda: {'holder': 'user'}, events=Mock(), _proxy_lease_retry_after=lambda: 10,
-                 _proxy_read_timeout=lambda: 120, _host_cfg_for=lambda _: {},
+                 _proxy_read_timeout=lambda: 120, _request_max_s=lambda: 3600, _host_cfg_for=lambda _: {},
                  _num_ctx_variant=AsyncMock(return_value=None), httpx=__import__('httpx'), device_select=__import__('device_select'), os=__import__('os'),
                  fleet_admission=__import__('fleet_admission'), _site_ctx=lambda path, body: None,
                  _send_variants=lambda path, body: None)

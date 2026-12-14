@@ -36,6 +36,7 @@ from pathlib import Path
 from gpu_monitor import FleetMonitor, read_local_gpus, DASHBOARD_HTML, inventory_report, reported_num_parallel
 import gpu_monitor
 import device_select
+import cf_keepalive
 import fleet_admission
 import fleet_lb
 
@@ -382,6 +383,20 @@ def _proxy_read_timeout() -> float:
 def _stream_idle_timeout() -> float:
     """Max seconds between two chunks once the upstream has started streaming."""
     return max(1.0, fleet_lb.setting("JEV_STREAM_IDLE_TIMEOUT"))
+
+
+def _request_max_s() -> float:
+    """End-to-end budget of one inference request (queue wait + cold load + generation).
+
+    FLEET_REQUEST_MAX_S, default 3600 (the user's 1 hour, 2026-12-14). Inference reads wait for the
+    remaining budget instead of JEV_PROXY_READ_TIMEOUT / JEV_STREAM_IDLE_TIMEOUT, so a long
+    non-streaming generation or a long silent pause mid-stream is not cut; those two limits still
+    apply to every other proxied call (pull, show, create...).
+    """
+    try:
+        return max(1.0, float(os.environ.get("FLEET_REQUEST_MAX_S", "3600")))
+    except ValueError:
+        return 3600.0
 
 
 async def _poll_client_disconnect(request: Request) -> None:
@@ -1639,7 +1654,10 @@ def _build_app() -> FastAPI:
                           "JEV_QUEUE_MAX_WAIT": _proxy_queue_wait(),
                           "JEV_V1_MAX_WAIT": os.environ.get("JEV_V1_MAX_WAIT", "20"),
                           "JEV_BUSY_RETRY_AFTER": _proxy_busy_retry_after(),
-                          "JEV_PROXY_READ_TIMEOUT (first byte)": _proxy_read_timeout(),
+                          "JEV_PROXY_READ_TIMEOUT (first byte, non-inference)": _proxy_read_timeout(),
+                          "FLEET_REQUEST_MAX_S (inference, end to end)": _request_max_s(),
+                          "FLEET_CF_KEEPALIVE": cf_keepalive.mode(),
+                          "FLEET_CF_KEEPALIVE_S": cf_keepalive.interval(),
                           "FLEET_MAX_REQ_SECONDS": float(os.environ.get("FLEET_MAX_REQ_SECONDS", "120"))}
         return view
 
@@ -2893,6 +2911,24 @@ def _build_app() -> FastAPI:
         return feed
 
     # ------------------------- transparent passthrough ------------------------- #
+    async def _proxy_cf(request: Request, k) -> StreamingResponse | Response:
+        """_proxy with Cloudflare keepalives (see cf_keepalive): Cloudflare cuts a response after
+        100 s without a byte from the origin (524)."""
+        client = request.client.host if request.client else None
+
+        def on_error(status, why):
+            events.log("error", path=request.url.path, model=k.model or None, client=client, status=status,
+                       why=(f"through Cloudflare: upstream answered {status} after the keepalive 200 was "
+                            f"committed; sent a JSON error body instead: {why}")[:800])
+
+        def backend_down(exc):
+            if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
+                return 503, f"local ollama backend unavailable: {exc.__class__.__name__}"
+            return None
+
+        request.state.cf_keepalive = True
+        return await cf_keepalive.run(lambda: _proxy(request), k, on_error=on_error, backend_down=backend_down)
+
     async def _proxy(request: Request) -> StreamingResponse | Response:
         """_proxy_once with ONE failover retry on another host.
 
@@ -2900,7 +2936,15 @@ def _build_app() -> FastAPI:
         failure says the chosen PEER cannot serve: connect refused/timeout, a
         peer 502/503/504, or a peer 404 'model not found'. The failed host is
         excluded for the retry (the local backend is the final fallback).
+
+        Inference requests that came through Cloudflare (Cf-Ray / Cf-Connecting-Ip header,
+        FLEET_CF_KEEPALIVE=auto|on|off) run inside _proxy_cf's keepalives; LAN callers such
+        as Hermes never take that path.
         """
+        if not getattr(request.state, "cf_keepalive", False) and cf_keepalive.via_cloudflare(request.headers):
+            k = cf_keepalive.kind_of(request.method, request.url.path, await request.body())
+            if k is not None:
+                return await _proxy_cf(request, k)
         request.state.failover_url = None
         request.state.site_refused_url = None
         failover_used = False
@@ -2949,6 +2993,16 @@ def _build_app() -> FastAPI:
                           "/api/embeddings")
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP and k.lower() not in {"x-fleet-diagnostic", "x-fleet-diagnostic-token"}}
         body = await request.body()
+        # Inference gets one end-to-end budget (FLEET_REQUEST_MAX_S, from the first attempt's start);
+        # every other proxied call keeps the short wedge-detection read timeouts.
+        if getattr(request.state, "request_deadline", None) is None:
+            request.state.request_deadline = t0 + _request_max_s()
+        deadline = request.state.request_deadline
+
+        def _read_limit(first_ts=None) -> float:
+            if routed:
+                return max(0.01, deadline - time.monotonic())
+            return _proxy_read_timeout() if first_ts is None else _stream_idle_timeout()
         model = None
         stream = False
         with_suppress = None
@@ -3225,7 +3279,7 @@ def _build_app() -> FastAPI:
         req = state["client"].build_request(
             request.method, url, headers=headers, content=body,
             params=dict(request.query_params),
-            timeout=httpx.Timeout(_proxy_read_timeout(), connect=5.0),
+            timeout=httpx.Timeout(_read_limit(), connect=5.0),
         )
         if routed and gpu is not None:
             # ---- admission control ------------------------------------------
@@ -3358,7 +3412,7 @@ def _build_app() -> FastAPI:
                     req = state["client"].build_request(
                         request.method, url, headers=headers, content=body,
                         params=dict(request.query_params),
-                        timeout=httpx.Timeout(_proxy_read_timeout(), connect=5.0),
+                        timeout=httpx.Timeout(_read_limit(), connect=5.0),
                     )
                 except BaseException:
                     gpu.end_request(granted_url, slot_token)
@@ -3509,8 +3563,7 @@ def _build_app() -> FastAPI:
                         try:
                             done, _ = await asyncio.wait(
                                 {chunk_task, watch_task},
-                                timeout=(_proxy_read_timeout() if first_ts is None
-                                         else _stream_idle_timeout()),
+                                timeout=_read_limit(first_ts),
                                 return_when=asyncio.FIRST_COMPLETED)
                         except BaseException:
                             chunk_task.cancel()
@@ -3527,11 +3580,18 @@ def _build_app() -> FastAPI:
                             # Upstream has not produced a byte within the read
                             # timeout: stop holding an admission slot for it.
                             chunk_task.cancel()
-                            limit = _proxy_read_timeout() if first_ts is None else _stream_idle_timeout()
                             phase = "first byte" if first_ts is None else "next chunk (idle stream)"
-                            err_why = (f"upstream {phase} timeout after {limit:g}s - "
-                                       f"abandoning stream, host flagged as wedged")
-                            if routed and gpu is not None:
+                            if routed:
+                                # Budget spent. Only a host that never sent a byte is flagged wedged:
+                                # a long generation that is still streaming says nothing bad about it.
+                                err_why = (f"request budget FLEET_REQUEST_MAX_S={_request_max_s():g}s spent waiting for the "
+                                           f"{phase} - abandoning stream"
+                                           + (", host flagged as wedged" if first_ts is None else ""))
+                            else:
+                                limit = _proxy_read_timeout() if first_ts is None else _stream_idle_timeout()
+                                err_why = (f"upstream {phase} timeout after {limit:g}s - "
+                                           f"abandoning stream, host flagged as wedged")
+                            if routed and gpu is not None and first_ts is None:
                                 gpu.note_upstream_fail(queue_target)
                                 if state.get("health") is not None:
                                     state["health"].record_failure(queue_target, err_why, hard=True)
