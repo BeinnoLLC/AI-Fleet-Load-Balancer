@@ -1190,24 +1190,104 @@ def _build_app() -> FastAPI:
         except Exception:
             pass
         ids = {m.get("id") for m in out}
+        try:
+            # Same fleet models /api/tags merges (verified inventories, routable Medianet PC lists):
+            # only names a host really lists, nothing invented.
+            for row in _fleet_tag_rows():
+                if row["name"] not in ids:
+                    ids.add(row["name"])
+                    out.append({"id": row["name"], "object": "model", "created": 1767225600, "owned_by": "fleet"})
+        except Exception as exc:
+            print(f"[fleet] /v1/models merge failed: {type(exc).__name__}: {exc}", flush=True)
         out.append({"id": STRATA_TAG, "object": "model", "created": 1767225600, "owned_by": "strata"})
         for alias in ("openjev:latest", "openjev", "jev:latest", "systemone:latest"):
             if alias not in ids:
                 out.append({"id": alias, "object": "model", "created": 1767225600, "owned_by": "openjev"})
         return {"object": "list", "data": out}
 
-    @app.get("/api/show")
-    async def show(name: str = ""):
+    _SHOW_CACHE: dict = {}
+
+    def _show_targets(model: str) -> list:
+        """Where to ask /api/show for the model: hosts whose inventory lists it (the same lists routing
+        uses: verified host inventories, routable Medianet PC lists), least busy first, and this
+        host's own Ollama last and only when its own tags list the model (or are not known yet)."""
+        key = fleet_lb.model_key(model)
+        gpu, health = state.get("gpu"), state.get("health")
+        peers = []
+        if gpu is not None and key:
+            down = {(u or "").rstrip("/") for u in (health.down_urls() if health is not None else set())}
+            counts = gpu.inflight_counts()
+            k = fleet_admission.knobs()
+            for h in gpu.snapshot():
+                url = h.get("url")
+                if (not url or h.get("is_self") or h.get("online") is False or url.rstrip("/") in down
+                        or (gpu.host_cfg(url) or {}).get("route") is False):
+                    continue
+                members = (gpu.state.get(h.get("name")) or {}).get("members")
+                if isinstance(members, list):
+                    names = set()
+                    for m in members:
+                        if isinstance(m, dict) and m.get("online") is True:
+                            rows, _src, _why = fleet_admission.member_inventory(m, h.get("models"), k["accept_legacy"])
+                            names |= fleet_admission._names(rows)
+                else:
+                    names = fleet_admission._names(gpu_monitor.usable_models(h) or [])
+                if key in names:
+                    cap = _target_cap(gpu, url)
+                    peers.append((counts.get(url, 0) / cap if cap > 0 else 0.0, h.get("name") or url, url))
+        own_rows = [m for m in _TAGS_CACHE["models"] if isinstance(m, dict)]
+        own = {fleet_lb.model_key(m.get("name") or m.get("model")) for m in own_rows}
+        out = [u for _load, _name, u in sorted(peers)]
+        if key in own or not own_rows or not out:
+            out.append(UPSTREAM)
+        return out
+
+    async def _fleet_show(payload: dict, hop: bool):
+        name = payload.get("model") or payload.get("name") or ""
         if _is_jev_model(name):
-            return {
+            return JSONResponse({
                 "license": "MIT",
                 "modelfile": f"# OpenJev System One, backed by {JEV_MODEL}",
                 "details": {"family": "openjev", "parameter_size": f"backed by {JEV_MODEL}",
                             "quantization_level": "system-one"},
                 "capabilities": ["completion"],
-            }
-        r = await state["client"].get(f"{UPSTREAM}/api/show", params={"name": name})
-        return JSONResponse(r.json(), status_code=r.status_code)
+            })
+        ttl = float(os.environ.get("FLEET_SHOW_CACHE_S", "60") or 0)
+        ck = (name, bool(payload.get("verbose")))
+        hit = _SHOW_CACHE.get(ck)
+        if hit and time.monotonic() - hit[0] < ttl:
+            return Response(hit[1], media_type="application/json", headers={"X-Fleet-Show-Host": hit[2]})
+        # A request another front forwarded here is answered by this host's own Ollama only (no loops).
+        targets = [UPSTREAM] if hop else _show_targets(name)
+        last = (404, json.dumps({"error": f"model '{name}' not found on any fleet host"}).encode())
+        for url in targets:
+            try:
+                r = await state["client"].post(f"{url.rstrip('/')}/api/show", json=payload, headers={HOP_HEADER: "1"},
+                                               timeout=float(os.environ.get("FLEET_SHOW_TIMEOUT_S", "10")))
+            except Exception as exc:
+                last = (502, json.dumps({"error": f"/api/show failed on {url}: {type(exc).__name__}"}).encode())
+                continue
+            if r.status_code == 200:
+                label = "local" if url == UPSTREAM else url
+                if ttl > 0:
+                    _SHOW_CACHE[ck] = (time.monotonic(), r.content, label)
+                return Response(r.content, media_type="application/json", headers={"X-Fleet-Show-Host": label})
+            last = (r.status_code, r.content)
+        return Response(last[1], status_code=last[0], media_type="application/json")
+
+    @app.post("/api/show")
+    async def show_post(request: Request):
+        try:
+            payload = json.loads(await request.body() or b"{}")
+        except ValueError:
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        if not isinstance(payload, dict):
+            return JSONResponse({"error": "invalid JSON body"}, status_code=400)
+        return await _fleet_show(payload, bool(request.headers.get(HOP_HEADER)))
+
+    @app.get("/api/show")
+    async def show(request: Request, name: str = ""):
+        return await _fleet_show({"model": name}, bool(request.headers.get(HOP_HEADER)))
 
     @app.get("/api/version")
     async def version():
