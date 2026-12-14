@@ -655,6 +655,45 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 @media(max-width:760px){.fl-box:not(.sm){--w:128px;--d:20px}.fl-stackboxes .fl-box+.fl-box{margin-top:-4px}}
 @media(prefers-reduced-motion:reduce){.fl-box.fl-drop,.fl-chip,.fl-enter{animation:none!important}.fl-await{opacity:1!important}}
 </style>
+<style id="fleet-queue-css">
+/* Top queue: every waiting request (inference + diagnostic batch) as a large 3D box; drag = visual order only. */
+.fq-box{--w:216px;--h:76px;--d:22px;height:calc(var(--h) + var(--d) + 8px);cursor:grab;outline:none;touch-action:auto}
+.fq-box .fl-cube{transform:rotateX(-13deg) rotateY(-11deg);transition:transform .25s cubic-bezier(.2,.7,.2,1)}
+.fq-box:hover .fl-cube,.fq-box:focus-visible .fl-cube,.fq-box.fq-sel .fl-cube{transform:rotateX(-17deg) rotateY(-16deg) translateY(-4px)}
+.fq-box:focus-visible .fl-ff,.fq-box.fq-sel .fl-ff{box-shadow:0 0 0 2px var(--primary)}
+.fq-box .fl-ff{padding:6px 9px 6px 20px;gap:3px;align-content:start}
+.fq-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}.fq-top .model-badge{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;max-width:150px}
+.fq-wait{font-size:12px;font-weight:700;color:var(--foreground);font-variant-numeric:tabular-nums;flex:none}
+.fq-line{display:block;font-size:11px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fq-line b{color:var(--foreground);font-weight:600}
+.fq-tgt{color:var(--foreground)}
+.fq-grip{position:absolute;left:3px;top:5px;bottom:5px;width:13px;display:grid;place-items:center;font-size:12px;line-height:1;color:var(--muted-foreground);cursor:grab;touch-action:none;border-radius:3px}
+.fq-grip:hover{background:color-mix(in srgb,var(--foreground) 8%,transparent)}
+.fq-box.fq-diag .fl-ff{background-image:repeating-linear-gradient(135deg,transparent 0 9px,color-mix(in srgb,hsl(var(--hue) 70% 60%) 9%,transparent) 9px 12px),linear-gradient(170deg,color-mix(in srgb,hsl(var(--hue) 70% 58%) 30%,var(--card)),color-mix(in srgb,hsl(var(--hue) 70% 48%) 16%,var(--card)))}
+.fq-box.fq-run .fl-ff{border-left:3px solid var(--success)}
+.fq-tag{font-size:9.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:0 5px;border-radius:4px;border:1px solid var(--line2);color:var(--muted-foreground);margin-right:4px}
+.fq-diag .fq-tag{color:var(--purple);border-color:color-mix(in srgb,var(--purple) 45%,transparent)}
+.fq-box.fq-dragging{z-index:50;cursor:grabbing;opacity:.92}.fq-box.fq-dragging .fl-cube{transform:rotateX(-20deg) rotateY(-20deg) translateY(-10px) scale(1.04)}
+.fq-box.fq-dragging .fl-shadow{opacity:.35;transform:translateY(8px) scale(1.1)}
+.fq-hint{font-size:11px;color:var(--muted-foreground)}
+.fq-reset{font-size:11px;padding:1px 8px;border-radius:6px;border:1px solid var(--line);background:none;color:var(--muted-foreground);cursor:pointer}
+#fq-pop{position:fixed;z-index:500;width:min(330px,calc(100vw - 16px));padding:10px 12px;border:1px solid var(--line2);border-radius:10px;background:var(--card);box-shadow:0 12px 32px rgba(0,0,0,.35);font-size:12px;pointer-events:none}
+#fq-pop dl,.fq-dl{display:grid;grid-template-columns:96px minmax(0,1fr);gap:5px 10px;margin:6px 0 0}#fq-pop dt,.fq-dl dt{color:var(--muted-foreground)}#fq-pop dd,.fq-dl dd{margin:0;overflow-wrap:anywhere}
+.fq-detail{padding:12px;font-size:13px}.fq-detail h3{margin:6px 0 2px;font-size:15px}.fq-detail h4{margin:14px 0 4px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted-foreground)}
+.fq-detail .fq-back{font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:none;color:var(--foreground);cursor:pointer}
+.fq-note{color:var(--muted-foreground);font-size:11.5px;margin:6px 0 0}
+.fl-chip[data-k]:not([data-k=ghost]){cursor:pointer}
+/* Idle workers shrink to compact boxes; a worker with real work spans two columns. */
+#fl-grid.fl-grid,#fl-pcs.fl-grid{grid-template-columns:repeat(auto-fill,minmax(200px,1fr));grid-auto-flow:row dense}
+.fl-card.fl-idle{gap:6px;padding:9px 11px;opacity:.86}
+.fl-card.fl-idle>.fl-chips,.fl-card.fl-idle>div:has(>.fl-models),.fl-card.fl-idle>div:has(>.fl-mline),.fl-card.fl-idle>.fl-foot,.fl-card.fl-idle .fl-sec>.fl-chips,.fl-card.fl-idle .fl-sec>div:has(>.fl-models),.fl-card.fl-idle .fl-sec>.fl-foot,.fl-card.fl-idle>.fl-sum{display:none}
+.fl-card.fl-idle .fl-slots .fl-sub{font-size:10.5px}
+.fl-idletag{font-size:11px;color:var(--muted-foreground)}
+.fl-card.fq-woke{animation:fq-grow .55s cubic-bezier(.2,.7,.2,1)}
+@media(min-width:761px){#fl-grid>.fl-card:not(.fl-idle),#fl-pcs>.fl-card:not(.fl-idle){grid-column:span 2}}
+@keyframes fq-grow{from{transform:scale(.94);box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 35%,transparent)}}
+@media(max-width:760px){.fq-box{--w:min(244px,calc(100vw - 110px));--h:76px}}
+@media(prefers-reduced-motion:reduce){.fq-box .fl-cube,.fl-card.fq-woke{transition:none!important;animation:none!important}}
+</style>
 </head>
 <body>
 <header><div class="hdr">
@@ -744,7 +783,6 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
   </section>
   </details>
 
-  <section class="work-board" aria-labelledby="work-title"><div class="work-heading"><div><h2 id="work-title">Diagnostic batch queue</h2><p>Separate diagnostic inventory · partial coverage</p></div><span id="work-count" class="work-count">Waiting for queue inventory</span></div><p id="work-note" class="work-note">Open or hover over an item for details. All reported items remain accessible in the scrollable board.</p><div id="work-lanes" class="work-lanes" tabindex="0" role="region" aria-label="All reported queued and running requests"><div class="work-empty">Queue inventory unavailable. Aggregate routing counters below do not identify individual requests.</div></div></section>
 </section>
 <section id="tab-nodes" class="hide">
   <div class="kpis" id="nkpis"></div>
@@ -1783,23 +1821,9 @@ function detailChart(key,s,h,label=''){
 }
 let WORKLOADS=null,WORKLOADS_LOADING=false;
 function renderWorkloads(data,error=false){
-  const box=$('#work-lanes');
-  if(error||!data?.collected||!Array.isArray(data.items)){
-    $('#work-count').textContent=error?'Queue feed unavailable':'Queue inventory unavailable';
-    $('#work-note').textContent='A current request inventory could not be retrieved.';
-    setHTML(box,'<div class="work-empty">Individual queue items are unavailable. Aggregate routing counters do not identify requests.</div>');return;
-  }
-  WORKLOADS=data;
-  const items=data.items.filter(x=>['queued','running'].includes(x.status));
-  const running=items.filter(x=>x.status==='running').length,queued=items.length-running;
-  $('#work-count').textContent=running+' running · '+queued+' queued';
-  $('#work-note').textContent=(data.complete===true?'All reported items shown. ':'Partial inventory — diagnostic batches only; single tests and normal inference are not listed. ')+(Number.isFinite(data.observed_at)?'Snapshot '+new Date(data.observed_at*1000).toLocaleTimeString()+'. ':'')+'Open or hover over an item for details.';
-  if(!items.length){setHTML(box,'<div class="work-empty">No queued or running requests reported in this snapshot.</div>');return}
-  const groups=new Map();for(const item of items){const key=item.resource_key||'unassigned';if(!groups.has(key))groups.set(key,[]);groups.get(key).push(item)}
-  const opened=new Set([...box.querySelectorAll('details[open]')].map(x=>x.dataset.k));
-  const age=(item)=>{const stamp=item.status==='running'?item.started_at:item.enqueued_at;return Number.isFinite(stamp)&&Number.isFinite(data.observed_at)?Math.max(0,Math.floor(data.observed_at-stamp))+'s '+(item.status==='running'?'elapsed':'waiting'):'time not reported'};
-  const itemHTML=item=>{const fields=[['Request',item.id],['Device',item.device_label||item.device],['GPU',item.gpu_label??item.gpu_index],['Model',item.model],['State',item.status],['Wait reason',item.wait_reason],['Queued at',Number.isFinite(item.enqueued_at)?new Date(item.enqueued_at*1000).toLocaleString():null],['Started at',Number.isFinite(item.started_at)?new Date(item.started_at*1000).toLocaleString():null]];return `<details class="work-item" data-k="${esc(item.id)}" data-status="${esc(item.status)}" ${opened.has(String(item.id))?'open':''}><summary><span>${modelBadge(item.model||'Model not reported')}</span><span class="work-age">${esc(age(item))}</span></summary><div class="work-detail"><dl>${fields.filter(([,v])=>v!=null&&v!=='').map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('')}</dl></div></details>`};
-  setHTML(box,[...groups.entries()].map(([key,rows])=>{const sample=rows[0],label=key==='unassigned'?'Resource not reported':(sample.device_label||sample.device||'Device not reported')+' · '+(sample.gpu_label||(sample.gpu_index!=null?'GPU '+sample.gpu_index:'GPU not reported'));return `<article class="work-lane" data-k="${esc(key)}"><header><b>${esc(label)}</b><span class="work-muted">${rows.length} requests</span></header><div class="work-columns">${['running','queued'].map(state=>{const lane=rows.filter(x=>x.status===state);return `<section class="work-column"><h3>${state} · ${lane.length}</h3>${lane.map(itemHTML).join('')||'<p class="work-muted">None reported</p>'}</section>`}).join('')}</div></article>`}).join(''));
+  /* Diagnostic batch rows are drawn in the top Live queue (FLEET-QUEUE block); this only stores them. */
+  if(error||!data?.collected||!Array.isArray(data.items)){FQ.diagErr=true;FQ.diag=[];return}
+  WORKLOADS=data;FQ.diagErr=false;FQ.diag=data.items.filter(x=>['queued','running'].includes(x.status));
 }
 function detailEvents(rows){
   return rows?.length?rows.map(e=>{
@@ -2262,7 +2286,7 @@ function flAnimate(before){
     }
     const rid=FL.reqOf.get(key),chip=rid?nowChips.get(String(rid)):null;
     if(chip&&!before.chips.has(String(rid))){const to=chip.getBoundingClientRect(),go=flHold(chip);jobs.push(()=>flFly(b.node,b.rect,to,go))}
-    else jobs.push(()=>flFly(b.node,b.rect,null));
+    else{const r=rid&&((FL.live&&FL.live.routes)||[]).find(x=>String(x.request_id)===String(rid)&&x.device_name),k=r&&(FL.hostKey.get(r.device_name)||r.device_name),card=k&&document.querySelector('#fleet-live .fl-card[data-anchor="'+CSS.escape(k)+'"]');jobs.push(()=>flFly(b.node,b.rect,card?card.getBoundingClientRect():null))}
   }
   for(const [key,el] of nowBoxes)if(!before.boxes.has(key)){el.classList.add('fl-drop');el.addEventListener('animationend',()=>el.classList.remove('fl-drop'),{once:true})}
   jobs.forEach(j=>j());
@@ -2291,24 +2315,26 @@ function flRender(){
   $('#fleet-live').classList.toggle('fl-stale',!!FL.failed);
   $('#fl-sample').classList.toggle('hide',!(live&&live.sample===true));
   setHTML($('#fl-kpis'),flKpis(live,cards));
-  setHTML($('#fl-grid'),cards.length?cards.map(c=>flCardHTML(c,epoch,flMachineLast(c,last),split.stack)).join(''):'<p class="fl-empty">'+(ov?'No GPU hosts reported':'Waiting for fleet overview')+'</p>');
+  setHTML($('#fl-grid'),cards.length?cards.map(c=>fqMarkIdle(flCardHTML(c,epoch,flMachineLast(c,last),new Map()),fqIdleHost(c,entries))).join(''):'<p class="fl-empty">'+(ov?'No GPU hosts reported':'Waiting for fleet overview')+'</p>');
   const pcs=flSortPcs((live&&live.pcs)||[],live,FL.pcOrder),sites=(live&&live.sites)||[];FL.pcOrder=pcs.map(flPcKey);
   $('#fl-pcsec').classList.toggle('hide',!pcs.length&&!sites.length);
   setHTML($('#fl-pchead'),pcs.length||sites.length?flPcHeadHTML(pcs,sites,epoch):'');
-  setHTML($('#fl-pcs'),pcs.map(p=>flPcCardHTML(p,epoch)).join(''));
-  setHTML($('#fl-qlane'),split.lane.map(e=>flBoxHTML(e,epoch,false)).join(''));
+  setHTML($('#fl-pcs'),pcs.map(p=>fqMarkIdle(flPcCardHTML(p,epoch),fqIdlePc(p))).join(''));
+  const qitems=fqRenderLane(live,epoch),qdiag=qitems.filter(q=>q.kind==='diagnostic').length;
   for(const e of entries)if(e.request_id)FL.reqOf.set(flQKey(e),e.request_id);
   if(FL.reqOf.size>600)FL.reqOf.clear();
   const assigned=entries.length-split.lane.length,collected=live&&live.collected&&live.collected.queue;
-  $('#fl-qcount').textContent=!live?'waiting for feed':split.lane.length+' unassigned'+(assigned?' · '+assigned+' waiting on a GPU':'')+(collected?'':' · from route events');
+  $('#fl-qcount').textContent=!live?'waiting for feed':entries.length+' waiting'+(assigned?' · '+assigned+' assigned to one GPU':'')+(qdiag?' · '+qdiag+' diagnostic':'')+(collected?'':' · from route events')+(FQ.diagErr?' · diagnostic feed unavailable':'');
   $('#fl-qnote').textContent=live&&live.queue&&live.queue.source?'source: '+live.queue.source:'';
-  const empty=$('#fl-qempty');empty.hidden=split.lane.length>0;
-  empty.textContent=!live?'Waiting for feed':(live.queue.source==='not collected'?'Queue not collected':assigned?'No unassigned requests · '+assigned+' already waiting on a GPU (see the stacks below)':'Queue empty · requests are getting a slot straight away');
+  const empty=$('#fl-qempty');empty.hidden=qitems.length>0;
+  empty.textContent=!live?'Waiting for feed':(live.queue.source==='not collected'?'Queue not collected':'Queue empty · requests are getting a slot straight away · no diagnostic rows waiting');
   const unrep=$('#fl-unrep'),un=(live&&live.unattributed_inflight)||[],nr=(live&&live.not_reported)||[];
   unrep.classList.toggle('hide',!un.length&&!nr.length);setHTML(unrep,flUnrepHTML(un,nr,epoch));
   flRenderTicker(live);
   flDrawStatic();
+  fqWoke();
   if(before)flAnimate(before);
+  fqRefreshDrawer();
   if(live)flRoutePulses(live);
   flTick();
 }
@@ -2340,6 +2366,165 @@ addEventListener('resize',()=>{if(tab==='live')flDrawStatic()});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&tab==='live'){FL.primed=false;flKick()}});
 if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{if(tab==='live')flDrawStatic()}).observe($('#fl-stage'));
 /* FLEET-LIVE-END */
+/* FLEET-QUEUE-BEGIN: one top queue for every waiting request (admission queue + diagnostic batch rows).
+   Boxes are draggable to reorder them on screen only (the front's order is unchanged), hover shows the
+   details, click opens them in the Events drawer with the routing context the live feed carries. */
+const FQ={order:[],sel:null,selItem:null,drag:null,diag:[],diagAt:null,diagErr:null,idle:new Set(),items:[]};
+function fqItems(live,epoch){
+  const out=[];
+  for(const e of ((live&&live.queue&&live.queue.entries)||[])){
+    const w=flNum(e.wait_s);
+    out.push({key:flQKey(e),kind:'inference',model:e.model||null,client:e.client||null,priority:e.priority||null,status:'queued',
+      since:w!=null?epoch-w:null,request_id:e.request_id||null,position:e.position??null,targets:e.targets||[],any:!!e.any_capable,
+      target:flTarget(e),model_source:e.model_source||null});
+  }
+  for(const d of FQ.diag){
+    const st=d.status==='running'?d.started_at:d.enqueued_at;
+    const gpu=d.gpu_label||(d.gpu_index!=null?'GPU '+d.gpu_index:null);
+    out.push({key:'diag:'+d.id,kind:'diagnostic',model:d.model||null,client:'diagnostic batch',priority:null,status:d.status,
+      since:Number.isFinite(st)?st:null,request_id:null,batch:String(d.id).split(':')[0],device:d.device_label||d.device||null,gpu,
+      target:(d.status==='running'?'running on ':'for ')+(d.device_label||d.device||'device not reported')+(gpu?' · '+gpu:''),reason:d.wait_reason||null});
+  }
+  const idx=new Map(FQ.order.map((k,i)=>[k,i]));
+  const sorted=out.map((it,i)=>({it,i})).sort((a,b)=>{const x=idx.has(a.it.key)?idx.get(a.it.key):1e6+a.i,y=idx.has(b.it.key)?idx.get(b.it.key):1e6+b.i;return x-y}).map(x=>x.it);
+  FQ.order=FQ.order.filter(k=>out.some(it=>it.key===k));
+  return sorted;
+}
+function fqStateText(it){
+  if(it.kind==='diagnostic')return it.status==='running'?'running':'queued';
+  return (it.priority?it.priority+' · ':'')+'waiting'+(it.position!=null?' #'+it.position:'');
+}
+function fqBoxHTML(it){
+  const model=it.model||'model not collected';
+  const wait=it.since!=null?'<span class="fq-wait" data-el="'+it.since.toFixed(1)+'"></span>':'<span class="fq-wait">wait not reported</span>';
+  return '<div class="fl-box fq-box'+(it.model?'':' nm')+(it.kind==='diagnostic'?' fq-diag':'')+(it.status==='running'?' fq-run':'')+(FQ.sel===it.key?' fq-sel':'')+'" data-k="'+esc(it.key)+'" role="listitem" tabindex="0"'
+   +' aria-label="'+esc(model+' · '+(it.client||'client not collected')+' · '+fqStateText(it)+' · '+(it.reason||it.target))+'" style="--hue:'+(it.model?modelHue(it.model):200)+'">'
+   +'<span class="fl-cube"><span class="fl-f fl-ff"><span class="fq-grip" aria-hidden="true" title="Drag to reorder (on screen only)">⠿</span>'
+   +'<span class="fq-top">'+modelBadge(model)+wait+'</span>'
+   +'<span class="fq-line"><span class="fq-tag">'+(it.kind==='diagnostic'?'diag':'req')+'</span><b>'+esc(it.client||'client not collected')+'</b> · '+esc(fqStateText(it))+'</span>'
+   +'<span class="fq-line fq-tgt" title="'+esc(it.reason||it.target)+'">'+esc(it.reason?'⏳ '+it.reason:'→ '+it.target)+'</span>'
+   +'</span><span class="fl-f fl-ft"></span><span class="fl-f fl-fs"></span></span><span class="fl-shadow"></span></div>';
+}
+function fqFields(it){
+  const now=Date.now()/1000;
+  return [['Kind',it.kind==='diagnostic'?'Diagnostic batch row':'Inference request'],['Model',it.model||'not collected'],['Client',it.client||'not collected'],
+    ['State',fqStateText(it)],['Wait',it.since!=null?dur(now-it.since):'not reported'],
+    ...(it.kind==='diagnostic'?[['Device',it.device||'not reported'],['GPU',it.gpu||'not reported'],['Wait reason',it.reason||'not reported'],['Batch',it.batch]]
+      :[['Target',it.target],['Candidates',it.any?'any capable GPU':(it.targets.length?it.targets.join(', '):'not collected')],['Request',it.request_id||'not collected']])];
+}
+const fqDL=rows=>'<dl class="fq-dl">'+rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+(typeof v==='object'&&v&&v.html?v.html:esc(v))+'</dd>').join('')+'</dl>';
+/* Routing context for one request id from the live feed: route phases carry device/GPU/fallback; routing
+   decisions carry no request id, so the nearest one with the same model (and client) is shown and labelled. */
+function fqContext(rid,it){
+  const live=FL.live||{},routes=rid?(live.routes||[]).filter(r=>String(r.request_id)===String(rid)):[];
+  let card=null;for(const c of (live.hosts||[]))for(const x of (c.inflight||[]))if(String(x.request_id)===String(rid))card={host:c.name,x};
+  for(const p of (live.pcs||[]))for(const x of (p.inflight||[]))if(String(x.request_id)===String(rid))card={host:p.name,x};
+  const r=routes.slice().sort((a,b)=>(b.ts||0)-(a.ts||0))[0]||null;
+  const model=(it&&it.model)||(r&&r.model)||(card&&card.x.model),client=it&&it.client,t0=(it&&it.since)||(r&&r.queued_at)||null;
+  const host=(r&&r.device_name)||(card&&card.host)||(it&&it.targets&&it.targets.length===1?it.targets[0]:null);
+  const dec=(live.decisions||[]).filter(d=>d.model&&model&&d.model===model&&(!client||!d.client||d.client===client)&&(!host||!d.host||d.host===host)&&(t0==null||Math.abs((d.ts||0)-t0)<120))
+    .sort((a,b)=>Math.abs((a.ts||0)-(t0||a.ts||0))-Math.abs((b.ts||0)-(t0||b.ts||0)))[0]||null;
+  return {r,card,dec,routes};
+}
+function fqDrawerHTML(it,rid){
+  const c=fqContext(rid||(it&&it.request_id),it),r=c.r,x=c.card&&c.card.x;
+  const model=(it&&it.model)||(r&&r.model)||(x&&x.model);
+  const head=it?(FQ.items.some(q=>q.key===it.key)?'Waiting in the queue':'Left the queue'):(x?'Running':'Request');
+  const dev=(r&&r.device_name)||(c.card&&c.card.host)||(it&&it.kind==='diagnostic'?it.device:null);
+  const gpu=r&&r.gpu_index!=null?'GPU '+r.gpu_index:x&&x.gpu_index!=null?'GPU '+x.gpu_index:(it&&it.gpu)||null;
+  const fb=(r&&(r.from_device_name||r.from_device))||(x&&x.rerouted_from)||null;
+  const rows=[['Selected device',dev||(it&&it.kind!=='diagnostic'?(it.targets.length===1?it.targets[0]+' (assigned, not started)':'not selected yet'):'not reported')],
+    ['GPU',gpu||'not reported'],['Model',{html:model?modelBadge(model):'not collected'}],
+    ['Wait',r&&Number.isFinite(r.wait_ms)?fmtMs(r.wait_ms):(it&&it.since!=null?dur(Date.now()/1000-it.since)+(head==='Waiting in the queue'?' so far':''):'not reported')],
+    ['Outcome',r?(flOut(r.outcome).t+' · '+(r.state||'state not reported')):(x?'running':'no route event yet')],
+    ['Latency',r&&Number.isFinite(r.latency_ms)?fmtMs(r.latency_ms):'not reported'],
+    ['Fallback',fb?'rerouted from '+fb:'no fallback recorded'],
+    ...(r&&r.attribution_basis?[['PC match',r.attribution_basis]]:[]),...(r&&r.why?[['Route note',r.why]]:[])];
+  return '<div class="fq-detail" id="fq-detail"><button class="fq-back" type="button" data-fq-back>← All events</button>'
+   +'<small style="display:block;margin-top:10px;color:var(--muted-foreground)">Live item · '+esc(head)+'</small><h3>'+esc(model||'model not collected')+'</h3>'
+   +(it?'<h4>Queue item</h4>'+fqDL(fqFields(it)):'')
+   +'<h4>Routing</h4>'+fqDL(rows)
+   +'<h4>Routing decision</h4>'+(c.dec?fqDL([['Time',hhmm(c.dec.ts)],['Outcome',flOut(c.dec.outcome).t],['Host',c.dec.host||'not recorded'],['Client',c.dec.client||'not recorded'],['Reason',c.dec.why||'no reason recorded']])
+      +'<p class="fq-note">Decisions carry no request id: this is the nearest decision for the same model'+(it&&it.client?', client':'')+' and host within 2 minutes, so it may belong to a sibling request.</p>':'<p class="fq-note">No matching routing decision (same model'+(it&&it.client?', client':'')+' and host, within 2 minutes) in the recent decisions.</p>')
+   +(c.routes.length>1?'<h4>Route phases</h4>'+fqDL(c.routes.slice().sort((a,b)=>(a.ts||0)-(b.ts||0)).map(p=>[hhmm(p.ts),(p.state||'?')+' · '+(p.device_name||'device not reported')])):'')
+   +'</div>';
+}
+function fqOpen(it,rid){
+  FQ.sel=it?it.key:null;FQ.selItem=it||null;FQ.selRid=rid||(it&&it.request_id)||null;
+  $('#ev-drawer-list').innerHTML=fqDrawerHTML(it,FQ.selRid);toggleDrawer(true);
+  document.querySelectorAll('#fl-qlane .fq-box').forEach(b=>b.classList.toggle('fq-sel',b.dataset.k===FQ.sel));
+}
+function fqRefreshDrawer(){
+  if(!$('#fq-detail')||$('#ev-drawer').getAttribute('aria-hidden')!=='false')return;
+  const it=FQ.items.find(q=>q.key===FQ.sel)||FQ.selItem;if(it)FQ.selItem=it;
+  const html=fqDrawerHTML(it,FQ.selRid);const box=$('#ev-drawer-list');if(box._fq!==html){box.innerHTML=html;box._fq=html}
+}
+const fqPop=document.createElement('div');fqPop.id='fq-pop';fqPop.hidden=true;fqPop.setAttribute('role','tooltip');document.body.append(fqPop);
+function fqShowPop(el){
+  const it=FQ.items.find(q=>q.key===el.dataset.k);if(!it||FQ.drag)return;
+  fqPop.innerHTML='<b>'+esc(it.model||'model not collected')+'</b>'+fqDL(fqFields(it))+'<div class="fq-note">Click for routing details · drag ⠿ to reorder on screen</div>';
+  fqPop.hidden=false;const r=el.getBoundingClientRect(),w=fqPop.offsetWidth,h=fqPop.offsetHeight;
+  let left=Math.min(Math.max(8,r.left),innerWidth-w-8),top=r.bottom+6;if(top+h>innerHeight-8)top=Math.max(8,r.top-h-6);
+  fqPop.style.left=left+'px';fqPop.style.top=top+'px';
+}
+function fqHidePop(){fqPop.hidden=true}
+function fqRenderLane(live,epoch){
+  FQ.items=fqItems(live,epoch);
+  if(!FQ.drag)setHTML($('#fl-qlane'),FQ.items.map(fqBoxHTML).join(''));
+  return FQ.items;
+}
+/* drag to reorder: the box moves inside the lane while the pointer crosses other boxes; order is kept per session */
+function fqDragStart(e,box){
+  if(e.button>0)return;
+  const onGrip=!!e.target.closest('.fq-grip');if(e.pointerType==='touch'&&!onGrip)return;
+  FQ.drag={box,x:e.clientX,y:e.clientY,moved:false,id:e.pointerId};
+}
+function fqDragMove(e){
+  const d=FQ.drag;if(!d||e.pointerId!==d.id)return;
+  if(!d.moved){if(Math.hypot(e.clientX-d.x,e.clientY-d.y)<6)return;d.moved=true;d.box.classList.add('fq-dragging');fqHidePop();try{d.box.setPointerCapture(e.pointerId)}catch(_){}}
+  e.preventDefault();
+  const lane=$('#fl-qlane'),boxes=[...lane.querySelectorAll('.fq-box')].filter(b=>b!==d.box);
+  let before=null;for(const b of boxes){const r=b.getBoundingClientRect();if(e.clientY<r.top-4)continue;if(e.clientY>r.bottom+4)continue;if(e.clientX<r.left+r.width/2){before=b;break}}
+  if(!before){const firstBelow=boxes.find(b=>b.getBoundingClientRect().top>e.clientY+4);before=firstBelow||null}
+  if(before!==d.box.nextSibling)lane.insertBefore(d.box,before);
+}
+function fqDragEnd(e){
+  const d=FQ.drag;if(!d||(e&&e.pointerId!==d.id))return;FQ.drag=null;
+  if(d.moved){d.box.classList.remove('fq-dragging');FQ.order=[...$('#fl-qlane').querySelectorAll('.fq-box')].map(b=>b.dataset.k);d.box._noclick=true;fqHint()}
+}
+function fqMove(box,dir){
+  const keys=FQ.items.map(q=>q.key),i=keys.indexOf(box.dataset.k),j=i+dir;if(i<0||j<0||j>=keys.length)return;
+  [keys[i],keys[j]]=[keys[j],keys[i]];FQ.order=keys;FQ.items=fqItems(FL.live,Date.now()/1000);
+  setHTML($('#fl-qlane'),FQ.items.map(fqBoxHTML).join(''));const nb=$('#fl-qlane').querySelector('[data-k="'+CSS.escape(keys[j])+'"]');if(nb)nb.focus();fqHint();
+}
+function fqHint(){const h=$('#fq-hint');if(h)h.innerHTML=FQ.order.length?'Custom order on this screen only · <button type="button" class="fq-reset" data-fq-reset>Reset</button>':'Drag ⠿ or Alt+←/→ to reorder on screen · click a box for details'}
+(function fqWire(){
+  const lane=$('#fl-qlane');if(!lane)return;
+  const head=$('#fl-queue .fl-lane-head');if(head&&!$('#fq-hint'))head.insertAdjacentHTML('beforeend','<span id="fq-hint" class="fq-hint"></span>');fqHint();
+  lane.addEventListener('pointerdown',e=>{const b=e.target.closest('.fq-box');if(b)fqDragStart(e,b)});
+  addEventListener('pointermove',fqDragMove,{passive:false});addEventListener('pointerup',fqDragEnd);addEventListener('pointercancel',e=>{const d=FQ.drag;if(d){d.box.classList.remove('fq-dragging');FQ.drag=null}});
+  lane.addEventListener('click',e=>{const b=e.target.closest('.fq-box');if(!b)return;if(b._noclick){b._noclick=false;return}const it=FQ.items.find(q=>q.key===b.dataset.k);if(it){fqHidePop();fqOpen(it)}});
+  lane.addEventListener('keydown',e=>{const b=e.target.closest('.fq-box');if(!b)return;if(e.key==='Enter'||e.key===' '){e.preventDefault();const it=FQ.items.find(q=>q.key===b.dataset.k);if(it)fqOpen(it)}else if(e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();fqMove(b,e.key==='ArrowLeft'?-1:1)}});
+  lane.addEventListener('pointerover',e=>{const b=e.target.closest('.fq-box');if(b&&e.pointerType!=='touch')fqShowPop(b)});
+  lane.addEventListener('pointerout',e=>{const b=e.target.closest('.fq-box');if(b&&!b.contains(e.relatedTarget))fqHidePop()});
+  lane.addEventListener('focusin',e=>{const b=e.target.closest('.fq-box');if(b)fqShowPop(b)});lane.addEventListener('focusout',fqHidePop);
+  addEventListener('scroll',fqHidePop,{passive:true});
+  $('#fl-queue').addEventListener('click',e=>{if(e.target.closest('[data-fq-reset]')){FQ.order=[];fqHint();flRender()}});
+  for(const id of ['#fl-grid','#fl-pcs'])$(id).addEventListener('click',e=>{const c=e.target.closest('.fl-chip[data-k]');if(!c||c.dataset.k==='ghost')return;fqOpen(null,c.dataset.k)});
+  $('#ev-drawer-list').addEventListener('click',e=>{if(e.target.closest('[data-fq-back]')){FQ.sel=null;FQ.selItem=null;FQ.selRid=null;renderDrawerEvents();document.querySelectorAll('#fl-qlane .fq-sel').forEach(b=>b.classList.remove('fq-sel'))}},true);
+})();
+/* Idle = nothing in flight and nothing waiting for it: the card collapses to a compact box. */
+function fqIdleHost(c,entries){
+  const D=flMembers(c).map(flMemberData),names=new Set(flMembers(c).map(m=>m.name));
+  return D.every(d=>d.used===0&&!(d.q>0))&&!entries.some(e=>(e.targets||[]).length===1&&names.has(e.targets[0]));
+}
+const fqIdlePc=p=>flNum(p.inflight_count)===0&&!(p.inflight||[]).length&&!(flNum(p.queue_depth)>0);
+function fqMarkIdle(html,idle,key){return idle?html.replace('<article class="fl-card ','<article class="fl-card fl-idle '):html}
+function fqWoke(){
+  const now=new Set();document.querySelectorAll('#fl-grid>.fl-card,#fl-pcs>.fl-card').forEach(el=>{if(el.classList.contains('fl-idle'))now.add(el.dataset.k);else if(FQ.idle.has(el.dataset.k)&&!flReduced()){el.classList.add('fq-woke');el.addEventListener('animationend',()=>el.classList.remove('fq-woke'),{once:true})}});
+  FQ.idle=now;
+}
+/* FLEET-QUEUE-END */
 
 function refreshThemeCharts(){Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];for(const k in WCOL)delete WCOL[k];if(OV){renderKPIs(OV);renderTraffic(OV);renderGpuPanels()}}
 function applyTheme(value){let saved='dark';try{saved=localStorage.getItem('fleetTheme')||'dark'}catch(_){}
