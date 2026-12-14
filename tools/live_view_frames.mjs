@@ -62,7 +62,7 @@ if (mode === 'cards') {
   await evalJs("location.hash='#live'"); await sleep(2500);
   // Keep the queue and the first cards (or the tray) in the viewport; ghosts are position:fixed, so frames are viewport shots.
   await evalJs(mode === 'tray' ? "(()=>{const t=document.querySelector('#fl-tray');if(t)scrollTo(0,Math.max(0,t.getBoundingClientRect().top+scrollY-" + Math.round(H * 0.6) + "))})()"
-    : "(()=>{const q=document.querySelector('#fl-queue');if(q)scrollTo(0,q.getBoundingClientRect().top+scrollY-12)})()");
+    : "(()=>{const q=document.querySelector('#fl-queue');if(q)scrollTo(0,q.getBoundingClientRect().top+scrollY-84)})()");
   const t0 = Date.now(); let found = false;
   while (Date.now() - t0 < TIMEOUT) { if (await evalJs('!!document.querySelector(' + JSON.stringify(sel) + ')')) { found = true; break; } await sleep(30); }
   if (!found) console.log('no', mode, 'event within', TIMEOUT, 'ms');

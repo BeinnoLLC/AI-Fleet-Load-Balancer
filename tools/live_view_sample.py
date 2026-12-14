@@ -11,6 +11,10 @@ The server proxies everything to the real front except /gpu/overview, /gpu/devic
 by the real fleet_live_view.build() from a throwaway events database, so the endpoint code is
 what draws the picture; only the inputs are synthetic. Every payload carries "sample": true
 and the page shows a SAMPLE DATA banner. Nothing here talks to the fleet.
+
+--passthrough URL serves this working tree's page and forwards every GET (only GET: nothing can be
+changed through it) to URL, e.g. the live front, so the page can be tried on the real feed read-only:
+    .venv/bin/python tools/live_view_sample.py --passthrough http://127.0.0.1:11434 --port 11598
 """
 import argparse
 import json
@@ -261,6 +265,7 @@ def sample_payloads(db_path):
 class Handler(BaseHTTPRequestHandler):
     front = ""
     db = ""
+    passthrough = ""
     lock = threading.Lock()
 
     def log_message(self, *a): pass
@@ -276,6 +281,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.split("?")[0]
+        if self.passthrough and path not in ("/gpu", "/gpu/dashboard", "/"):
+            try:
+                with urllib.request.urlopen(self.passthrough + self.path, timeout=10) as r:
+                    return self._send(r.read(), r.headers.get("Content-Type", "application/octet-stream"), r.status)
+            except Exception:
+                return self._send({"error": "front unavailable"}, code=502)
         if path in ("/gpu/overview", "/gpu/devices", "/fleet/live"):
             with self.lock:
                 overview, devices, live = sample_payloads(self.db)
@@ -293,8 +304,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--front", default="http://127.0.0.1:11599")
     ap.add_argument("--port", type=int, default=11598)
+    ap.add_argument("--passthrough", default="", help="serve this page on top of a real front's GET endpoints (read-only)")
     a = ap.parse_args()
     Handler.front = a.front.rstrip("/")
+    Handler.passthrough = a.passthrough.rstrip("/")
     Handler.db = os.path.join(tempfile.mkdtemp(prefix="live-sample-"), "events.db")
     ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()
 
