@@ -867,9 +867,10 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 
 <section id="tab-tests" class="hide">
   <h2>Tests</h2>
+  <div class="kpis" id="t-kpis"></div>
   <div class="toolbar">
     <label>Prompt <select id="t-preset" class="in"><option value="ping">Quick ping</option></select></label>
-    <label>Controller <select id="t-controller-filter" class="in"><option value="*">All devices</option></select></label>
+    <label>Site <select id="t-controller-filter" class="in"><option value="*">All devices</option></select></label>
     <button id="t-run-all" class="btn">Test all</button><button id="t-stop" class="btn" disabled>Stop</button>
     <span id="t-progress" role="status" aria-live="polite">0 of 0</span><span id="t-single-status" class="muted" role="status" aria-live="polite"></span>
   </div>
@@ -1713,6 +1714,30 @@ function testEmbeddingDetails(r){
   const fields=[['Dimensions',e.dimensions],['Embedding count',e.count],['Related similarity',s.related],['Unrelated A similarity',s.unrelated_a],['Unrelated B similarity',s.unrelated_b]];
   return '<div class="test-embedding"><h4>Embedding result</h4><dl>'+fields.filter(([,v])=>Number.isFinite(v)).map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(k.includes('similarity')?v.toFixed(4):v)+'</dd>').join('')+'</dl><p class="muted">Similarity scores are reported measurements, not a quality verdict.</p></div>';
 }
+/* What a test asked for vs what answered, and the concrete error; overview counts for the Tests tab. */
+function testWhereHTML(d,m,r){
+  if(!r||r.running||r.queued)return '';
+  const a=r.actual||{},sel=r.selected||{},name=id=>{const x=DEV.devices.find(v=>v.id===id);return x?(x.name||x.id):id};
+  const selDev=sel.device||d.id,actDev=a.device||null,mismatch=actDev&&actDev!==selDev;
+  const gpu=a.gpu!=null?'GPU '+esc(a.gpu):'GPU not confirmed';
+  const modelMismatch=a.model&&a.model!==m.name;
+  const err=r.error?(typeof r.error==='string'?r.error:[r.error.code,r.error.message].filter(Boolean).join(': ')):'';
+  const ran=actDev?`Ran on <b class="${mismatch?'warn':''}">${esc(name(actDev))}</b>${a.confirmation&&a.confirmation!=='none'?' <span title="How the answering device was confirmed">('+esc(a.confirmation)+')</span>':''}`:'Answering device <b>not confirmed</b>';
+  return `<div class="t-where"><span>${ran}</span>${mismatch||!actDev?`<span>selected <b>${esc(name(selDev))}</b></span>`:''}<span>${gpu}</span>${modelMismatch?`<span class="warn">answered as ${esc(a.model)}</span>`:''}${err?`<span class="t-err">${esc(err)}</span>`:''}</div>`;
+}
+function renderTestKpis(pairs){
+  const rs=pairs.map(({d,m})=>TEST_RESULTS.get(testKey(d.id,m.name))).filter(Boolean);
+  const v=rs.map(testPresentation),n=k=>v.filter(x=>x.state===k).length;
+  const lat=rs.filter(r=>r.ok&&Number.isFinite(r.elapsed_ms)).map(r=>r.elapsed_ms);
+  const avg=lat.length?lat.reduce((a,b)=>a+b,0)/lat.length:null;
+  setHTML($('#t-kpis'),[
+    kpi('Inventory pairs',fmtN(pairs.length),'device × model pairs with a verified inventory'),
+    kpi('Passed',fmtN(n('ok')),rs.length?Math.round(100*n('ok')/rs.length)+'% of '+rs.length+' tested':'no results yet','',n('ok')?'good':''),
+    kpi('Failed',fmtN(n('error')),n('skipped')?n('skipped')+' skipped / cancelled':'latest result per pair','',n('error')?'bad':''),
+    kpi('Running / queued',`${n('running')}<small> / ${n('queued')}</small>`,'this browser and active batches','',n('running')?'info':''),
+    kpi('Average latency',avg==null?'—':fmtMs(avg),lat.length?'mean of '+lat.length+' passed tests':'no passed tests with a latency'),
+  ].join(''));
+}
 function renderTests(){
   const body=$('#t-table tbody'),active=document.activeElement;
   const focusDetail=active?.closest('.t-detail');
@@ -1720,13 +1745,14 @@ function renderTests(){
   const openDetails=new Set([...body.querySelectorAll('.t-detail details[open]')].map(d=>{const r=d.closest('.t-detail').previousElementSibling;return testKey(r.dataset.device,r.dataset.modelRow)}));
   const focusIndex=focusRow?[...focusRow.querySelectorAll('a,button,[tabindex]')].indexOf(active):-1;
   const expanded=new Set([...body.querySelectorAll('.t-row[aria-expanded="true"]')].map(r=>testKey(r.dataset.device,r.dataset.modelRow)));
+  renderTestKpis(testPairs());
   body.innerHTML=prepareRows(testPairs().map(({d,m})=>{
     const r=TEST_RESULTS.get(testKey(d.id,m.name)),view=testPresentation(r),state=view.state;
     const finished=r?.finished_at_iso||(Number.isFinite(r?.finished_at)?new Date(r.finished_at*1000).toISOString():null);
     const detail=r?JSON.stringify({selected:{...r.selected,gpu:d.gpus,digest:m.digest},actual:r.actual,operation:r.operation,model:r.model,digest:r.digest,confirmation:r.actual?.confirmation,finished_at_iso:finished,elapsed_ms:r.elapsed_ms,ttft_ms:r.operation==='embed'?undefined:r.ttft_ms,embedding:r.embedding,error:r.error},null,2)+'\n\n'+(r.response||''):'No test has been run for this device and model.';
     return `<tr class="t-row" data-device="${esc(d.id)}" data-model-row="${esc(m.name)}" data-status="${state}" tabindex="0" aria-expanded="false">
       <td data-label="Device">${statusDot(deviceState(d))} ${deviceLink(d)}</td><td data-label="GPU">${(d.gpus||[]).map(g=>gpuLabel(g.name)).join(' ')||'not collected'}</td><td data-label="Model">${modelBadge(m.name)}</td>
-      <td data-label="Result">${stateCell(state,view.reason+(finished&&!Number.isNaN(Date.parse(finished))?' · Finished: '+new Date(finished).toLocaleString():''),view.label)}</td>
+      <td data-label="Result">${stateCell(state,view.reason+(finished&&!Number.isNaN(Date.parse(finished))?' · Finished: '+new Date(finished).toLocaleString():''),view.label)}${testWhereHTML(d,m,r)}</td>
       <td data-label="Latency">${Number.isFinite(r?.elapsed_ms)?esc(r.elapsed_ms)+' ms':'—'}</td><td data-label="Generation speed">${r?.operation==='embed'?'<span class="muted">Embedding</span>':Number.isFinite(r?.tokens_per_s)?r.tokens_per_s.toFixed(1)+' tok/s':'—'}</td>
       <td>${testAction(d,m)}</td></tr><tr class="t-detail hide"><td colspan="7"><div class="test-result-detail"><h4>${esc(view.label)}</h4><p>${esc(view.reason)}</p>${testEmbeddingDetails(r)}<details><summary>Technical details</summary><pre>${esc(detail)}</pre></details></div></td></tr>`;
   }).join(''));
@@ -1782,7 +1808,7 @@ const TestProgress={state:null,minimized:false,timer:null,
     $('#t-progress').textContent=text;$('#t-modal-count').textContent=text;$('#t-pill').textContent=text;
     $('#t-modal-progress').innerHTML=testProgressSegments(rows);
     const lanes=new Map();rows.forEach((row,index)=>{const target=testProgressDevice(row,index);if(!lanes.has(target.key))lanes.set(target.key,{...target,rows:[]});lanes.get(target.key).rows.push(row)});
-    $('#t-lanes').innerHTML=[...lanes.values()].map(lane=>{const current=lane.rows.filter(r=>r.status==='running');return `<div class="t-lane" data-device="${esc(lane.label)}"><b>${esc(lane.label)}</b> ${current.length?'<span class="t-spinner" aria-label="Running"></span>':''}${lane.controller?`<div class="muted">Controller: ${esc(lane.controller)}</div>`:''}<p>${current.length?current.map(r=>modelBadge(r.model)).join(' '):'No test running'}</p>${testProgressSegments(lane.rows)}</div>`}).join('');
+    $('#t-lanes').innerHTML=[...lanes.values()].map(lane=>{const current=lane.rows.filter(r=>r.status==='running');return `<div class="t-lane" data-device="${esc(lane.label)}"><b>${esc(lane.label)}</b> ${current.length?'<span class="t-spinner" aria-label="Running"></span>':''}<p>${current.length?current.map(r=>modelBadge(r.model)).join(' '):'No test running'}</p>${testProgressSegments(lane.rows)}</div>`}).join('');
     for(const row of rows){
       const key=testKey(row.device,row.model),meta={id:state.batch_id,started:Number.isFinite(state.started)?state.started*1000:null};
       if(row.result)mergeTestResult(key,row.result,meta);
@@ -2684,6 +2710,7 @@ DASHBOARD_UI_OVERRIDES = """
 #mt .c-worker,#mt .c-server,#mt .c-site{white-space:normal;overflow-wrap:anywhere}
 #nt .c-st,#ht .c-st{width:44px!important;max-width:44px;text-align:center}
 #nt .c-st .sub,#ht .c-st .sub{display:block!important;white-space:normal}
+#t-kpis{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}@media(max-width:600px){#t-table td[data-label="Result"]{width:100%!important;display:block!important}#t-table td[data-label] .t-where{grid-column:1/-1}}.t-where span{white-space:normal;overflow-wrap:anywhere}.t-where{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11.5px;color:var(--muted-foreground)}.t-where b{color:var(--foreground);font-weight:600}.t-where .warn,.t-where b.warn{color:var(--warning)}.t-where .t-err{flex-basis:100%;color:var(--destructive);overflow-wrap:anywhere}
 #nt .c-st{width:auto!important;max-width:220px!important;text-align:left}#nt .nstat{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}#nt .nact{font-size:12px;color:var(--muted-foreground);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}#nt .nact.warn{color:var(--warning)}#nt .nact.info{color:var(--blue)}#nt .nstat .cd{font-size:11px;white-space:nowrap}#nt th:nth-child(2){width:15%}
 .rt-viewport{flex:1;min-width:0}.rt-queue{max-width:220px}.rt-queue-list{max-height:240px;overflow:auto}.rt-queue-slot{flex:none}
 #mt{table-layout:auto!important}#mt td,#mt th{width:auto!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-worker{min-width:170px!important}#mt .c-model{min-width:232px!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-model .model-badge{white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important;max-width:none!important}#tab-models .tbl-wrap{max-width:100%;overflow-x:auto}
