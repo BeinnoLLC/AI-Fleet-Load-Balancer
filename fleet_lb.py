@@ -537,7 +537,9 @@ class HealthRegistry:
             if not self.routable(u):
                 continue
             if h.loaded_exact is None:
-                if model_key(v) in h.loaded:   # no exact view yet (fed without /api/ps names)
+                # No exact view yet (fed without /api/ps names): h.loaded holds model keys, so only a
+                # plain tag can be matched; a -ctxNk variant is never inferred from it.
+                if v == model_key(v) and v in h.loaded:
                     out.add(u)
             elif v in h.loaded_exact:
                 out.add(u)

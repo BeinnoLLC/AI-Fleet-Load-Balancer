@@ -464,10 +464,21 @@ class Site:
                 return m["size"] / 1e9
         return None
 
-    def pick(self, model: str | None, exclude=()):
-        """The WEAKEST free PC that can hold the model (smallest card whose VRAM fits size x 1.2 + 1.5 GB),
-        so the bigger cards stay free for bigger models. When no card is known to fit (size or VRAM not
-        reported), the largest card is taken, as before."""
+    @staticmethod
+    def _need_gb(gb: float, num_ctx: int | None) -> float:
+        """Weights + compute buffers + the fp16 KV cache of the window, as the hub's fit
+        (fleet_admission._ctx_base_mb + num_ctx x FLEET_SITE_KV_BYTES_PER_TOKEN)."""
+        try:
+            kv = max(1.0, float(os.environ.get("FLEET_SITE_KV_BYTES_PER_TOKEN", "131072")))
+            window = int(num_ctx) if num_ctx else max(512, int(float(os.environ.get("FLEET_SITE_NUM_CTX_MIN", "4096"))))
+        except (TypeError, ValueError):
+            kv, window = 131072.0, 4096
+        return (gb * 1.1 + 0.5) + window * kv / 1073741824
+
+    def pick(self, model: str | None, exclude=(), num_ctx: int | None = None):
+        """The WEAKEST free PC that can hold the model (smallest card whose VRAM fits the weights plus the
+        KV cache of num_ctx, the daemon floor when unknown), so the bigger cards stay free for bigger models.
+        When no card is known to fit (size or VRAM not reported), the largest card is taken, as before."""
         now, best = time.time(), None
         for n, p in self.pcs.items():
             if n in exclude or not self.online(p) or self.effective_yield(n, p) or (p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked") or p.get("open_until", 0) > now:
@@ -480,7 +491,7 @@ class Site:
             if p.get("inflight", 0) >= 1:      # parallel 1 per PC: never queue behind a running job on a customer PC
                 continue
             gb, vram = self._model_gb(p, model), p.get("vram_gb") or 0
-            fits = bool(gb and vram and vram >= gb * 1.2 + 1.5)
+            fits = bool(gb and vram and vram >= self._need_gb(gb, num_ctx))
             key = (p.get("inflight", 0), 0 if fits else 1, vram if fits else -vram, n)
             if best is None or key < best[0]:
                 best = (key, n)
@@ -507,13 +518,17 @@ class Site:
             return 200, {"content-type": "application/json"}, iter([json.dumps({"models": loaded}).encode()])
         if method == "GET" and pth in ("/", "/api/version"):
             return 200, {"content-type": "application/json"}, iter([b'{"version":"site-router"}'])
+        num_ctx = None
         try:
-            model = (json.loads(body or b"{}") or {}).get("model") if body else None
-        except ValueError:
+            doc = (json.loads(body or b"{}") or {}) if body else {}
+            model = doc.get("model")
+            opts = doc.get("options") if isinstance(doc.get("options"), dict) else {}
+            num_ctx = opts.get("num_ctx") if isinstance(opts.get("num_ctx"), int) and not isinstance(opts.get("num_ctx"), bool) else None
+        except (ValueError, AttributeError):
             model = None
         tried = set()
         for _ in range(2):
-            n = self.pick(model, tried)
+            n = self.pick(model, tried, num_ctx) if num_ctx else self.pick(model, tried)
             if not n:
                 break
             tried.add(n)

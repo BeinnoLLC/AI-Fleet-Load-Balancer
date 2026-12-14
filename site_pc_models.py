@@ -146,7 +146,8 @@ class PcModelBook:
             age = max(0.0, now - at)
             routing = routing_for(age)
             n = dict(node)
-            n.update(model_inventory_source="own_ollama", model_inventory_status="verified", model_inventory_at=at,
+            n.update(model_inventory_source="own_ollama",
+                     model_inventory_status="stale" if routing == "stale" else "verified", model_inventory_at=at,
                      model_inventory_age_s=round(age, 1), model_inventory=list(rows), models=list(rows),
                      routable_models=list(rows) if routing in ("verified", "stale_grace") else [],
                      model_inventory_routing=routing, model_inventory_error=None,
