@@ -2097,6 +2097,15 @@ def _build_app() -> FastAPI:
         data = await asyncio.to_thread(achievements.cached, db, window, name_of)
         return {**data, "source": "production events (read-only)" if staging else "events"}
 
+    # FLEET-BADGES-BEGIN: badges + leaderboard (badges.py). Events read-only; awards in their own SQLite file.
+    import badges as _fleet_badges
+    _fleet_badges.register(
+        app, lambda: DB_PATH if staging else events.db_path,
+        os.environ.get("FLEET_BADGES_DB") or ("/tmp/openjev-staging-badges.db" if staging else
+                                               os.path.join(os.path.dirname(os.path.abspath(__file__)), "fleet-state", "badges.db")),
+        live_name=_dash_name_of, hosts_file=FLEET_HOSTS_FILE, self_name=FLEET_SELF_NAME)
+    # FLEET-BADGES-END
+
     @app.get("/gpu/feed")
     async def gpu_feed(cats: str = "", hours: float = 24, limit: int = 150, q: str = ""):
         """Filtered operational events (yield/resume, failover, circuit, shed, error, lease[, request])."""
