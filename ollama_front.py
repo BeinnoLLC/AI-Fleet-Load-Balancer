@@ -2434,7 +2434,7 @@ def _build_app() -> FastAPI:
         model = re.sub(r"(?:-ctx\d+k)+$", "", model) or model
         num_ctx_hint = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else None
         if site_n and num_ctx_hint is None:
-            # Site controller: the window fitted to its best eligible PC (fleet_admission
+            # Site controller: the window the weakest eligible PC holds (fleet_admission
             # controller_members), not a forced 64k the 4/8 GB cards cannot hold. Served via
             # native /api/chat (a controller cannot store pinned variants).
             if path != "/v1/chat/completions":
@@ -2443,7 +2443,7 @@ def _build_app() -> FastAPI:
             if key not in _dyn_ctx_logged:
                 _dyn_ctx_logged.add(key)
                 events.log("routing", chosen_upstream=target, model=model,
-                           why=f"num_ctx {site_n} fitted to the best eligible site PC (floor "
+                           why=f"num_ctx {site_n} fitted to the floor every eligible site PC holds (min "
                                f"{fleet_admission.site_num_ctx_min()}, default {NUM_CTX_MIN})")
             return {"v1_native": site_n, "model": model}
         if num_ctx_hint is not None:

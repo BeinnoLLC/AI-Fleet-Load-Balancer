@@ -2,7 +2,7 @@
 
 02:55 production: a /v1 qwen3:1.7b request skipped every GTX 1650 ("2.4 GB free of 4 GB,
 needs 3.1 GB") and the front would have forwarded num_ctx 65536 anyway. Now the window is the
-largest in [FLEET_SITE_NUM_CTX_MIN, default] that the best eligible PC holds, and that same
+largest in [FLEET_SITE_NUM_CTX_MIN, default] that every fitting PC holds (the floor), and that same
 window is forwarded. Single hosts keep the old behaviour.
 """
 import asyncio
@@ -38,12 +38,15 @@ def test_1650s_take_a_light_model_at_the_floor_window():
     assert "needs 2.5 GB at num_ctx 4096" in skipped["medianet3"]            # even the floor does not fit
 
 
-def test_window_is_set_by_the_best_eligible_pc_and_every_eligible_pc_holds_it():
+def test_window_is_the_floor_every_fitting_pc_holds_so_a_free_3070_never_knocks_out_the_1650s():
     pcs = PCS_1650 + [pc(6, 8192, 7.5)]
     slots, eligible, skipped = fa.controller_members(pcs, M17, SIZE17, K, ctx=ADJ)
-    assert [g["name"] for g in eligible] == ["medianet6"]
-    assert eligible[0]["num_ctx"] == 32768                                   # 3070: 32k fits, 64k does not
-    assert "fits num_ctx 4096 but the window is 32768" in skipped["medianet1"]
+    assert [g["name"] for g in eligible] == ["medianet1", "medianet2", "medianet6"] and slots == 3
+    assert {g["num_ctx"] for g in eligible} == {4096}                        # the 1650s' floor, held by the 3070 too
+    assert eligible[0]["name"] == "medianet1"                                # weakest GPU first
+    assert list(skipped) == ["medianet3"] and "needs 2.5 GB at num_ctx 4096" in skipped["medianet3"]   # only a PC that cannot hold the floor
+    # without the small cards the 3070 alone sets the window
+    assert fa.controller_members([pc(6, 8192, 7.5)], M17, SIZE17, K, ctx=ADJ)[1][0]["num_ctx"] == 32768
 
 
 def test_window_never_exceeds_the_default_and_never_goes_below_the_floor():
@@ -111,7 +114,7 @@ def test_v1_request_to_the_site_is_forwarded_at_the_fitted_window(monkeypatch, t
     assert r.json()["object"] == "chat.completion"                         # still answered in OpenAI shape
     path, body = site.posts[-1]
     assert path == "/api/chat" and body["options"]["num_ctx"] == 4096         # never 65536 to a 4 GB card
-    assert any("fitted to the best eligible site PC" in (e[4] or "") for e in F.events(db, "routing"))
+    assert any("fitted to the floor every eligible site PC holds" in (e[4] or "") for e in F.events(db, "routing"))
 
 
 def test_single_host_v1_keeps_the_default_window(monkeypatch, tmp_path):

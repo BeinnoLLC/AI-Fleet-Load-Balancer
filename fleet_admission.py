@@ -224,8 +224,8 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
 
     ctx {"want", "min", "adjust"} is the request's context window. Without it a PC must fit the
     static estimate (size x 1.2 + 1.5 GB). With it the fit includes the KV cache: when "adjust"
-    is set the window is the largest in [min, want] that the best eligible PC can hold, every
-    eligible PC must hold that same window, and each eligible dict carries it as "num_ctx".
+    is set the window is the largest in [min, want] that EVERY fitting PC can hold (the floor, so the
+    weakest PC stays eligible), and each eligible dict carries it as "num_ctx".
     """
     want = model_key(model) if model else None
     slots, gpus, skipped = 0, [], {}
@@ -260,11 +260,10 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             skipped[name] = why
             continue
         fitted.append((m, name, card, source, win))
-    chosen = max((f[4] for f in fitted), default=None) if ctx else None
+    # The floor every candidate can hold: a PC is skipped only when _ctx_fits already found no
+    # window for it, so a free big card never knocks the small ones out (weakest GPU first).
+    chosen = min((f[4] for f in fitted), default=None) if ctx else None
     for m, name, card, source, win in fitted:
-        if chosen is not None and win < chosen:
-            skipped[name] = f"fits num_ctx {win} but the window is {chosen} (set by the best free PC)"
-            continue
         per = m.get("slots") if isinstance(m.get("slots"), int) and m.get("slots") > 0 else k["pc_slots"]
         slots += per
         gpus.append({"name": name, "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
