@@ -8,7 +8,7 @@
 //   tray     same, for a finished box flying into the Completed tray (.fb-ghost.fb-to-tray)
 //   shed     waits for a refused box in the queue (.fb.fb-shed), then frames
 //   page     full Live page (clipped at 4200 px)
-// FRAMES (default 8) and GAP (default 150 ms) tune the series; TIMEOUT_MS (default 60000) bounds the wait.
+// FRAMES (default 8), GAP (default 150 ms) and SCALE (default 0.6, JPEG) tune the series; TIMEOUT_MS (default 60000) bounds the wait.
 // Page script errors are printed so a broken render cannot pass silently.
 import { spawn } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
@@ -25,14 +25,15 @@ for (let i = 0; i < 60 && !target; i++) {
 }
 const ws = new WebSocket(target.webSocketDebuggerUrl);
 await new Promise(r => (ws.onopen = r));
-let id = 0; const waiting = new Map(); const errors = [];
+let id = 0; const waiting = new Map(); const errors = []; let screencast = null;
 ws.onmessage = m => { const d = JSON.parse(m.data); if (d.id && waiting.has(d.id)) { waiting.get(d.id)(d); waiting.delete(d.id); }
+  else if (d.method === 'Page.screencastFrame' && screencast) screencast(d.params);
   else if (d.method === 'Runtime.exceptionThrown') errors.push(d.params.exceptionDetails.exception?.description || d.params.exceptionDetails.text); };
 const send = (method, params = {}) => new Promise(r => { const n = ++id; waiting.set(n, r); ws.send(JSON.stringify({ id: n, method, params })); });
 const evalJs = async e => (await send('Runtime.evaluate', { expression: e, returnByValue: true })).result?.result?.value;
 await send('Page.enable'); await send('Runtime.enable');
 if (process.env.REDUCED === '1') await send('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-reduced-motion', value: 'reduce' }] });
-const H = mobile === '1' ? 900 : 1000;
+const H = +(process.env.HEIGHT || (mobile === '1' ? 900 : 1000));
 await send('Emulation.setDeviceMetricsOverride', { width: +width, height: H, deviceScaleFactor: mobile === '1' ? 2 : 1, mobile: mobile === '1' });
 await send('Page.navigate', { url });
 await sleep(3000);
@@ -46,9 +47,9 @@ if (mode === 'cards') {
   await sleep(4000);
   const pick = {
     home: "[...document.querySelectorAll('#fl-grid>.fl-card')].find(e=>!e.classList.contains('fl-idle'))||document.querySelector('#fl-grid>.fl-card')",
-    'home-idle': "document.querySelector('#fl-grid>.fl-card.fl-idle')",
+    'home-idle': "document.querySelector('#fl-idle>.fl-card')",
     pc: "[...document.querySelectorAll('#fl-pcs>.fl-card')].find(e=>!e.classList.contains('fl-idle'))||document.querySelector('#fl-pcs>.fl-card')",
-    'pc-idle': "document.querySelector('#fl-pcs>.fl-card.fl-idle')",
+    'pc-idle': "document.querySelector('#fl-pcidle>.fl-card')",
   };
   for (const [k, sel] of Object.entries(pick)) { const r = await rectOf(sel); if (r) await shot(prefix + '-' + k + '.png', r); else console.log('no element for', k); }
   const h = await evalJs('document.documentElement.scrollHeight');
@@ -63,14 +64,26 @@ if (mode === 'cards') {
   // Keep the queue and the first cards (or the tray) in the viewport; ghosts are position:fixed, so frames are viewport shots.
   await evalJs(mode === 'tray' ? "(()=>{const t=document.querySelector('#fl-tray');if(t)scrollTo(0,Math.max(0,t.getBoundingClientRect().top+scrollY-" + Math.round(H * 0.6) + "))})()"
     : "(()=>{const q=document.querySelector('#fl-queue');if(q)scrollTo(0,q.getBoundingClientRect().top+scrollY-84)})()");
+  // Screencast streams compositor frames with wall-clock timestamps; it runs from before the event, and the series
+  // takes the frame nearest each GAP step from the moment the event appeared (true spacing, whatever a capture costs).
+  const got = [];
+  screencast = f => { got.push(f); send('Page.screencastFrameAck', { sessionId: f.sessionId }); };
+  await send('Page.startScreencast', { format: 'jpeg', quality: 80, maxWidth: Math.round(+width * +(process.env.SCALE || 0.75)), everyNthFrame: 1 });
   const t0 = Date.now(); let found = false;
   while (Date.now() - t0 < TIMEOUT) { if (await evalJs('!!document.querySelector(' + JSON.stringify(sel) + ')')) { found = true; break; } await sleep(30); }
   if (!found) console.log('no', mode, 'event within', TIMEOUT, 'ms');
+  const tEvent = Date.now() / 1000 - 0.04;
+  await sleep(FRAMES * GAP + 400);
+  await send('Page.stopScreencast');
+  const t0s = tEvent;
   for (let i = 0; i < FRAMES; i++) {
-    const t = Date.now(); const r = await send('Page.captureScreenshot', { format: 'png' });
-    const f = prefix + '-' + String(i + 1).padStart(2, '0') + '.png'; writeFileSync(f, Buffer.from(r.result.data, 'base64')); console.log('saved', f, '+' + (t - t0) + 'ms');
-    await sleep(Math.max(0, GAP - (Date.now() - t)));
+    const want = t0s + i * GAP / 1000;
+    const f = got.reduce((a, b) => Math.abs(b.metadata.timestamp - want) < Math.abs(a.metadata.timestamp - want) ? b : a);
+    const file = prefix + '-' + String(i + 1).padStart(2, '0') + '.jpg';
+    writeFileSync(file, Buffer.from(f.data, 'base64'));
+    console.log('saved', file, '+' + Math.round((f.metadata.timestamp - t0s) * 1000) + 'ms');
   }
+  console.log('screencast frames received:', got.length);
 }
 console.log('page errors:', errors.length ? errors.join(' | ') : 'none');
 ws.close(); chrome.kill();
