@@ -41,6 +41,8 @@ from fleet_lb import model_key
 from gpu_monitor import usable_models
 
 
+SOFT_EXCLUSIONS = ("circuit", "failing this model recently", "cooling down after an upstream error")
+
 def _num(name: str, default: float) -> float:
     try:
         return float(os.environ.get(name, default))
@@ -237,7 +239,10 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         if url in excluded:
             # Only a circuit reason can become a trial; e.g. "already failed this
             # request" stays excluded whatever the circuit says.
-            if str(excluded[url]).startswith("circuit"):
+            # Soft health reasons (circuit, recent per-model failures, upstream
+            # cool-down) are trial-eligible: never waited on while another capable
+            # host exists, but tried rather than refusing outright.
+            if str(excluded[url]).startswith(SOFT_EXCLUSIONS):
                 circuit_block = excluded[url]
         elif r.get("circuit") not in (None, "closed"):
             circuit_block = f"circuit {r['circuit']}"
