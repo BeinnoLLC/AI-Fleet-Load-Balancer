@@ -3252,18 +3252,23 @@ def _build_app() -> FastAPI:
                 resp, raw = await _buffer_peer_error(resp)
                 buffered = True
                 text = raw[:4096].decode("utf-8", "replace")
-                if fleet_admission.is_site_refusal(status, text):
+                refused_model = fleet_admission.is_site_refusal(status, text)
+                if refused_model or fleet_admission.is_site_yield(status, text):
                     gpu.end_request(queue_target, slot_token)
                     emit_route('error')  # this attempt is over; the re-pick is a new route row
                     ttl = fleet_admission.knobs()["site_refusal_ttl_s"]
-                    gpu.note_site_refusal(queue_target, model, ttl)
+                    if refused_model:
+                        gpu.note_site_refusal(queue_target, model, ttl)
                     site_name = next((h.get("name") for h in gpu.snapshot()
                                       if (h.get("url") or "").rstrip("/") == str(queue_target).rstrip("/")), queue_target)
                     detail = " ".join(text.split())[:160]
+                    what = (f"site refused this model: {site_name} answered {status} ({detail}); {model} treated as "
+                            f"unavailable there for {ttl:.0f}s, other models stay routable, host health unchanged; re-picking"
+                            if refused_model else
+                            f"site yielded: {site_name} answered {status} ({detail}); nothing remembered about {model}, "
+                            f"host health unchanged; re-picking")
                     events.log("routing", chosen_upstream=queue_target, model=model, status=status,
-                               client=request.client.host if request.client else None,
-                               why=(f"site refused this model: {site_name} answered {status} ({detail}); {model} treated as "
-                                    f"unavailable there for {ttl:.0f}s, other models stay routable, host health unchanged; re-picking"))
+                               client=request.client.host if request.client else None, why=what)
                     request.state.site_refused_url = queue_target
                     return JSONResponse({"error": f"site {site_name} has no PC for {model} right now ({detail})"},
                                         status_code=status, headers={"Retry-After": "3"})

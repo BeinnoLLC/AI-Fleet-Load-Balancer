@@ -55,14 +55,21 @@ from gpu_monitor import usable_models
 SOFT_EXCLUSIONS = ("circuit", "failing this model recently", "cooling down after an upstream error")
 
 # A site controller (fleet_site.py) answers 503 "no PC available for this request" when none of
-# its PCs can take THIS model right now; "no PC is locked and free" is its whole-site yield
-# wording. Both are capacity answers about the request, never a sick host.
-SITE_REFUSAL = re.compile(r"no pc (?:is )?available|no pc is locked and free", re.I)
+# its PCs can take THIS model right now: a per-model capacity answer, never a sick host. Its
+# whole-site yield wording "no PC is locked and free" is a yield, not a refusal: the request is
+# re-picked elsewhere, but nothing is remembered about the model.
+SITE_REFUSAL = re.compile(r"no pc (?:is )?available", re.I)
+SITE_YIELD = re.compile(r"no pc is locked and free", re.I)
 
 
 def is_site_refusal(status, text) -> bool:
-    """True when a site controller declined the request for capacity rather than failing it."""
+    """True when a site controller declined this model for capacity rather than failing it."""
     return status in (429, 503) and bool(SITE_REFUSAL.search(text or ""))
+
+
+def is_site_yield(status, text) -> bool:
+    """True when a site controller answered with its whole-site yield wording (every PC locked or busy)."""
+    return status in (429, 503) and bool(SITE_YIELD.search(text or "")) and not is_site_refusal(status, text)
 
 
 def _num(name: str, default: float) -> float:
@@ -81,7 +88,7 @@ def knobs() -> dict:
         "default_hold_s": _num("FLEET_DEFAULT_HOLD_S", 30.0),
         "pc_slots": max(1, int(_num("FLEET_MEDIANET_PC_SLOTS", 1))),
         "accept_legacy": os.environ.get("FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY", "1") != "0",
-        "site_refusal_ttl_s": max(0.0, _num("FLEET_SITE_MODEL_REFUSAL_TTL_S", 300.0)),
+        "site_refusal_ttl_s": max(0.0, _num("FLEET_SITE_MODEL_REFUSAL_TTL_S", 10.0)),
         "site_kv_bytes": max(1.0, _num("FLEET_SITE_KV_BYTES_PER_TOKEN", 131072.0)),
         "site_rank": "weakest" if os.environ.get("FLEET_SITE_RANK", "bottom").strip().lower() == "weakest" else "bottom",
         "light_reserved_after_s": max(0.0, _num("FLEET_LIGHT_RESERVED_AFTER_S", 15.0)),
