@@ -883,10 +883,10 @@ class FleetMonitor:
                 # One rule for both schedulers: fleet_admission.controller_members checks
                 # online, approval, yield, lease, Ollama, inventory routing (verified /
                 # stale_grace / honest legacy controller list) and free VRAM per PC.
-                from fleet_admission import controller_members, knobs as _fa_knobs
+                from fleet_admission import REQUEST_CTX, controller_members, knobs as _fa_knobs
                 size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
                 slots, eligible, _skipped = controller_members(members, model, size, _fa_knobs(),
-                                                               aggregate=h.get("models"))
+                                                               aggregate=h.get("models"), ctx=REQUEST_CTX.get())
                 row.update(controller=True, cafe=True, slots=slots, has_model=bool(eligible))
                 if self.site_refused(url, model):
                     row.update(has_model=False, site_refused=True)

@@ -411,6 +411,34 @@ def _is_site(gpu, url) -> bool:
     return False
 
 
+def _site_ctx(path: str, body) -> dict | None:
+    """Context window for a per-PC fit on a site controller, mirroring what _num_ctx_variant sends.
+
+    /v1 without num_ctx: adjustable, between FLEET_SITE_NUM_CTX_MIN and the normal default
+    (NUM_CTX_MIN, capped by NUM_CTX_MAX); the front injects the fitted window. A caller's
+    num_ctx (and the native routes, which are never injected) is fixed: native without
+    num_ctx is fitted at the floor, the daemon's own default window.
+    """
+    if path not in ("/api/chat", "/api/generate", "/v1/chat/completions", "/v1/completions") or not isinstance(body, dict):
+        return None
+    lo = fleet_admission.site_num_ctx_min()
+    opts = body.get("options") if isinstance(body.get("options"), dict) else {}
+    raw = opts.get("num_ctx")
+    raw = raw if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0 else None
+    v1 = path.startswith("/v1/")
+    if raw is None:
+        if v1:
+            want = min(NUM_CTX_MIN, NUM_CTX_MAX) if NUM_CTX_MAX else NUM_CTX_MIN
+            return {"want": max(lo, want), "min": lo, "adjust": True}
+        return {"want": lo, "min": lo, "adjust": False}
+    if v1 and raw > 4096:
+        n = min(1 << (raw - 1).bit_length(), 262144)
+        if NUM_CTX_MAX and n > NUM_CTX_MAX:
+            n = NUM_CTX_MAX
+        return {"want": n, "min": n, "adjust": False}
+    return {"want": raw, "min": raw, "adjust": False}
+
+
 def _hosts_with_model(model, hosts) -> list[dict]:
     """Filter hosts that have the requested model in their index.
     
@@ -693,6 +721,7 @@ def _build_app() -> FastAPI:
         size = (gpu.model_sizes.get(model) or gpu.model_sizes.get(f"{model}:latest")) if (gpu and model) else None
         tier = device_select.infer_tier(model, size, hint)
         failed = {u.rstrip("/") for u in _EXCLUDE_URLS.get()}  # captured now: dispatch runs outside this request
+        ctx = fleet_admission.REQUEST_CTX.get()
         k = fleet_admission.knobs()
         box.update(tier=tier, size_gb=size)
         norm = lambda u: (u or "").rstrip("/")
@@ -758,7 +787,7 @@ def _build_app() -> FastAPI:
                 remaining_s=deadline - time.monotonic(), hermes=hermes, primary_cap=primary_cap,
                 depth={u: queue.depth(u) for u in urls} if queue is not None else {},
                 hold={u: gpu.hold_estimate(u, k["default_hold_s"]) for u in urls},
-                oldest={u: gpu.oldest_booking_age(u) for u in urls}, k=k)
+                oldest={u: gpu.oldest_booking_age(u) for u in urls}, k=k, ctx=ctx)
             if primary and prim is None:
                 # A pick with no snapshot row at all (e.g. this host's raw Ollama when it is
                 # not in fleet_hosts.json) is a distinct host: allowed last, never first.
@@ -2244,7 +2273,7 @@ def _build_app() -> FastAPI:
                    why=f"num_ctx {n} variant create failed ({detail}); serving default window")
         return False
 
-    async def _num_ctx_variant(path: str, body_json: dict, target: str) -> str | dict | None:
+    async def _num_ctx_variant(path: str, body_json: dict, target: str, site_n: int | None = None) -> str | dict | None:
         """Returns str (variant model name, /v1), dict (body patch, native) or None.
 
         Second dict form is {"v1_native": n, "model": base} — an instruction to
@@ -2272,6 +2301,19 @@ def _build_app() -> FastAPI:
         # "model-ctx128k" / "model-ctx64k-ctx64k" -> base name: the window is re-derived below.
         model = re.sub(r"(?:-ctx\d+k)+$", "", model) or model
         num_ctx_hint = raw_n if isinstance(raw_n, int) and not isinstance(raw_n, bool) else None
+        if site_n and num_ctx_hint is None:
+            # Site controller: the window fitted to its best eligible PC (fleet_admission
+            # controller_members), not a forced 64k the 4/8 GB cards cannot hold. Served via
+            # native /api/chat (a controller cannot store pinned variants).
+            if path != "/v1/chat/completions":
+                return None
+            key = (target, model, site_n, "site")
+            if key not in _dyn_ctx_logged:
+                _dyn_ctx_logged.add(key)
+                events.log("routing", chosen_upstream=target, model=model,
+                           why=f"num_ctx {site_n} fitted to the best eligible site PC (floor "
+                               f"{fleet_admission.site_num_ctx_min()}, default {NUM_CTX_MIN})")
+            return {"v1_native": site_n, "model": model}
         if num_ctx_hint is not None:
             n = min(1 << (num_ctx_hint - 1).bit_length(), 262144) if num_ctx_hint > 0 else 0
             if NUM_CTX_MAX and n > NUM_CTX_MAX:
@@ -2597,6 +2639,7 @@ def _build_app() -> FastAPI:
                 pass
         if not isinstance(model, str):
             model = None
+        fleet_admission.REQUEST_CTX.set(_site_ctx(path, with_suppress) if routed else None)
         hint = {}
         hermes_req = False
         if routed and isinstance(with_suppress, dict):
@@ -2739,11 +2782,30 @@ def _build_app() -> FastAPI:
                 "x-route-reason": str(reason or "selected").split(';', 1)[0][:120],
             }
         route_headers = _route_headers_for(target, route_reason)
+        site_plan: dict = {}
+
+        def _site_window(target):
+            """num_ctx a site controller target is served at: the planner's per-PC fit, else a fresh one."""
+            ctx = fleet_admission.REQUEST_CTX.get()
+            if gpu is None or target == UPSTREAM or not ctx or not ctx.get("adjust") or not _is_site(gpu, target):
+                return None
+            p = site_plan.get("plan")
+            row = next((r for u, r in (getattr(p, "report", None) or {}).items()
+                        if str(u).rstrip("/") == str(target).rstrip("/")), None)
+            if row and row.get("num_ctx"):
+                return row["num_ctx"]
+            h = next((h for h in gpu.snapshot() if (h.get("url") or "").rstrip("/") == str(target).rstrip("/")), {})
+            members = (gpu.state.get(h.get("name")) or {}).get("members")
+            size = (gpu.model_sizes.get(model) or gpu.model_sizes.get(f"{model}:latest")) if model else None
+            _s, pcs, _sk = fleet_admission.controller_members(members, model, size, fleet_admission.knobs(),
+                                                              aggregate=h.get("models"), ctx=ctx)
+            return pcs[0].get("num_ctx") if pcs else None
+
         async def _shape_for(target, body, with_suppress):
             """Per-target body (num_ctx variant / native /api/chat). Re-run when admission re-picks the host."""
             v1_native = None
             if routed and with_suppress and not pinned:
-                patch = await _num_ctx_variant(path, with_suppress, target)
+                patch = await _num_ctx_variant(path, with_suppress, target, site_n=_site_window(target))
                 v1_native = None
                 if isinstance(patch, str):
                     body = json.dumps({**with_suppress, "model": patch}).encode()
@@ -2955,6 +3017,7 @@ def _build_app() -> FastAPI:
                     if granted_url != first_choice:
                         route_reason = f"re-picked {granted_url} after {time.monotonic() - t0:.1f}s (first choice {first_choice} busy)"
                     route_headers = _route_headers_for(target, route_reason)
+                    site_plan["plan"] = admit_box.get("plan")
                     body, with_suppress, v1_native = await _shape_for(target, _orig_body, _orig_ws)
                     upstream_path = "/api/chat" if v1_native is not None else path
                     url = f"{target}{upstream_path}"

@@ -32,6 +32,7 @@ Policy (unchanged from the scheduler, applied to the fallbacks):
 """
 from __future__ import annotations
 
+import contextvars
 import os
 import re
 from dataclasses import dataclass, field
@@ -72,7 +73,58 @@ def knobs() -> dict:
         "pc_slots": max(1, int(_num("FLEET_MEDIANET_PC_SLOTS", 1))),
         "accept_legacy": os.environ.get("FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY", "1") != "0",
         "site_refusal_ttl_s": max(0.0, _num("FLEET_SITE_MODEL_REFUSAL_TTL_S", 300.0)),
+        "site_kv_bytes": max(1.0, _num("FLEET_SITE_KV_BYTES_PER_TOKEN", 131072.0)),
     }
+
+
+# The request's context window for per-PC fits, set by the front for each routed request:
+# {"want": n, "min": floor, "adjust": bool} or None (static fit). Read by both schedulers.
+REQUEST_CTX: contextvars.ContextVar = contextvars.ContextVar("fleet_request_ctx", default=None)
+
+
+def site_num_ctx_min() -> int:
+    return max(512, int(_num("FLEET_SITE_NUM_CTX_MIN", 4096)))
+
+
+def _ctx_base_mb(size_gb) -> float:
+    """Weights plus compute buffers for a PC fit at an explicit window (the KV cache is added per token)."""
+    return ((size_gb or 0.0) * 1.1 + 0.5) * 1024
+
+
+def _ctx_window(g: dict, size_gb, resident: bool, kv: float, lo: int, hi: int):
+    """Largest window in [lo, hi] (a power of two below hi) whose fp16 KV cache fits this card, or None."""
+    total = g.get("memory_total_mb") or 0
+    used = g.get("memory_used_mb") if isinstance(g.get("memory_used_mb"), (int, float)) else 0
+    room = (total if resident else total - used) - _ctx_base_mb(size_gb)
+    n = int(room * 1048576 // kv) if room > 0 else 0
+    if n >= hi:
+        return hi
+    if n < lo:
+        return None
+    return max(lo, 1 << (n.bit_length() - 1))
+
+
+def _ctx_fits(gpus: list, size_gb, hot_c: float, resident: bool, kv: float, lo: int, hi: int):
+    """(best window, card, reason) for one PC when the request carries an explicit num_ctx range."""
+    cards = sorted([g for g in gpus or [] if isinstance(g, dict)], key=lambda g: g.get("memory_total_mb") or 0, reverse=True)
+    if not cards:
+        return None, None, "no GPU reported"
+    best, card, why = None, None, "hot"
+    for g in cards:
+        if isinstance(g.get("temperature_c"), (int, float)) and g["temperature_c"] >= hot_c:
+            continue
+        if not size_gb:
+            w = lo  # unknown size: the safe floor, never a guessed big window
+        else:
+            w = _ctx_window(g, size_gb, resident, kv, lo, hi)
+        if w is not None and (best is None or w > best):
+            best, card = w, g
+        elif w is None and best is None:
+            total = g.get("memory_total_mb") or 0
+            used = g.get("memory_used_mb") if isinstance(g.get("memory_used_mb"), (int, float)) else 0
+            need = _ctx_base_mb(size_gb) + lo * kv / 1048576
+            why = f"{(total - used) / 1024:.1f} GB free of {total / 1024:.0f} GB, needs {need / 1024:.1f} GB at num_ctx {lo}"
+    return best, card, (None if best is not None else why)
 
 
 def _fits(gpus: list, size_gb: Optional[float], hot_c: float, resident: bool = False):
@@ -135,10 +187,18 @@ def member_inventory(m: dict, aggregate=None, accept_legacy: bool = True):
     return None, "none", "no model list from controller or agent"
 
 
-def controller_members(members: list, model: Optional[str], size_gb: Optional[float], k: dict, aggregate=None):
-    """Medianet PCs behind one controller: (slots usable now, eligible PC dicts, {pc: reason})."""
+def controller_members(members: list, model: Optional[str], size_gb: Optional[float], k: dict, aggregate=None,
+                       ctx: Optional[dict] = None):
+    """Medianet PCs behind one controller: (slots usable now, eligible PC dicts, {pc: reason}).
+
+    ctx {"want", "min", "adjust"} is the request's context window. Without it a PC must fit the
+    static estimate (size x 1.2 + 1.5 GB). With it the fit includes the KV cache: when "adjust"
+    is set the window is the largest in [min, want] that the best eligible PC can hold, every
+    eligible PC must hold that same window, and each eligible dict carries it as "num_ctx".
+    """
     want = model_key(model) if model else None
     slots, gpus, skipped = 0, [], {}
+    fitted = []
     for m in members or []:
         if not isinstance(m, dict):
             continue
@@ -156,16 +216,28 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = "Ollama not ready"
         elif why is None and want and want not in _names(rows):
             why = "model not on its inventory"
-        card = None
-        if why is None:
-            card, why = _fits(m.get("gpus"), size_gb, k["hot_c"], resident=bool(want and want in _names(m.get("loaded"))))
+        card, win = None, None
+        resident = bool(want and want in _names(m.get("loaded")))
+        if why is None and ctx:
+            lo = int(ctx["min"]) if ctx.get("adjust") else int(ctx["want"])
+            win, card, why = _ctx_fits(m.get("gpus"), size_gb, k["hot_c"], resident, k.get("site_kv_bytes", 131072.0),
+                                       lo, max(lo, int(ctx["want"])))
+        elif why is None:
+            card, why = _fits(m.get("gpus"), size_gb, k["hot_c"], resident=resident)
         if why:
             skipped[name] = why
+            continue
+        fitted.append((m, name, card, source, win))
+    chosen = max((f[4] for f in fitted), default=None) if ctx else None
+    for m, name, card, source, win in fitted:
+        if chosen is not None and win < chosen:
+            skipped[name] = f"fits num_ctx {win} but the window is {chosen} (set by the best free PC)"
             continue
         per = m.get("slots") if isinstance(m.get("slots"), int) and m.get("slots") > 0 else k["pc_slots"]
         slots += per
         gpus.append({"name": name, "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
-                     "temp": card.get("temperature_c"), "routing": source})
+                     "temp": card.get("temperature_c"), "routing": source,
+                     **({"num_ctx": chosen} if chosen is not None else {})})
     return slots, gpus, skipped
 
 
@@ -207,12 +279,15 @@ _LABEL = {"verified": "", "stale_grace": " (stale inventory)", "controller_legac
 def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str, size_gb: Optional[float],
          counts: dict, loaded: set, excluded: dict, remaining_s: float, hermes: bool,
          primary_cap: Optional[int] = None, depth: Optional[dict] = None,
-         hold: Optional[dict] = None, oldest: Optional[dict] = None, k: Optional[dict] = None) -> Plan:
+         hold: Optional[dict] = None, oldest: Optional[dict] = None, k: Optional[dict] = None,
+         ctx: Optional[dict] = None) -> Plan:
     """Which hosts may take this request right now. rows: snapshot rows + registry fields + 'cap'.
 
     primary (the scheduler's pick) is preferred only while it is itself eligible;
     an offline, hot, circuit-open, excluded or too-small primary is never waited on.
     primary=None plans without a preference (used when the scheduler found nothing free).
+    ctx: the request's context window for per-PC fits (controller_members); a controller's
+    report row carries the window it would be served at as "num_ctx".
     """
     k = k or knobs()
     depth, hold, oldest = depth or {}, hold or {}, oldest or {}
@@ -221,7 +296,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
     for r in rows:
         if isinstance(r.get("members"), list):
             # A Medianet controller is one queue key whose capacity is its free-capable PCs.
-            slots, gpus, skipped = controller_members(r["members"], model, size_gb, k, aggregate=r.get("models"))
+            slots, gpus, skipped = controller_members(r["members"], model, size_gb, k, aggregate=r.get("models"), ctx=ctx)
             members_of[r["url"]] = (slots, gpus, skipped)
             r["cap"] = slots
             ranks = sorted(device_select.power_rank(g) for g in gpus)
@@ -292,6 +367,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         if url in members_of:
             row["pcs"] = {"eligible": [g["name"] + _LABEL.get(g["routing"], "") for g in members_of[url][1]],
                           "skipped": members_of[url][2]}
+            if members_of[url][1] and "num_ctx" in members_of[url][1][0]:
+                row["num_ctx"] = members_of[url][1][0]["num_ctx"]
         out.report[url] = row
         if why is None:
             eligible.append(row)
