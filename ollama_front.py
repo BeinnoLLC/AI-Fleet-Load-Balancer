@@ -411,6 +411,15 @@ def _is_site(gpu, url) -> bool:
     return False
 
 
+def _remote_keep_alive():
+    """keep_alive added to requests routed to a remote host that carry none (FLEET_REMOTE_KEEP_ALIVE,
+    default "30m"; empty/"off" disables). Digits mean seconds, as Ollama reads a JSON number."""
+    v = os.environ.get("FLEET_REMOTE_KEEP_ALIVE", "30m").strip()
+    if not v or v.lower() in ("off", "none"):
+        return None
+    return int(v) if re.fullmatch(r"-?\d+", v) else v
+
+
 def _site_ctx(path: str, body) -> dict | None:
     """Context window for a per-PC fit on a site controller, mirroring what _num_ctx_variant sends.
 
@@ -2804,6 +2813,14 @@ def _build_app() -> FastAPI:
         async def _shape_for(target, body, with_suppress):
             """Per-target body (num_ctx variant / native /api/chat). Re-run when admission re-picks the host."""
             v1_native = None
+            if (routed and isinstance(with_suppress, dict) and with_suppress and not pinned and target != UPSTREAM
+                    and "keep_alive" not in with_suppress):
+                # A remote host unloads after Ollama's 5 min default; a cold 22 GB glm load took 16 s and
+                # tripped client timeouts. Never overrides a caller's keep_alive (0 = unload stays 0).
+                ka = _remote_keep_alive()
+                if ka is not None:
+                    with_suppress = {**with_suppress, "keep_alive": ka}
+                    body = json.dumps(with_suppress).encode()
             if routed and with_suppress and not pinned:
                 patch = await _num_ctx_variant(path, with_suppress, target, site_n=_site_window(target))
                 v1_native = None
