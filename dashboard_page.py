@@ -933,7 +933,7 @@ const $=s=>document.querySelector(s);
 const esc=s=>String(s==null?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const MODEL_BADGE_HUES={"qwen3:0.6b":199,"gemma3:1b":38,"qwen3:1.7b":172,"llama3.2:3b":262,"glm-4.7-flash":346,"qwen3.5:9b":152,"qwen2.5:7b":24};
 function modelHue(name){const n=String(name).replace(/:latest$/,'').replace(/-ctx64k$/,'').replace(/:latest$/,'');let h=0;for(const c of n)h=(Math.imul(h,31)+c.codePointAt(0))>>>0;return MODEL_BADGE_HUES[n]??[199,38,172,262,346,152,24,210,300,95][h%10]}
-function modelBadge(name,o){o=o||{};return `<span class="model-badge bk bk-m ${o.size||'sm'}${o.cls?' '+o.cls:''}" data-model="${esc(name)}" style="--h:${modelHue(name)}"${o.title?` title="${esc(o.title)}"`:''}><span class="bk-n${o.wrap?' wrap':''}">${esc(name)}</span></span>`}
+function modelBadge(name,o){o=o||{};return `<span class="model-badge bk bk-m ${o.size||'sm'}${o.cls?' '+o.cls:''}" data-model="${esc(name)}"${/\bbk-[garx]\b/.test(o.cls||'')?'':` style="--h:${modelHue(name)}"`}${o.title?` title="${esc(o.title)}"`:''}><span class="bk-n${o.wrap?' wrap':''}">${esc(name)}</span></span>`}
 /* Task brick: model + time on the front face; everything else goes in the hover card. */
 function taskBrick(o){
   const t=o.since!=null?'<span class="bk-t" data-el="'+Number(o.since).toFixed(1)+'"></span>':(o.time?'<span class="bk-t">'+esc(o.time)+'</span>':'');
