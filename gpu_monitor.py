@@ -525,6 +525,7 @@ class FleetMonitor:
                                     **{k: data.get(k) for k in ("cpu_pct", "ram_used_mb", "ram_total_mb", "num_parallel")},
                                     "yielded": bool(data.get("yielded")), "yield_until": data.get("yield_until"),
                                     "yield_reason": data.get("yield_reason"),
+                                    "presence": data.get("presence"),
                                     "active_user": bool(data.get("active_user"))}
                 for m in (peer_models or []):
                     try:
@@ -651,6 +652,7 @@ class FleetMonitor:
                 "yielded": bool(entry.get("yielded")) and (entry.get("yield_until") or 0) > time.time(),
                 "yield_until": entry.get("yield_until"),
                 "yield_reason": entry.get("yield_reason"),
+                "presence": entry.get("presence"),  # which signal (local / remote / synthetic) and how old
             })
         return out
 

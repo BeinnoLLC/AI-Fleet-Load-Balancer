@@ -73,6 +73,15 @@ DEFAULTS = {
     "enabled": True, "minutes": 15, "util_pct": 15, "vram_mb": 1500,
     "sustain_s": 30, "idle_s": 300, "strong_util_pct": 50,
     "session_yield": True, "session_sustain_s": 10,
+    # Input provenance (Linux, 2026-12-14). Mutter's idle clock is reset by ANY input: a key at the desk, a
+    # remote-desktop client (the user's RDP window on another machine forwards every pointer pass), and
+    # automation (ydotool / uinput). Physical devices are read from /dev/input (needs the "input" group):
+    #  * local physical input counts for idle_s;
+    #  * remote-desktop input counts only as a sustained burst: >= remote_min_events separate inputs within
+    #    remote_idle_s, ignoring the first remote_connect_grace_s after a client connects (handshake/sync);
+    #    a connected but idle client is not present;
+    #  * synthetic input (virtual uinput devices, or non-physical input with no remote client) never counts.
+    "evdev": True, "remote_idle_s": 120, "remote_min_events": 2, "remote_connect_grace_s": 10,
     "cpu_cores": 0.6,          # interactive apps burning >= this many cores (sum) = user signal
     "per_gpu_placement": False,  # True only if the backend can pin a request to one GPU
     "watch_signals": True,       # idle inhibitors / audio playing / NVDEC-NVENC, together with an unlocked active session
@@ -151,6 +160,9 @@ class Verdict:
     kind: str = ""          # "session" | "gpu" | "cpu" | "forced" | ""
     gpus: dict = field(default_factory=dict)   # gpu index -> reason (GPUs the user is on)
     signals: list = field(default_factory=list)  # every signal that fired (for the log line)
+    input_ts: float | None = None   # epoch of the last REAL input (session kind): the yield tail runs from it
+    presence: dict = field(default_factory=dict)  # {signal, detail, input_ts}: evidence for the dashboard
+    tail: str = ""          # supporting signals appended to the live reason
 
 
 def _run(args, timeout=6) -> str:
@@ -375,9 +387,213 @@ def remote_clients() -> list:
     return sorted(set(out))
 
 
-def session_activity(idle_s: int = 300) -> dict:
+_EVDEV_SKIP = ("power button", "sleep button", "lid switch", "video bus", "hotkeys", "wmi", "gpio-keys",
+               "intel hid", "hda ", "sof-hda", "pc speaker", "hdmi", "headphone", "mic", "accelerometer")
+
+
+def _input_devices(text: str) -> list:
+    """[(event node, name, "physical" | "virtual")] for keyboards / pointers / joysticks in /proc/bus/input/devices."""
+    import re
+    out = []
+    for blk in (text or "").strip().split("\n\n"):
+        n = re.search(r'N: Name="([^"]*)"', blk)
+        h = re.search(r"H: Handlers=([^\n]*)", blk)
+        sysfs = re.search(r"S: Sysfs=(\S+)", blk)
+        if not (n and h):
+            continue
+        handlers = h.group(1).split()
+        ev = next((x for x in handlers if x.startswith("event")), None)
+        if not ev or not any(x.startswith(("kbd", "mouse", "js")) for x in handlers):
+            continue
+        name = n.group(1)
+        if any(k in name.lower() for k in _EVDEV_SKIP):
+            continue
+        virtual = bool(sysfs and sysfs.group(1).startswith("/devices/virtual"))
+        out.append((ev, name, "virtual" if virtual else "physical"))
+    return out
+
+
+class InputWatch:
+    """Last input time per class from /dev/input: "physical" (USB/i2c/PS2 keyboards, mice, touchpads) and
+    "virtual" (uinput devices such as ydotoold). Remote-desktop input injected by the compositor (GNOME Remote
+    Desktop) appears in neither, so Mutter's idle clock moving without a /dev/input event means remote or
+    automated input. Runs one daemon thread; only event timestamps are kept, never key codes."""
+
+    def __init__(self, devices_file: str = "/proc/bus/input/devices", rescan_s: float = 30.0):
+        self.devices_file, self.rescan_s = devices_file, rescan_s
+        self.last = {"physical": 0.0, "virtual": 0.0}
+        self.last_name = {"physical": "", "virtual": ""}
+        self.fds: dict = {}
+        self.ok = False
+        self._thread = None
+
+    def _scan(self):
+        try:
+            with open(self.devices_file) as f:
+                text = f.read()
+        except OSError:
+            return
+        want = {ev: (name, cls) for ev, name, cls in _input_devices(text)}
+        have = {v[0]: fd for fd, v in self.fds.items()}
+        for ev, fd in list(have.items()):
+            if ev not in want:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                self.fds.pop(fd, None)
+        for ev, (name, cls) in want.items():
+            if ev in have:
+                continue
+            try:
+                fd = os.open("/dev/input/" + ev, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue
+            self.fds[fd] = (ev, name, cls)
+        self.ok = any(v[2] == "physical" for v in self.fds.values())
+
+    def start(self) -> bool:
+        if self._thread is not None:
+            return self.ok
+        self._scan()
+        if not self.fds:
+            self._thread = False
+            return False
+        import threading
+        self._thread = threading.Thread(target=self._loop, name="input-watch", daemon=True)
+        self._thread.start()
+        return self.ok
+
+    def _loop(self):
+        import select
+        import struct
+        size = struct.calcsize("llHHi")
+        next_scan = time.time() + self.rescan_s
+        while True:
+            try:
+                r, _, _ = select.select(list(self.fds), [], [], 2.0)
+            except (OSError, ValueError):
+                r = []
+                self._scan()
+            now = time.time()
+            for fd in r:
+                try:
+                    data = os.read(fd, size * 64)
+                except OSError:
+                    continue
+                meta = self.fds.get(fd)
+                if not meta:
+                    continue
+                for i in range(0, len(data) - size + 1, size):
+                    typ = struct.unpack("llHHi", data[i:i + size])[2]
+                    if typ in (1, 2, 3):   # EV_KEY, EV_REL, EV_ABS
+                        self.last[meta[2]] = now
+                        self.last_name[meta[2]] = meta[1]
+                        break
+            if now >= next_scan:
+                next_scan = now + self.rescan_s
+                self._scan()
+
+
+_INPUT_WATCH: dict = {"w": None}
+
+
+def input_watch(cfg: dict | None = None):
+    """The process-wide InputWatch when /dev/input is readable and has a physical device, else None
+    (then Mutter's idle clock is used as before, with the remote-desktop rules)."""
+    c = {**DEFAULTS, **(cfg or {})}
+    if not c.get("evdev", True) or os.environ.get("FLEET_EVDEV", "1") == "0" or not os.path.exists("/proc/bus/input/devices"):
+        return None
+    w = _INPUT_WATCH["w"]
+    if w is None:
+        w = _INPUT_WATCH["w"] = InputWatch()
+        w.start()
+    return w if w.ok else None
+
+
+class RemoteInput:
+    """Distinct remote-desktop input moments (Mutter idle resets with no /dev/input event) per poll, and when
+    each remote peer was first seen (inputs right after a client connects are handshake/sync, not a person)."""
+
+    def __init__(self):
+        self.moments: list = []
+        self.peers: dict = {}
+
+    def note(self, peers: list, input_ts: float | None, now: float, cfg: dict) -> dict:
+        for p in list(self.peers):
+            if p not in peers:
+                self.peers.pop(p)
+        for p in peers:
+            self.peers.setdefault(p, now)
+        window = float(cfg.get("remote_idle_s", 120))
+        grace = float(cfg.get("remote_connect_grace_s", 10))
+        connected_at = max(self.peers.values()) if self.peers else None
+        if (input_ts is not None and peers and not (connected_at is not None and input_ts <= connected_at + grace)
+                and (not self.moments or input_ts - self.moments[-1] > 1.5)):
+            self.moments.append(input_ts)
+        self.moments = [m for m in self.moments if now - m <= window]
+        n = len(self.moments)
+        need = max(1, int(cfg.get("remote_min_events", 2)))
+        last = self.moments[-1] if self.moments else None
+        return {"events": n, "active": bool(peers) and n >= need and last is not None and now - last < window,
+                "last": last, "window_s": window, "need": need}
+
+
+_REMOTE = RemoteInput()
+
+
+def classify_input(idle: float, remote: list, cfg: dict | None = None, now: float | None = None,
+                   watch=None, tracker: RemoteInput | None = None) -> dict:
+    """Which kind of input last reset the compositor's idle clock, and does it mean a person is present?
+    Returns {active, signal: local|remote|synthetic|input, age_s, input_ts, detail}."""
+    c = {**DEFAULTS, **(cfg or {})}
+    now = time.time() if now is None else now
+    tracker = _REMOTE if tracker is None else tracker
+    idle_s = float(c.get("idle_s", 300))
+    last_in = now - idle
+    peers = ", ".join(remote or [])
+    if watch is None:
+        # No /dev/input view: Mutter only. Remote-desktop clients still need a sustained burst.
+        if remote:
+            r = tracker.note(remote, last_in, now, c)
+            return {"active": r["active"], "signal": "remote", "age_s": idle, "input_ts": r["last"] or last_in,
+                    "detail": f"remote desktop input from {peers} ({r['events']} input(s) in {r['window_s']:.0f} s, "
+                              f"needs {r['need']})"}
+        return {"active": idle < idle_s, "signal": "input", "age_s": idle, "input_ts": last_in,
+                "detail": "keyboard/mouse input (compositor idle clock)"}
+    phys = watch.last.get("physical") or 0.0
+    phys_age = now - phys if phys else None
+    local = None
+    if phys_age is not None and phys_age < idle_s:
+        local = {"active": True, "signal": "local", "age_s": phys_age, "input_ts": phys,
+                 "detail": f"keyboard/mouse at the machine ({watch.last_name.get('physical') or 'physical device'})"}
+    if phys_age is not None and phys_age <= idle + 2.5:
+        tracker.note(remote or [], None, now, c)
+        return local or {"active": False, "signal": "local", "age_s": phys_age, "input_ts": phys,
+                         "detail": "keyboard/mouse at the machine"}
+    virt = watch.last.get("virtual") or 0.0
+    if virt and abs((now - virt) - idle) <= 2.5:
+        tracker.note(remote or [], None, now, c)
+        res = {"active": False, "signal": "synthetic", "age_s": idle, "input_ts": last_in,
+               "detail": f"synthetic input ignored ({watch.last_name.get('virtual') or 'virtual input device'})"}
+    elif remote:
+        r = tracker.note(remote, last_in, now, c)
+        res = {"active": r["active"], "signal": "remote", "age_s": idle, "input_ts": r["last"] or last_in,
+               "detail": f"remote desktop input from {peers} ({r['events']} input(s) in {r['window_s']:.0f} s, "
+                         f"needs {r['need']})" + ("" if r["active"] else ": connected but idle, not present")}
+    else:
+        tracker.note([], None, now, c)
+        res = {"active": False, "signal": "synthetic", "age_s": idle, "input_ts": last_in,
+               "detail": "non-physical input with no remote desktop connected ignored (automation)"}
+    if local and not res["active"]:
+        return local
+    return res
+
+
+def session_activity(idle_s: int = 300, cfg: dict | None = None) -> dict:
     """Is a person at this machine? Active, unlocked graphical/remote-desktop user session whose
     last input is younger than idle_s. Returns {active, idle_s, session, user, source}."""
+    c = {**DEFAULTS, **(cfg or {}), "idle_s": idle_s}
     best = {"active": False, "idle_s": None, "session": None, "user": None, "source": None, "present": False}
     remote = remote_clients()
     for line in _run(["loginctl", "list-sessions", "--no-legend"]).splitlines():
@@ -398,12 +614,18 @@ def session_activity(idle_s: int = 300) -> dict:
         except ValueError:
             uid = None
         idle = _mutter_idle_s(uid)
+        prov = None
         if idle is not None:
             active, src = idle < idle_s, "mutter"
+            if c.get("input_provenance", True):
+                prov = classify_input(idle, remote, c, watch=input_watch(c))
+                active, idle = prov["active"], prov["age_s"]
         else:
             active, src = info.get("IdleHint") == "no", "logind"
             idle = 0.0 if active else None
         cand = {"active": active, "idle_s": idle, "session": sid, "user": info.get("Name"), "source": src, "present": True}
+        if prov:
+            cand.update(signal=prov["signal"], input_ts=prov["input_ts"], detail=prov["detail"])
         if cand["present"]:
             best["present"] = True
         if active and (not best["active"] or (idle or 0) < (best["idle_s"] or 1e9)):
@@ -420,11 +642,26 @@ def human_session_active(idle_s: int = 300) -> bool:
     return bool(session_activity(idle_s)["active"])
 
 
+def _ago(ago) -> str:
+    return "just now" if not ago or ago < 1 else (f"{ago:.0f} s ago" if ago < 120 else f"{ago / 60:.0f} min ago")
+
+
+def presence_text(p: dict, now: float | None = None) -> str:
+    """'remote desktop input from 192.168.1.12 (3 input(s) in 120 s, needs 2), last input 14 s ago'."""
+    if not p:
+        return ""
+    now = time.time() if now is None else now
+    ts = p.get("input_ts")
+    return (p.get("detail") or p.get("signal") or "input") + (f", last input {_ago(now - ts)}" if ts else "")
+
+
 def _session_text(sa) -> str:
     if not isinstance(sa, dict):
         return ""
     ago = sa.get("idle_s")
-    when = "just now" if not ago else (f"{ago:.0f} s ago" if ago < 120 else f"{ago / 60:.0f} min ago")
+    if sa.get("detail"):
+        return f"{sa['detail']}, last input {_ago(ago)}, session {sa.get('session')} ({sa.get('user')})"
+    when = _ago(ago)
     rem = f", remote desktop from {', '.join(sa['remote'])}" if sa.get("remote") else ""
     return f"input {when}, session {sa.get('session')} ({sa.get('user')}, via {sa.get('source')}{rem})"
 
@@ -486,6 +723,7 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
     """
     c = {**DEFAULTS, **(cfg or {})}
     present = bool(session_active)
+    session_dict = session_active if isinstance(session_active, dict) else None
     if isinstance(session_active, dict):
         session_detail = session_detail or _session_text(session_active)
         present = bool(session_active.get("present", session_active.get("active")))
@@ -570,7 +808,13 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         gpus.update({g: f"user at the keyboard + {why}" for g, why in soft.items()})
         if scope is None or gpus:
             extra = "; " + "; ".join(sig) if sig else ""
-            return Verdict(True, f"USER ACTIVE: {session_detail or 'input recently'}{extra}", user, "session", gpus, sig)
+            pres = {}
+            if isinstance(session_dict, dict):
+                pres = {"signal": session_dict.get("signal") or "input", "input_ts": session_dict.get("input_ts"),
+                        "detail": session_dict.get("detail") or ("keyboard/mouse input, session "
+                                                                  f"{session_dict.get('session')} via {session_dict.get('source')}")}
+            return Verdict(True, f"USER ACTIVE: {session_detail or 'input recently'}{extra}", user, "session", gpus, sig,
+                           input_ts=pres.get("input_ts"), presence=pres, tail=extra)
     # --- 2. watching / listening without input: audio AND (video decode or an idle inhibitor), unlocked session ---
     if present and c.get("watch_signals", True):
         aud, inh = w.get("audio"), w.get("inhibitors")
@@ -608,7 +852,9 @@ class YieldState:
         self.gpus: dict = {}
         self._watch = watch_fn if watch_fn is not None else ((lambda: watching_signals(self.cfg)) if sampler is None else (lambda: {}))
         self.yield_started = 0.0
-        self.session_fn = session_fn or (lambda: session_activity(self.cfg["idle_s"]))
+        self.session_fn = session_fn or (lambda: session_activity(self.cfg["idle_s"], cfg=self.cfg))
+        self.presence: dict = {}
+        self.tail = ""
         self.now = now
         self.hot_since: float | None = None
         self.until = 0.0
@@ -624,10 +870,30 @@ class YieldState:
     def yielded(self) -> bool:
         return self.cfg["enabled"] and self.now() < self.until
 
+    def _live_reason(self) -> str:
+        """The reason with the evidence's age computed now (a stored 'input 10 s ago' goes stale)."""
+        if self.kind == "session" and self.presence:
+            return "USER ACTIVE: " + presence_text(self.presence, self.now()) + (self.tail or "")
+        return self.reason
+
+    def _tail_from(self, v, t: float, minutes: float) -> float:
+        """Input-based yields end `minutes` after the last real input, not `minutes` after it was last
+        seen (which added idle_s to every window); other kinds slide from now."""
+        if v.kind == "session" and isinstance(v.input_ts, (int, float)) and v.input_ts <= t:
+            return v.input_ts + minutes
+        return t + minutes
+
+    def _adopt(self, v):
+        self.reason, self.kind = v.reason, v.kind
+        self.presence, self.tail = dict(v.presence or {}), v.tail or ""
+
     def status(self) -> dict:
         y = bool(self.yielded)
         return {"yielded": y, "yield_until": self.until if y else None,
-                "yield_reason": self.reason if y else None,
+                "yield_reason": self._live_reason() if y else None,
+                "presence": ({**self.presence, "age_s": (round(self.now() - self.presence["input_ts"], 1)
+                                                         if isinstance(self.presence.get("input_ts"), (int, float)) else None)}
+                             if y and self.presence else None),
                 "user_yield_enabled": bool(self.cfg["enabled"]),
                 "user_active": y, "yield_kind": (self.kind or None) if y else None,
                 "last_activity": self.last_activity or None,
@@ -670,8 +936,8 @@ class YieldState:
             if not v.in_use:
                 return None
             self.last_activity = t
-            self.until = max(self.until, t + minutes)
-            self.reason, self.kind = v.reason, v.kind
+            self.until = max(self.until, self._tail_from(v, t, minutes))
+            self._adopt(v)
             if t - self._last_extend_ev >= 60:
                 self._last_extend_ev = t
                 self.events.append((t, "extend", v.reason))
@@ -680,9 +946,9 @@ class YieldState:
         if self.until and t >= self.until:
             # window over: re-check right now
             v = self._eval()
-            if v.in_use:
-                self.until = t + minutes
-                self.reason, self.kind = v.reason, v.kind
+            if v.in_use and self._tail_from(v, t, minutes) > t:
+                self.until = self._tail_from(v, t, minutes)
+                self._adopt(v)
                 self.last_activity = t
                 self.yield_started = self.yield_started or t
                 self.events.append((t, "extend", v.reason))
@@ -700,9 +966,9 @@ class YieldState:
         if self.hot_since is None:
             self.hot_since = t
         need = 0 if v.kind == "forced" else (self.cfg["session_sustain_s"] if v.kind in ("session", "watching") else self.cfg["sustain_s"])
-        if t - self.hot_since >= need:
-            self.until = t + minutes
-            self.reason, self.kind = v.reason, v.kind
+        if t - self.hot_since >= need and self._tail_from(v, t, minutes) > t:
+            self.until = self._tail_from(v, t, minutes)
+            self._adopt(v)
             self.last_activity = t
             self.yield_started = t
             self._last_check = t

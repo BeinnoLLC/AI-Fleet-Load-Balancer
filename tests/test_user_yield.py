@@ -223,11 +223,13 @@ class Session(unittest.TestCase):
             if args[:2] == ["loginctl", "show-session"]:
                 return "\n".join(f"{k}={v}" for k, v in sessions[args[2]].items())
             return ""
+        real_watch = u.input_watch
         u._run, u._mutter_idle_s = fake, (lambda uid=None: mutter)
+        u.input_watch = lambda cfg=None: None   # hermetic: no /dev/input view of this test machine
         try:
             return u.session_activity(300)
         finally:
-            u._run, u._mutter_idle_s = real_run, real_mut
+            u._run, u._mutter_idle_s, u.input_watch = real_run, real_mut, real_watch
 
     def S(self, **kw):
         return {"Active": "yes", "Type": "wayland", "Class": "user", "IdleHint": "no", "LockedHint": "no",

@@ -648,7 +648,7 @@ def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
                "role": "hub" if h.get("is_self") else ("push" if h.get("mode") == "push" else "peer"),
                "secondary": h.get("secondary"), "state": h.get("state"), "online": h.get("online"),
                "yielded": h.get("yielded"), "yield_until": h.get("yield_until"), "yield_reason": h.get("yield_reason"),
-               "retry_in_s": h.get("retry_in_s"), "last_error": h.get("last_error"),
+               "presence": h.get("presence"), "retry_in_s": h.get("retry_in_s"), "last_error": h.get("last_error"),
                "last_seen_s_ago": h.get("last_seen_s_ago"), "ip": host, "gpus": h.get("gpus") or [],
                "loaded": [m.get("name") for m in (h.get("loaded") or [])], "models_count": h.get("models_count"),
                "inflight": h.get("inflight"), "slots": h.get("slots"), "version": None,

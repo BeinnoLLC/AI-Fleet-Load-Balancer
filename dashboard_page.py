@@ -1016,7 +1016,7 @@ function workerState(h){ // {key,cls,txt}
   if(h.state==='half_open')return {key:'circuit',cls:'p-warn',txt:'HALF-OPEN'};
   if(h.route===false)return {key:'offline',cls:'p-dim',txt:'NO ROUTE'};
   if((h.inflight||0)>=(h.slots||1))return {key:'busy',cls:'p-info',txt:'SATURATED'};
-  if((h.inflight||0)>0)return {key:'busy',cls:'p-info',txt:'IN USE'};
+  if((h.inflight||0)>0)return {key:'busy',cls:'p-info',txt:`SERVING ${h.inflight}/${h.slots||1}`}; // fleet work, not a person
   const ready=enrolledDevice(h)?.states?.inference_ready??h.inference_ready;
     return {key:'available',cls:ready===true?'p-ok':'p-dim',txt:ready===true?'INFERENCE READY':ready===false?'IDLE · NOT READY':'IDLE · READINESS UNKNOWN'};
 }
@@ -1995,7 +1995,7 @@ function flMachineState(members){
   if(S.length===1||new Set(S.map(s=>s.key)).size===1)return S[0];
   if(S.some(s=>s.key==='offline'||s.key==='circuit'))return {key:'pending',cls:'p-warn',txt:'PARTLY DOWN'};
   for(const k of ['unknown','user','pending']){const s=S.find(x=>x.key===k);if(s)return s}
-  return S.some(s=>s.key==='busy')?{key:'busy',cls:'p-info',txt:'IN USE'}:S[0];
+  return S.some(s=>s.key==='busy')?{key:'busy',cls:'p-info',txt:'SERVING'}:S[0];
 }
 function flLastHTML(last){
   return last?'<span class="fl-last" style="color:var('+flOut(last.outcome).v+')" title="'+esc(last.model||'model not collected')+'">'+flOut(last.outcome).g+' last route · '+esc(flOut(last.outcome).t)+'</span>':'<span>no recent route</span>';
