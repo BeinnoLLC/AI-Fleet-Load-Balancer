@@ -40,7 +40,7 @@ assert.deepEqual(items.map(i=>i.key),['diag:b1:1','991|','990.5|hermes-root','di
 FQ.order=[];items=fqItems(live,1000);FQ.items=items;
 const a=fqBoxHTML(items[0]),b=fqBoxHTML(items[1]),c=fqBoxHTML(items[2]),d=fqBoxHTML(items[3]);
 for(const h of [a,b,c,d])assert(h.includes('fl-ff')&&h.includes('fl-ft')&&h.includes('fl-fs')&&h.includes('fl-box fq-box')&&h.includes('fq-grip'));
-assert(a.includes('glm-4.7-flash')&&a.includes('hermes-root')&&a.includes('data-el="995.0"')&&a.includes('waits for Sonic')&&a.includes('waiting #1'));
+assert(a.includes('glm-4.7-flash')&&a.includes('hermes-root')&&a.includes('data-el="995.0"')&&a.includes('waits for Sonic')&&a.includes('#1 · normal'));
 assert(!b.includes('<img')&&b.includes('&lt;img')&&b.includes('client not collected')&&b.includes('wait not reported')&&b.includes('any capable GPU'));
 assert(c.includes('fq-diag')&&c.includes('PC busy')&&c.includes('diag'));assert(d.includes('fq-run')&&d.includes('running on medianet4'));
 for(const h of [a,b,c,d])assert(!/NaN|undefined|>null</.test(h),h);

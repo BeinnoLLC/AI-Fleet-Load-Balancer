@@ -657,7 +657,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 </style>
 <style id="fleet-queue-css">
 /* Top queue: every waiting request (inference + diagnostic batch) as a large 3D box; drag = visual order only. */
-.fq-box{--w:216px;--h:76px;--d:22px;height:calc(var(--h) + var(--d) + 8px);cursor:grab;outline:none;touch-action:auto}
+.fq-box{--w:236px;--h:76px;--d:22px;height:calc(var(--h) + var(--d) + 8px);cursor:grab;outline:none;touch-action:auto}
 .fq-box .fl-cube{transform:rotateX(-13deg) rotateY(-11deg);transition:transform .25s cubic-bezier(.2,.7,.2,1)}
 .fq-box:hover .fl-cube,.fq-box:focus-visible .fl-cube,.fq-box.fq-sel .fl-cube{transform:rotateX(-17deg) rotateY(-16deg) translateY(-4px)}
 .fq-box:focus-visible .fl-ff,.fq-box.fq-sel .fl-ff{box-shadow:0 0 0 2px var(--primary)}
@@ -665,7 +665,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fq-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}.fq-top .model-badge{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;max-width:150px}
 .fq-wait{font-size:12px;font-weight:700;color:var(--foreground);font-variant-numeric:tabular-nums;flex:none}
 .fq-line{display:block;font-size:11px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fq-line b{color:var(--foreground);font-weight:600}
-.fq-tgt{color:var(--foreground)}
+.fq-tgt{color:var(--foreground)}.fq-two{display:flex;gap:6px;align-items:baseline}.fq-cl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fq-st{flex:none;color:var(--muted-foreground)}
 .fq-grip{position:absolute;left:3px;top:5px;bottom:5px;width:13px;display:grid;place-items:center;font-size:12px;line-height:1;color:var(--muted-foreground);cursor:grab;touch-action:none;border-radius:3px}
 .fq-grip:hover{background:color-mix(in srgb,var(--foreground) 8%,transparent)}
 .fq-box.fq-diag .fl-ff{background-image:repeating-linear-gradient(135deg,transparent 0 9px,color-mix(in srgb,hsl(var(--hue) 70% 60%) 9%,transparent) 9px 12px),linear-gradient(170deg,color-mix(in srgb,hsl(var(--hue) 70% 58%) 30%,var(--card)),color-mix(in srgb,hsl(var(--hue) 70% 48%) 16%,var(--card)))}
@@ -691,7 +691,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-card.fq-woke{animation:fq-grow .55s cubic-bezier(.2,.7,.2,1)}
 @media(min-width:761px){#fl-grid>.fl-card:not(.fl-idle),#fl-pcs>.fl-card:not(.fl-idle){grid-column:span 2}}
 @keyframes fq-grow{from{transform:scale(.94);box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 35%,transparent)}}
-@media(max-width:760px){.fq-box{--w:min(244px,calc(100vw - 110px));--h:76px}}
+@media(max-width:760px){.fl-box.fq-box{--w:min(260px,calc(100vw - 120px));--h:76px;--d:20px}}
 @media(prefers-reduced-motion:reduce){.fq-box .fl-cube,.fl-card.fq-woke{transition:none!important;animation:none!important}}
 </style>
 <style id="achievements-css">
@@ -2349,7 +2349,9 @@ function flAnimate(before){
   document.querySelectorAll('#fleet-live .fl-box[data-k]').forEach(el=>nowBoxes.set(el.dataset.k,el));
   document.querySelectorAll('#fleet-live .fl-chip[data-k]').forEach(el=>nowChips.set(el.dataset.k,el));
   const slide=(sel,old,pre)=>document.querySelectorAll(sel).forEach(el=>{const o=old.get(el.dataset.k);if(!o)return;const n=el.getBoundingClientRect(),dx=o.left-n.left,dy=o.top-n.top;if(Math.abs(dx)>1||Math.abs(dy)>1)jobs.push(()=>flSlide(el,dx,dy,pre+el.dataset.k))});
-  slide('#fl-grid>[data-k]',before.cards,'card:');slide('#fl-pcs>[data-k]',before.pcs,'pc:');
+  /* cards never slide across each other: a moved card changes place at once and fades in (no overlap at any width) */
+  const settle=(sel,old,pre)=>document.querySelectorAll(sel).forEach(el=>{const o=old.get(el.dataset.k);if(!o)return;const n=el.getBoundingClientRect();if(Math.abs(o.left-n.left)>1||Math.abs(o.top-n.top)>1)jobs.push(()=>{const a=el.animate([{opacity:.35},{opacity:1}],{duration:380,easing:'ease-out'});FL.anim.set(pre+el.dataset.k,a);a.onfinish=a.oncancel=()=>FL.anim.delete(pre+el.dataset.k)})});
+  settle('#fl-grid>[data-k]',before.cards,'card:');settle('#fl-pcs>[data-k]',before.pcs,'pc:');
   for(const [key,b] of before.boxes){
     const el=nowBoxes.get(key);
     if(el){
@@ -2383,14 +2385,14 @@ function flRender(){
   const before=motion?flSnapshot():null;
   FL.anim.forEach(a=>a.cancel());FL.anim.clear();
   const entries=(live&&live.queue&&live.queue.entries)||[];
-  const cards=flSortCards(flMachines(live,flCards(live,ov)),live,FL.order);FL.order=cards.map(c=>c.key);
+  const cards=fqHoldOrder('m',flMachines(live,flCards(live,ov)),c=>c.key,l=>flSortCards(l,live,FL.order));FL.order=cards.map(c=>c.key);
   FL.hostKey=new Map(cards.flatMap(c=>flMembers(c).map(m=>[m.name,c.key])));
   const split=flSplitQueue(entries,new Set(cards.flatMap(c=>flMembers(c).map(m=>m.key)))),last=flLastRoutes(live);
   $('#fleet-live').classList.toggle('fl-stale',!!FL.failed);
   $('#fl-sample').classList.toggle('hide',!(live&&live.sample===true));
   setHTML($('#fl-kpis'),flKpis(live,cards));
   setHTML($('#fl-grid'),cards.length?cards.map(c=>fqMarkIdle(flCardHTML(c,epoch,flMachineLast(c,last),new Map()),fqIdleHost(c,entries))).join(''):'<p class="fl-empty">'+(ov?'No GPU hosts reported':'Waiting for fleet overview')+'</p>');
-  const pcs=flSortPcs((live&&live.pcs)||[],live,FL.pcOrder),sites=(live&&live.sites)||[];FL.pcOrder=pcs.map(flPcKey);
+  const pcs=fqHoldOrder('p',(live&&live.pcs)||[],flPcKey,l=>flSortPcs(l,live,FL.pcOrder)),sites=(live&&live.sites)||[];FL.pcOrder=pcs.map(flPcKey);
   $('#fl-pcsec').classList.toggle('hide',!pcs.length&&!sites.length);
   setHTML($('#fl-pchead'),pcs.length||sites.length?flPcHeadHTML(pcs,sites,epoch):'');
   setHTML($('#fl-pcs'),pcs.map(p=>fqMarkIdle(flPcCardHTML(p,epoch),fqIdlePc(p))).join(''));
@@ -2466,7 +2468,7 @@ function fqItems(live,epoch){
 }
 function fqStateText(it){
   if(it.kind==='diagnostic')return it.status==='running'?'running':'queued';
-  return (it.priority?it.priority+' · ':'')+'waiting'+(it.position!=null?' #'+it.position:'');
+  return (it.position!=null?'#'+it.position+' · ':'')+(it.priority||'waiting');
 }
 function fqBoxHTML(it){
   const model=it.model||'model not collected';
@@ -2475,7 +2477,7 @@ function fqBoxHTML(it){
    +' aria-label="'+esc(model+' · '+(it.client||'client not collected')+' · '+fqStateText(it)+' · '+(it.reason||it.target))+'" style="--hue:'+(it.model?modelHue(it.model):200)+'">'
    +'<span class="fl-cube"><span class="fl-f fl-ff"><span class="fq-grip" aria-hidden="true" title="Drag to reorder (on screen only)">⠿</span>'
    +'<span class="fq-top">'+modelBadge(model)+wait+'</span>'
-   +'<span class="fq-line"><span class="fq-tag">'+(it.kind==='diagnostic'?'diag':'req')+'</span><b>'+esc(it.client||'client not collected')+'</b> · '+esc(fqStateText(it))+'</span>'
+   +'<span class="fq-line fq-two"><span class="fq-cl"><span class="fq-tag">'+(it.kind==='diagnostic'?'diag':'req')+'</span><b title="'+esc(it.client||'client not collected')+'">'+esc(it.client||'client not collected')+'</b></span><span class="fq-st">'+esc(fqStateText(it))+'</span></span>'
    +'<span class="fq-line fq-tgt" title="'+esc(it.reason||it.target)+'">'+esc(it.reason?'⏳ '+it.reason:'→ '+it.target)+'</span>'
    +'</span><span class="fl-f fl-ft"></span><span class="fl-f fl-fs"></span></span><span class="fl-shadow"></span></div>';
 }
@@ -2587,6 +2589,15 @@ function fqHint(){const h=$('#fq-hint');if(h)h.innerHTML=FQ.order.length?'Custom
   for(const id of ['#fl-grid','#fl-pcs'])$(id).addEventListener('click',e=>{const c=e.target.closest('.fl-chip[data-k]');if(!c||c.dataset.k==='ghost')return;fqOpen(null,c.dataset.k)});
   $('#ev-drawer-list').addEventListener('click',e=>{if(e.target.closest('[data-fq-back]')){FQ.sel=null;FQ.selItem=null;FQ.selRid=null;renderDrawerEvents();document.querySelectorAll('#fl-qlane .fq-sel').forEach(b=>b.classList.remove('fq-sel'))}},true);
 })();
+/* Re-rank at most every 6 s; in between keep the shown order (new cards go last, gone ones drop out). */
+const FQ_HOLD={};
+function fqHoldOrder(id,list,key,sort){
+  const h=FQ_HOLD[id],now=Date.now();
+  if(!h||now-h.at>6000){const out=sort(list);FQ_HOLD[id]={at:now,order:out.map(key)};return out}
+  const idx=new Map(h.order.map((k,i)=>[k,i]));
+  const out=list.slice().sort((a,b)=>(idx.has(key(a))?idx.get(key(a)):1e6)-(idx.has(key(b))?idx.get(key(b)):1e6));
+  h.order=out.map(key);return out;
+}
 /* Idle = nothing in flight and nothing waiting for it: the card collapses to a compact box. */
 function fqIdleHost(c,entries){
   const D=flMembers(c).map(flMemberData),names=new Set(flMembers(c).map(m=>m.name));
