@@ -329,105 +329,76 @@ let h=flPcCardHTML(pc({}),epoch);
 assert(h.includes('fl-card')&&h.includes('data-k="medianet-vm/medianet1"')&&h.includes('data-anchor="medianet1"')&&!h.includes('fl-anchor'));
 assert(h.includes('>READY<')&&h.includes('p-ok')&&h.includes('ws-available'));
 assert(h.includes('GPU 0 · GTX 1650')&&h.includes('<b>1.5</b> / 4 GB')&&h.includes('55°C')&&h.includes('util 40%')&&h.includes('fl-vram'));
-assert(h.includes('0 in flight · from route events')&&h.includes('slot capacity not collected')&&h.includes('No request in flight (route events)'));
-assert(h.includes('<div class="fl-k">Models</div>')&&h.includes('14 models · read 12:00:00')&&h.includes('Loaded now')&&h.includes('<span>not collected</span>'));
-assert(h.includes('tok/s not collected')&&h.includes('queue not collected')&&h.includes('no recent route'));
+assert(h.includes('fl-shelf')&&h.includes('data-slot="p:medianet-vm/medianet1"'));
+const visible=x=>x.replace(/title="[^"]*"/g,'').replace(/aria-label="[^"]*"/g,'');
+assert(!/not collected|in flight|slot capacity|waiting here|no recent route|tok\/s not|Loaded now|from route events/.test(visible(h)),h);
+assert(h.includes('14 models · read 12:00:00'));                // inventory line lives in the name's hover text
 noBad(h);
-// --- in use + chips + last route + status wording
+// --- in use: the running request is a task brick on the shelf, its model counts as loaded
 h=flPcCardHTML(pc({state:'in_use',inflight_count:1,inflight:[{request_id:'r1',short_id:'r1',model:'qwen3:4b',state:'started',gpu_index:null,elapsed_s:7,outcome:'routed',rerouted_from:null}],
   last_route:{outcome:'rerouted',model:'m',ts:1,device:'medianet1',pc:'medianet1'},models_status:'stale',models_age_s:300}),epoch);
-assert(h.includes('>IN USE<')&&h.includes('ws-busy')&&h.includes('1 in flight · from route events')&&h.includes('class="fl-chip"')&&h.includes('data-k="r1"')&&h.includes('qwen3:4b')&&h.includes('GPU not collected')&&h.includes('tok/s not collected'));
-assert(h.includes('stale, 5m old')&&h.includes('Rerouted'));
-assert(flPcCardHTML(pc({models_status:'reported',gpus:[gpuT('X',8192,null,null,null)]}),epoch).includes('14 models · read 12:00:00 · reported by controller, not verified'));
-assert(flPcCardHTML(pc({models_status:'offline'}),epoch).includes('PC offline'));
-assert(flPcCardHTML(pc({models_count:1}),epoch).includes('1 model · read'));
-assert(flPcCardHTML(pc({models_status:'not_collected',models_count:null,models_read_at:null}),epoch).includes('models not collected'));
+assert(h.includes('>IN USE<')&&h.includes('ws-busy')&&h.includes('class="bk fb bk-run fb-c" data-k="r1"')&&h.includes('data-el="993.0"')&&h.includes('data-model="qwen3:4b"'));
+assert(!/GPU not collected|tok\/s not collected|1 in flight/.test(visible(h)));
+assert(h.includes('stale, 5m old'));
+assert(flPcCardHTML(pc({models_status:'reported',gpus:[gpuT('X',8192,null,null,null)]}),epoch).includes('reported by controller, not verified'));
 assert(flPcCardHTML(pc({state:'online',inference_ready:false}),epoch).includes('>ONLINE<'));
 assert(flPcCardHTML(pc({state:'user_active'}),epoch).includes('>USER ACTIVE<'));
-// --- unreported temperature / utilisation
+// --- unreported temperature / utilisation / VRAM are left out
 h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',8192,2000,null,null)]}),epoch);
-assert(h.includes('temp not collected')&&h.includes('util not collected')&&h.includes('<b>2.0</b> / 8 GB')&&h.includes('RTX 3070'));
+assert(h.includes('<b>2.0</b> / 8 GB')&&h.includes('RTX 3070')&&!h.includes('°C')&&!h.includes('util '));
 h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',null,null,null,null)]}),epoch);
-assert(h.includes('VRAM not collected')&&!h.includes('fl-vram"><i'));noBad(h);
-// --- no GPU reported (online) vs GPU not collected (offline / placeholder)
-h=flPcCardHTML(pc({gpus:[],gpu_reported:false}),epoch);assert(h.includes('no GPU reported by this PC')&&!h.includes('GPU not collected'));
+assert(!h.includes('VRAM')&&!h.includes('fl-vram'));noBad(h);
+// --- offline / placeholder: name, status, an empty dimmed shelf, nothing else
 h=flPcCardHTML(pc({state:'offline',online:false,gpus:[],gpu_reported:false,models_status:'offline',models_count:null}),epoch);
-assert(h.includes('>OFFLINE<')&&h.includes('ws-offline')&&h.includes('GPU not collected')&&h.includes('models not collected'));noBad(h);
-// --- placeholder: everything not collected
+assert(h.includes('>OFFLINE<')&&h.includes('ws-offline')&&h.includes('fl-shelf dim')&&!h.includes('not collected'));noBad(h);
 h=flPcCardHTML({id:'medianet11',name:'medianet11',site:'medianet-vm',reported:false,online:null,state:'not_reported',inference_ready:null,last_heartbeat:null,gpus:[],gpu_reported:false,
   models_count:null,models_status:'not_collected',models_read_at:null,models_age_s:null,slots:null,inflight_count:null,inflight:[],queue_depth:null,last_route:null},epoch);
-assert(h.includes('>NOT REPORTED<')&&h.includes('GPU not collected')&&h.includes('models not collected')&&h.includes('in flight not collected · slot capacity not collected')&&h.includes('In-flight not collected')&&h.includes('queue not collected')&&h.includes('tok/s not collected'));
-assert(!h.includes('no GPU reported'));noBad(h);
+assert(h.includes('>NOT REPORTED<')&&!/not collected|In-flight/.test(visible(h)));noBad(h);
 // --- escaping
 h=flPcCardHTML(pc({name:'<b>x</b>',id:'a"b',site:'<i>s',gpus:[gpuT('<script>alert(1)</script>',4096,1,1,1)]}),epoch);
 assert(!h.includes('<script>')&&!h.includes('<b>x</b>')&&h.includes('&lt;b&gt;x&lt;/b&gt;')&&h.includes('&lt;script&gt;')&&!h.includes('data-k="<'));
-// --- section heading, site notice line (no card)
+// --- section heading; site shelf only while it carries requests
 const pcs=[pc({}),pc({id:'medianet2',name:'medianet2',state:'in_use',inflight_count:1}),pc({id:'medianet3',name:'medianet3',online:false,state:'offline'}),
   pc({id:'medianet4',name:'medianet4',reported:false,online:null,state:'not_reported'})];
 const site={name:'medianet-vm',online:true,pcs_total:4,pcs_online:2,pcs_reported:3,inflight_count:2,last_route:null,
   inflight:[{request_id:'v1',model:'gemma3:4b',elapsed_s:8},{request_id:'v2',model:'<img src=x>',elapsed_s:4}]};
 h=flPcHeadHTML(pcs,[site],epoch);
 assert(h.includes('Medianet PCs <span>2 / 4 online · 1 in use</span>'),h);
-assert(h.includes('medianet-vm · PC not reported yet — 2 running')&&h.includes('fl-nchip')&&h.includes('gemma3:4b')&&!h.includes('<img')&&!h.includes('fl-card'));
+assert(h.includes('data-slot="s:medianet-vm"')&&h.includes('data-k="v1"')&&h.includes('gemma3:4b')&&!h.includes('<img')&&!h.includes('fl-card'));
 h=flPcHeadHTML(pcs,[{...site,inflight_count:0,inflight:[],online:false}],epoch);
-assert(h.includes('PC not reported yet — 0 running')&&h.includes('controller offline')&&!h.includes('fl-nchip'));noBad(h);
-assert(flPcHeadHTML(pcs,[{...site,inflight_count:null,inflight:[]}],epoch).includes('PC not reported yet — not collected'));
-// --- PC sort: in flight first, then recent rate; offline / unreported last; ties keep the previous order
-const sp=(id,state,n)=>pc({id,name:id,state,inflight_count:n,reported:state!=='not_reported',online:state==='offline'?false:true});
-const list=[sp('a','offline',0),sp('b','online',0),sp('c','in_use',2),sp('d','not_reported',null),sp('e','online',0),sp('f','in_use',1),sp('g','online',null)];
-const live={ts:1000,routes:[{device_name:'e',ts:990},{device_name:'e',ts:980},{device_name:'b',ts:995}]};
-let order=flSortPcs(list,live,[]).map(p=>p.id);
-assert.deepEqual(order,['c','f','e','b','g','a','d']);
-assert.deepEqual(flSortPcs(list.slice().reverse(),live,order.map(i=>'medianet-vm/'+i)).map(p=>p.id),order);
-const ties=[sp('m1','online',0),sp('m2','online',0),sp('m10','online',0)];
-const first=flSortPcs(ties,null,[]).map(p=>p.id);assert.deepEqual(first,['m1','m2','m10']);
-assert.deepEqual(flSortPcs(ties,null,['m10','m1','m2'].map(i=>'medianet-vm/'+i)).map(p=>p.id),['m10','m1','m2']);
+assert(h.includes('controller offline')&&!h.includes('class="bk fb'));noBad(h);
+assert(!flPcHeadHTML(pcs,[{...site,inflight_count:0,inflight:[]}],epoch).includes('fl-pcnote'));
 
-// --- machine card with two GPU sections
+// --- machine card with two GPU sections: one header pill that says each GPU, a pill per GPU, a shelf per GPU
 const hostV=(name,inflight,slots,gpu,q)=>({name,inflight,slots,online:true,state:'up',gpus:[gpu],loaded:[{name:'qwen3:8b'}],perf:{tok_s_p50:40},queue:{depth:q}});
 const g0={key:'Vulcan g0',name:'Vulcan g0',host:hostV('Vulcan g0',2,2,gpuT('NVIDIA GeForce RTX 3060',12288,6000,60,66),1),
   live:{slots:2,inflight_count:2,queue_depth:1,gpu_index:0,inflight_unmatched:0,inflight:[{request_id:'a1',model:'qwen3:8b',elapsed_s:5,gpu_index:0,state:'started',outcome:'routed'}]}};
 const g1={key:'Vulcan g1',name:'Vulcan g1',host:hostV('Vulcan g1',0,2,gpuT('NVIDIA GeForce RTX 3060',12288,4000,10,50),0),
   live:{slots:2,inflight_count:0,queue_depth:0,gpu_index:1,inflight_unmatched:0,inflight:[]}};
 g1.host.gpus[0].index=1;g0.host.gpus[0].index=0;
-const wq=new Map([['Vulcan g0',[{model:'glm',client:'c',queued_at:990,wait_s:3,targets:['Vulcan g0'],any_capable:false}]]]);
-h=flCardHTML({key:'machine:vulcan',name:'Vulcan',members:[g0,g1]},epoch,{outcome:'routed',model:'m'},wq);
+h=flCardHTML({key:'machine:vulcan',name:'Vulcan',members:[g0,g1]},epoch,null,new Map());
 assert.equal((h.match(/<article/g)||[]).length,1);
-assert(h.includes('class="fl-card fl-anchor ws-busy"')&&h.includes('data-k="machine:vulcan"')&&h.includes('data-anchor="machine:vulcan"')&&h.includes('<h4 title="Vulcan">Vulcan</h4>'));
-assert.equal((h.match(/<span class="pill/g)||[]).length,1);
+assert(h.includes('class="fl-card fl-anchor ws-busy"')&&h.includes('data-k="machine:vulcan"')&&h.includes('<h4 title="Vulcan">Vulcan</h4>'));
+assert(h.includes('>g0 serving · g1 idle<'),h);
 assert.equal((h.match(/<section class="fl-sec"/g)||[]).length,2);
-assert(h.includes('data-k="Vulcan g0"')&&h.includes('data-k="Vulcan g1"')&&h.includes('GPU 0 · RTX 3060')&&h.includes('GPU 1 · RTX 3060'));
-assert(h.includes('2 / 4 slots')&&h.includes('<b>2</b> in flight')&&h.includes('<b>1</b> waiting')&&h.includes('2 GPUs'));
-assert(h.includes('2 / 2 slots')&&h.includes('0 / 2 slots'));
-assert.equal((h.match(/Waiting for this GPU/g)||[]).length,1);
-assert(h.indexOf('Waiting for this GPU')>h.indexOf('data-k="Vulcan g0"')&&h.indexOf('Waiting for this GPU')<h.indexOf('data-k="Vulcan g1"'));
-assert((h.match(/class="fl-chip"/g)||[]).length===1&&h.includes('<b>5.9</b> / 12 GB')&&(h.match(/Loaded now/g)||[]).length===2&&h.includes('last route'));noBad(h);
-// unknown slots in one member: machine totals say not collected
+assert(h.includes('data-slot="h:Vulcan g0"')&&h.includes('data-slot="h:Vulcan g1"')&&h.includes('GPU 0 · RTX 3060')&&h.includes('GPU 1 · RTX 3060'));
+assert(h.includes('2 / 2')&&h.includes('0 / 2')&&!h.includes('waiting')&&!h.includes('in flight'));
+assert((h.match(/class="bk fb /g)||[]).length===1&&h.includes('<b>5.9</b> / 12 GB')&&(h.match(/data-model="qwen3:8b"/g)||[]).length===2);noBad(h);
+// unknown slots: no slot bar, no placeholder
 const g1u={...g1,host:{...g1.host,slots:null,inflight:null,queue:{}},live:{...g1.live,slots:null,inflight_count:null,queue_depth:null}};
 h=flCardHTML({key:'k',name:'V',members:[g0,g1u]},epoch,null,null);
-assert(h.includes('slot capacity not collected')&&h.includes('(not collected)')&&h.includes('waiting not collected'));
+assert(!h.includes('not collected')&&(h.match(/class="fl-slots"/g)||[]).length===1);
 h=flCardHTML({key:'k',name:'V',members:[g0,{...g1,host:{...g1.host,online:false}}]},epoch,null,null);
-assert(h.includes('PARTLY DOWN')&&h.includes('ws-pending'));
+assert(h.includes('g1 offline')&&h.includes('ws-busy'));
 // single-section card looks like a plain card: no sub-header, no section
 h=flCardHTML({key:'machine:s',name:'Sonic',members:[g1]},epoch,null,null);
-assert(!h.includes('fl-sec')&&!h.includes('fl-sechead')&&h.includes('0 / 2 slots')&&h.includes('Loaded now')&&h.includes('tok/s'));
-// legacy single-host shape still renders
-assert(flCardHTML(g0,epoch,null,[]).includes('2 / 2 slots'));
-// machine sort: sum of members in flight + waiting, then utilisation, then rate over member names
-const mc=(key,ms)=>({key,name:key,members:ms});
-const mm=(name,used,slots,q)=>({key:name,name,host:{name,inflight:used,slots,queue:{depth:q}},live:null});
-const lv={ts:1000,routes:[{device_name:'p',ts:990},{device_name:'q',ts:995},{device_name:'q',ts:996}]};
-const cardsM=[mc('A',[mm('a',1,2,0)]),mc('B',[mm('b1',1,2,0),mm('b2',1,2,0)]),mc('C',[mm('p',1,2,0)]),mc('D',[mm('q',1,2,0)]),mc('E',[mm('e1',null,null,0)])];
-order=flSortCards(cardsM,lv,[]).map(c=>c.key);
-assert.deepEqual(order,['B','D','C','A','E']);
-assert.deepEqual(flSortCards(cardsM.slice().reverse(),lv,order).map(c=>c.key),order);
+assert(!h.includes('fl-sec')&&!h.includes('fl-sechead')&&h.includes('0 / 2')&&h.includes('fl-shelf')&&h.includes('40 tok/s'));
+assert(flCardHTML(g0,epoch,null,[]).includes('2 / 2'));
 // machines grouping from the feed
 const hostCards=[{key:'Vulcan g0',name:'Vulcan g0'},{key:'Vulcan g1',name:'Vulcan g1'},{key:'Sonic',name:'Sonic'},{key:'Lone',name:'Lone'}];
 const ms=flMachines({machines:[{key:'machine:vulcan',name:'Vulcan',hosts:['Vulcan g0','Vulcan g1']},{key:'host:s',name:'Sonic',hosts:['Sonic']}]},hostCards);
 assert.deepEqual(ms.map(m=>[m.key,m.members.map(x=>x.name)]),[['machine:vulcan',['Vulcan g0','Vulcan g1']],['host:s',['Sonic']],['Lone',['Lone']]]);
 assert.deepEqual(flMachines(null,hostCards).map(m=>m.key),['Vulcan g0','Vulcan g1','Sonic','Lone']);
-const lr=new Map([['Vulcan g0',{ts:5,outcome:'routed'}],['Vulcan g1',{ts:9,outcome:'error'}]]);
-assert.equal(flMachineLast(ms[0],lr).ts,9);assert.equal(flMachineLast(ms[1],lr),null);
 // KPIs count member hosts
 assert(flKpis({collected:{queue:true},queue:{depth:0,entries:[]},decisions:[]},[{members:[g0,g1]}]).includes('of 4 slots'));
 console.log('render ok');
@@ -436,6 +407,16 @@ console.log('render ok');
 
 def _script():
     return DASHBOARD_HTML.split("<script>")[-1].split(r"<\/script>")[0]
+
+
+def _bricks():
+    """modelBadge + taskBrick from the page: every Live render helper draws its tasks and models with them."""
+    s = _script()
+    i, j = s.index("function modelBadge(name,o)"), s.index("function taskBrick(")
+    return s[i:s.index("\n}\n", j) + 3]
+
+
+NODE = NODE.replace("/*HELPERS*/", _bricks() + "\n/*HELPERS*/")
 
 
 def test_page_pc_and_machine_card_rendering():
@@ -461,7 +442,7 @@ def test_page_layout_markers_and_no_inner_scroll_for_pc_grid():
         assert gone not in DASHBOARD_HTML
     block = DASHBOARD_HTML[DASHBOARD_HTML.index("FLEET-LIVE-BEGIN"):DASHBOARD_HTML.index("FLEET-LIVE-END")]
     assert '"' * 3 not in DASHBOARD_HTML
-    assert "#fl-pcs>[data-k]" in block and ".fl-pc[" not in block
+    assert "flCardFlip" in block and 'id="fl-pcidle"' in DASHBOARD_HTML and ".fl-pc[" not in block
     assert "prefers-reduced-motion" in css and "max-width:760px" in css
 
 
