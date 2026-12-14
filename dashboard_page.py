@@ -825,6 +825,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 
 <!-- ================= MODELS ================= -->
 <section id="tab-models" class="hide">
+  <div class="kpis" id="m-kpis"></div>
   <div class="toolbar">
     <input class="in" id="msearch" placeholder="Search model, worker, failure…" style="flex:1;min-width:160px;max-width:300px">
     <select class="in" id="fm" aria-label="Filter model"><option value="">All models</option></select><span id="model-filter-badge"></span>
@@ -1374,10 +1375,34 @@ function fillSelect(sel,vals,label){
   const cur=sel.value,html=`<option value="">${label}</option>`+vals.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('');
   if(sel._h!==html){sel.innerHTML=html;sel._h=html;sel.value=vals.includes(cur)?cur:''}
 }
+/* Models overview + guards. A PC row is shown only when that PC's own verified inventory lists the model;
+   provenance shows where the model list came from, and NAS / local storage only when an entry reports it. */
+function modelPc(worker){return (DEV&&DEV.devices||[]).find(d=>d.kind==='pc'&&(d.name===worker||d.host_label===worker))||null}
+function pcHasModel(d,model){const want=mk(model);return inventoryVerified(d)&&(d.models||[]).some(m=>mk(m.name)===want)}
+function modelProvenance(r){
+  const d=modelPc(r.worker),entry=d?(d.models||[]).find(m=>mk(m.name)===mk(r.model)):null;
+  const storage=entry&&String(entry.storage||entry.store||entry.origin||'').toLowerCase();
+  const where=storage==='nas'||storage==='nfs'?'NAS cache':storage==='local'?'local disk':null;
+  const src=d?(d.model_inventory_source||d.pc_models_source||null):null;
+  if(!where&&!src)return '';
+  return `<span class="m-prov" title="${esc((where?'Stored on '+where+'. ':'Storage location not reported. ')+(src?'Model list from '+src+'.':''))}">${where?esc(where):'storage not reported'}${src?' · '+esc(String(src).replace(/_/g,' ')):''}</span>`;
+}
+function renderModelKpis(rows){
+  const known=rows.filter(r=>r.samples>=5&&r.sr!=null);
+  const healthy=known.filter(r=>r.sr>=95).length,below=known.filter(r=>r.sr<80).length;
+  const tot=known.reduce((a,r)=>a+r.samples,0),avg=tot?known.reduce((a,r)=>a+r.sr*r.samples,0)/tot:null;
+  const sp=rows.map(r=>r.toks).filter(Number.isFinite).sort((a,b)=>a-b),med=sp.length?(sp.length%2?sp[(sp.length-1)/2]:(sp[sp.length/2-1]+sp[sp.length/2])/2):null;
+  setHTML($('#m-kpis'),[
+    kpi('Healthy pairs',`${healthy}<small> / ${known.length}</small>`,'success ≥ 95% · pairs with ≥ 5 samples','',healthy?'good':''),
+    kpi('Below threshold',`${below}`,'success < 80% (the router demotes below 80%)','',below?'bad':''),
+    kpi('Average success',avg==null?'—':fmtPct(avg),tot?'weighted by '+fmtN(tot)+' samples':'no pair with ≥ 5 samples'),
+    kpi('Median generation speed',med==null?'—':Math.round(med)+'<small> tok/s</small>',sp.length?'median of '+sp.length+' pair medians':'no speed measured'),
+  ].join(''));
+}
 function renderModels(){
   if(!OV)return;
   const gone=$('#fst').value==='gone';
-  let rows=pairRows().filter(r=>gone?!r.known:r.known);
+  let rows=pairRows().filter(r=>gone?!r.known:r.known).filter(r=>{const d=modelPc(r.worker);return !d||pcHasModel(d,r.model)});
   const uniq=f=>[...new Set(rows.map(f))].filter(Boolean).sort();
   fillSelect($('#fm'),uniq(r=>r.model),'All models');setHTML($('#model-filter-badge'),$('#fm').value?modelBadge($('#fm').value):'');fillSelect($('#fw'),uniq(r=>r.worker),'All workers');
   fillSelect($('#fs'),uniq(r=>r.server),'All servers');fillSelect($('#fsite'),uniq(r=>r.site),'All sites');
@@ -1385,13 +1410,14 @@ function renderModels(){
   rows=rows.filter(r=>(!f.m||r.model===f.m)&&(!f.w||r.worker===f.w)&&(!f.s||r.server===f.s)&&(!f.site||r.site===f.site)
     &&(!f.st||f.st==='gone'||r.state.key===f.st||(f.st==='problem'&&['demoted','circuit','offline'].includes(r.state.key)))
     &&(!f.q||(r.model+' '+r.worker+' '+r.server+' '+r.why).toLowerCase().includes(f.q)));
+  renderModelKpis(rows);
   const k=msort.k;rows.sort((a,b)=>{const x=a[k]??-1,y=b[k]??-1;return (typeof x==='string'?x.localeCompare(y):x-y)*(msort.asc?1:-1)||a.model.localeCompare(b.model)||a.worker.localeCompare(b.worker)});
   setHTML($('#mt tbody'),rows.map(r=>{
     const cls=r.samples<5||r.sr==null?'n':(r.sr>=95?'g':(r.sr>=80?'a':'r'));
     const codes=Object.entries(r.codes).sort((a,b)=>b[1]-a[1]).map(([c,n])=>`${c}×${n}`).join(' ');
     return `<tr data-k="${esc(r.model+'|'+r.worker)}">
       <td class="c-model" data-label="Model">${modelBadge(r.model)}${r.h?hostTested(r.h):''}</td>
-      <td class="c-worker"><span class="wk">${esc(r.worker)}</span></td>
+      <td class="c-worker"><span class="wk">${esc(r.worker)}</span>${modelProvenance(r)}</td>
       <td class="c-server hide-sm">${esc(r.server)}</td><td class="c-site hide-sm">${esc(r.site)}</td>
       <td class="c-state">${stateCell(r.state.key==='gone'||(r.state.key==='available'&&r.state.cls==='p-dim')?'pending':r.state.key,r.state.key==='demoted'&&r.probe!=null?'Recovery probe in '+r.probe+'s':'',r.state.txt)}</td>
       <td class="c-sr r"><span class="ml">success </span><span class="sr ${cls}">${r.sr==null?'—':fmtPct(r.sr)}</span></td>
@@ -2710,7 +2736,7 @@ DASHBOARD_UI_OVERRIDES = """
 #mt .c-worker,#mt .c-server,#mt .c-site{white-space:normal;overflow-wrap:anywhere}
 #nt .c-st,#ht .c-st{width:44px!important;max-width:44px;text-align:center}
 #nt .c-st .sub,#ht .c-st .sub{display:block!important;white-space:normal}
-#t-kpis{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}@media(max-width:600px){#t-table td[data-label="Result"]{width:100%!important;display:block!important}#t-table td[data-label] .t-where{grid-column:1/-1}}.t-where span{white-space:normal;overflow-wrap:anywhere}.t-where{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11.5px;color:var(--muted-foreground)}.t-where b{color:var(--foreground);font-weight:600}.t-where .warn,.t-where b.warn{color:var(--warning)}.t-where .t-err{flex-basis:100%;color:var(--destructive);overflow-wrap:anywhere}
+.m-prov{display:block;font-size:11px;color:var(--muted-foreground);white-space:normal}#t-kpis{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}@media(max-width:600px){#t-table td[data-label="Result"]{width:100%!important;display:block!important}#t-table td[data-label] .t-where{grid-column:1/-1}}.t-where span{white-space:normal;overflow-wrap:anywhere}.t-where{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11.5px;color:var(--muted-foreground)}.t-where b{color:var(--foreground);font-weight:600}.t-where .warn,.t-where b.warn{color:var(--warning)}.t-where .t-err{flex-basis:100%;color:var(--destructive);overflow-wrap:anywhere}
 #nt .c-st{width:auto!important;max-width:220px!important;text-align:left}#nt .nstat{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}#nt .nact{font-size:12px;color:var(--muted-foreground);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}#nt .nact.warn{color:var(--warning)}#nt .nact.info{color:var(--blue)}#nt .nstat .cd{font-size:11px;white-space:nowrap}#nt th:nth-child(2){width:15%}
 .rt-viewport{flex:1;min-width:0}.rt-queue{max-width:220px}.rt-queue-list{max-height:240px;overflow:auto}.rt-queue-slot{flex:none}
 #mt{table-layout:auto!important}#mt td,#mt th{width:auto!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-worker{min-width:170px!important}#mt .c-model{min-width:232px!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-model .model-badge{white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important;max-width:none!important}#tab-models .tbl-wrap{max-width:100%;overflow-x:auto}
