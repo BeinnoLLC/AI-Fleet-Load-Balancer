@@ -454,7 +454,17 @@ class Site:
                 "nodes": nodes, "version": fc.current_release().get("version")}
 
     # ---- router ----
+    @staticmethod
+    def _model_gb(p: dict, model: str | None):
+        for m in p.get("models", []) or []:
+            if model and m.get("name") in (model, model + ":latest") and isinstance(m.get("size"), (int, float)) and m["size"] > 0:
+                return m["size"] / 1e9
+        return None
+
     def pick(self, model: str | None, exclude=()):
+        """The WEAKEST free PC that can hold the model (smallest card whose VRAM fits size x 1.2 + 1.5 GB),
+        so the bigger cards stay free for bigger models. When no card is known to fit (size or VRAM not
+        reported), the largest card is taken, as before."""
         now, best = time.time(), None
         for n, p in self.pcs.items():
             if n in exclude or not self.online(p) or self.effective_yield(n, p) or (p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked") or p.get("open_until", 0) > now:
@@ -465,7 +475,9 @@ class Site:
                 continue
             if p.get("inflight", 0) >= 1:      # parallel 1 per PC: never queue behind a running job on a customer PC
                 continue
-            key = (p.get("inflight", 0), -p.get("vram_gb", 0))
+            gb, vram = self._model_gb(p, model), p.get("vram_gb") or 0
+            fits = bool(gb and vram and vram >= gb * 1.2 + 1.5)
+            key = (p.get("inflight", 0), 0 if fits else 1, vram if fits else -vram, n)
             if best is None or key < best[0]:
                 best = (key, n)
         return best[1] if best else None
