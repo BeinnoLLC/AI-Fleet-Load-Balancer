@@ -188,6 +188,34 @@ def _fits(gpus: list, size_gb: Optional[float], hot_c: float, resident: bool = F
     return None, why
 
 
+def _reclaimable_mb(m: dict, sent) -> float:
+    """VRAM held on a PC by IDLE loaded models other than the one asked for: Ollama evicts those on demand, so a
+    fit may count it as free. Nothing counts while the PC has a request in flight (PCs run one at a time, so the
+    loaded model may be the one working) or when the in-flight count is unknown."""
+    inflight = m.get("inflight")
+    if not isinstance(inflight, (int, float)) or inflight > 0:
+        return 0.0
+    total = 0.0
+    for x in m.get("loaded") or []:
+        if not isinstance(x, dict):
+            continue
+        if sent and variant_key(x.get("name")) == sent:
+            continue
+        sv = x.get("size_vram")
+        if isinstance(sv, (int, float)) and not isinstance(sv, bool) and sv > 0:
+            total += sv / 1048576
+    return total
+
+
+def _with_reclaim(gpus: list, mb: float) -> list:
+    out = []
+    for g in gpus or []:
+        if isinstance(g, dict) and isinstance(g.get("memory_used_mb"), (int, float)):
+            g = {**g, "memory_used_mb": max(0.0, g["memory_used_mb"] - mb)}
+        out.append(g)
+    return out
+
+
 def _names(rows) -> set:
     return {model_key(x.get("name") if isinstance(x, dict) else x) for x in rows or []} - {None}
 
@@ -260,26 +288,38 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
         card, win = None, None
         sent = sent_variant(model, site=True)
         resident = bool(sent and sent in {variant_key(x.get("name") if isinstance(x, dict) else x) for x in m.get("loaded") or []})
-        if why is None and ctx:
-            lo = int(ctx["min"]) if ctx.get("adjust") else int(ctx["want"])
-            win, card, why = _ctx_fits(m.get("gpus"), size_gb, k["hot_c"], resident, k.get("site_kv_bytes", 131072.0),
-                                       lo, max(lo, int(ctx["want"])))
-        elif why is None:
-            card, why = _fits(m.get("gpus"), size_gb, k["hot_c"], resident=resident)
+        evict = False
+        if why is None:
+            def fit(cards):
+                if ctx:
+                    lo = int(ctx["min"]) if ctx.get("adjust") else int(ctx["want"])
+                    return _ctx_fits(cards, size_gb, k["hot_c"], resident, k.get("site_kv_bytes", 131072.0), lo, max(lo, int(ctx["want"])))
+                c, w = _fits(cards, size_gb, k["hot_c"], resident=resident)
+                return None, c, w
+            win, card, why = fit(m.get("gpus"))
+            reclaim = 0.0 if resident else _reclaimable_mb(m, sent)
+            if why and reclaim > 0:
+                # fits once Ollama evicts the idle model(s) it holds: eligible, ranked after PCs that fit as they are
+                w2, c2, why2 = fit(_with_reclaim(m.get("gpus"), reclaim))
+                if why2 is None:
+                    win, card, why, evict = w2, c2, None, True
+                else:
+                    why = f"{why2} (counting {reclaim / 1024:.1f} GB held by idle models)"
         if why:
             skipped[name] = why
             continue
-        fitted.append((m, name, card, source, win))
+        fitted.append((m, name, card, source, win, evict))
     # The floor every candidate can hold: a PC is skipped only when _ctx_fits already found no
     # window for it, so a free big card never knocks the small ones out (weakest GPU first).
     chosen = min((f[4] for f in fitted), default=None) if ctx else None
-    for m, name, card, source, win in fitted:
+    for m, name, card, source, win, evict in fitted:
         per = m.get("slots") if isinstance(m.get("slots"), int) and m.get("slots") > 0 else k["pc_slots"]
         slots += per
         gpus.append({"name": name, "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
-                     "temp": card.get("temperature_c"), "routing": source,
+                     "temp": card.get("temperature_c"), "routing": source, "evict_idle": evict,
                      **({"num_ctx": chosen} if chosen is not None else {})})
-    gpus.sort(key=lambda g: (device_select.power_rank(g), g["name"]))  # weakest capable PC first
+    # a PC where the model fits as things are first, then one that needs idle models evicted; weakest capable PC first
+    gpus.sort(key=lambda g: (g.get("evict_idle", False), device_select.power_rank(g), g["name"]))
     return slots, gpus, skipped
 
 

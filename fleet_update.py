@@ -29,8 +29,18 @@ CHANNELS = {
         "fleet_node.py", "fleet_remote.py", "fleet_site.py", "fleet_siteapi.py", "fleet_access.py", "fleet_gizmo.py", "fleet_models.py", "fleet_tunnel.py", "fleet_ws.py",
         "fleet_nodeagent.py", "fleet_diagnostic.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
         "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service", "fleet-pkg/phase2/SWARM-TAB.md",
+        "fleet-pkg/phase1/openjev-fleet-update.timer",
     ],
+    # sonic (push host, user units): the GPU reporter + the LAN proxy its routing goes through, plus the updater itself
+    "home-sonic": [
+        "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_update.py", "fleet_homeupdate.py", "VERSION",
+        "fleet-agent.py", "user_gpu.py", "fleet/ollama-proxy.py",
+    ],
+    # vulcan (.12) runs from its git checkout: the bundle carries a git bundle of main (repo.bundle, added by the
+    # publisher) and the updater fast-forwards the checkout to the signed commit. No source files listed here.
+    "home-vulcan": ["VERSION"],
 }
+HOME_PREFIX = "home-"
 KEEP_RELEASES = 3
 
 
@@ -42,8 +52,11 @@ def base_version(src_dir: str) -> str:
         return "0.0.0"
 
 
-def build_bundle(src_dir: str, channel: str, out_zip: str, build: int | None = None, files: list | None = None) -> dict:
-    """Zip the channel's files + RELEASE.json. Returns the manifest body (unsigned)."""
+def build_bundle(src_dir: str, channel: str, out_zip: str, build: int | None = None, files: list | None = None,
+                 extra: dict | None = None, meta: dict | None = None) -> dict:
+    """Zip the channel's files + RELEASE.json. Returns the manifest body (unsigned).
+    extra: {name_in_zip: path} added as-is (e.g. repo.bundle); meta: extra RELEASE.json keys (e.g. commit).
+    RELEASE.json sits inside the zip, so its keys are covered by the signed sha256."""
     build = int(build or time.time())
     version = f"{base_version(src_dir)}-{time.strftime('%Y%m%d%H%M%S', time.gmtime(build))}"
     names = files or CHANNELS[channel]
@@ -51,7 +64,9 @@ def build_bundle(src_dir: str, channel: str, out_zip: str, build: int | None = N
     with zipfile.ZipFile(out_zip, "w", zipfile.ZIP_DEFLATED) as z:
         for n in names:
             z.write(os.path.join(src_dir, n), n)
-        z.writestr("RELEASE.json", json.dumps({"version": version, "build": build, "channel": channel}))
+        for n, path in (extra or {}).items():
+            z.write(path, n)
+        z.writestr("RELEASE.json", json.dumps({**(meta or {}), "version": version, "build": build, "channel": channel}))
     h = hashlib.sha256()
     with open(out_zip, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):

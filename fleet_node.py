@@ -30,7 +30,14 @@ ONLINE_S = 150.0
 DEFAULT_CONFIG = {"models": ["glm-4.7-flash:latest"], "auto_update": "all", "ctx": 65536,
                   # site PCs (6-8 GB GPUs): edit with `fleetctl hub config model_profiles='[...]'`; glm/clef are never allowed there
                   "model_profiles": [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192},
-                                     {"min_vram_gb": 0, "models": ["qwen2.5:3b", "llama3.2:3b"], "ctx": 8192}]}
+                                     {"min_vram_gb": 0, "models": ["qwen2.5:3b", "llama3.2:3b"], "ctx": 8192}],
+                  # default WARM model per Medianet PC group (loaded at agent start, re-checked every minute). Never a
+                  # restriction: a PC still serves any model in its own inventory. Unlisted PCs keep the profile behaviour.
+                  # Edit with `fleetctl hub config pc_warm_groups='[{"pcs": [...], "models": [...]}, ...]'`.
+                  "pc_warm_groups": [{"pcs": ["medianet6", "medianet7", "medianet8"], "models": ["qwen2.5:7b"]},
+                                     {"pcs": ["medianet9", "medianet10", "medianet11"], "models": ["qwen3:8b"]},
+                                     {"pcs": ["medianet1", "medianet2", "medianet3", "medianet4"], "models": ["gemma3:4b"]},
+                                     {"pcs": ["medianet5"], "models": ["bge-m3", "nomic-embed-text"]}]}
 
 
 def _sha(s: str) -> str:
@@ -251,18 +258,45 @@ class FleetState:
             raise FleetError("bad channel")
         return os.path.join(self.dir, "releases", channel)
 
-    def publish(self, channel: str, src_dir: str, build: int | None = None) -> dict:
+    def publish(self, channel: str, src_dir: str, build: int | None = None, extra: dict | None = None, meta: dict | None = None) -> dict:
         self.init_keys()
         rd = self.rel_dir(channel)
         os.makedirs(rd, exist_ok=True)
         tmp = os.path.join(rd, "_build.zip")
-        m = fu.build_bundle(src_dir, channel, tmp, build=build)
+        m = fu.build_bundle(src_dir, channel, tmp, build=build, extra=extra, meta=meta)
         os.replace(tmp, os.path.join(rd, m["version"] + ".zip"))
         m = fu.sign_manifest(m, self._seed())
+        if meta and meta.get("commit"):
+            m["commit"] = meta["commit"]   # informational (not signed); the signed copy is RELEASE.json inside the zip
         fp.write_private(os.path.join(rd, m["version"] + ".json"), json.dumps(m))
         fp.write_private(os.path.join(rd, "latest.json"), json.dumps(m))
-        self.audit("release_published", channel=channel, version=m["version"], sha256=m["sha256"])
+        self.audit("release_published", channel=channel, version=m["version"], sha256=m["sha256"], **({"commit": meta["commit"]} if meta and meta.get("commit") else {}))
         return m
+
+    def prune_releases(self, channel: str, keep: int = 10) -> list:
+        """Drop all but the newest `keep` published versions of a channel (latest.json's version is always kept)."""
+        rd = self.rel_dir(channel)
+        latest = (self.manifest(channel) or {}).get("version")
+        try:
+            vers = sorted({f[:-5] for f in os.listdir(rd) if f.endswith(".json") and f != "latest.json"},
+                          key=lambda v: os.path.getmtime(os.path.join(rd, v + ".json")), reverse=True)
+        except OSError:
+            return []
+        gone = [v for v in vers[keep:] if v != latest]
+        for v in gone:
+            for ext in (".json", ".zip"):
+                try:
+                    os.remove(os.path.join(rd, v + ext))
+                except OSError:
+                    pass
+        return gone
+
+    # ---- home nodes (sonic, vulcan): last update check per channel, memory only, for the dashboard ----
+    def note_home_check(self, channel: str, client: str, current: str | None, result: str | None = None) -> None:
+        self.home_checks = getattr(self, "home_checks", {})
+        prev = self.home_checks.get(channel) or {}
+        self.home_checks[channel] = {"ts": time.time(), "client": client, "current": (current or prev.get("current") or "")[:80] or None,
+                                     "result": (result or prev.get("result") or "")[:40] or None}
 
     def manifest(self, channel: str, version: str | None = None) -> dict | None:
         rd = self.rel_dir(channel)
@@ -430,6 +464,12 @@ def mount(app, static_names_fn=lambda: (), state=None):
         a = req.headers.get("authorization", "")
         return a[7:].strip() if a.lower().startswith("bearer ") else ""
 
+    def home_lan(req, channel):
+        """Home-node channels (home-*) are served without a token to direct LAN clients only: the bundles hold no
+        secrets and are accepted by the node only when the Ed25519 signature verifies. Anything that came through
+        Cloudflare / a reverse proxy is refused, like the admin API."""
+        return channel.startswith(fu.HOME_PREFIX) and admin_network_ok(req.client.host if req.client else "", req.headers)
+
     def node_or_join(req):
         t = bearer(req)
         n, v = fst.node_by_token(t)
@@ -483,18 +523,20 @@ def mount(app, static_names_fn=lambda: (), state=None):
         return {"ok": True} if ok else err("unknown command", 404)
 
     @app.get("/fleet/release/latest")
-    async def f_latest(req: Request, channel: str = "site-controller"):
-        if not node_or_join(req):
+    async def f_latest(req: Request, channel: str = "site-controller", current: str = "", result: str = ""):
+        if not (home_lan(req, channel) or node_or_join(req)):
             return err("unauthorized", 401)
         try:
             m = fst.manifest(channel)
         except FleetError as e:
             return err(str(e), e.code)
+        if channel.startswith(fu.HOME_PREFIX):
+            fst.note_home_check(channel, req.client.host if req.client else "", current, result)
         return m if m else err("no release published", 404)
 
     @app.get("/fleet/release/{channel}/{version}")
     async def f_manifest(req: Request, channel: str, version: str):
-        if not node_or_join(req):
+        if not (home_lan(req, channel) or node_or_join(req)):
             return err("unauthorized", 401)
         try:
             m = fst.manifest(channel, version)
@@ -504,7 +546,7 @@ def mount(app, static_names_fn=lambda: (), state=None):
 
     @app.get("/fleet/release/{channel}/{version}/bundle")
     async def f_bundle(req: Request, channel: str, version: str):
-        if not node_or_join(req):
+        if not (home_lan(req, channel) or node_or_join(req)):
             return err("unauthorized", 401)
         try:
             p = fst.bundle_path(channel, version)
@@ -533,6 +575,20 @@ def mount(app, static_names_fn=lambda: (), state=None):
             proto = "https" if (via_cf or req.headers.get("x-forwarded-proto") == "https") else req.headers.get("x-forwarded-proto", req.url.scheme)
             pub = f"{proto}://{req.headers.get('x-forwarded-host') or req.headers.get('host', '')}"
         return PlainTextResponse(BOOTSTRAP_SH.replace("__HUB__", pub))
+
+    @app.get("/fleet/home-releases")
+    async def f_home_releases():
+        """Per home channel: latest published version/commit and the last update check a home node made (no secrets)."""
+        out = {}
+        for ch in fu.CHANNELS:
+            if not ch.startswith(fu.HOME_PREFIX):
+                continue
+            try:
+                m = fst.manifest(ch) or {}
+            except FleetError:
+                m = {}
+            out[ch] = {"latest": m.get("version"), "commit": m.get("commit"), "last_check": getattr(fst, "home_checks", {}).get(ch)}
+        return {"channels": out, "ts": time.time()}
 
     @app.get("/fleet/sites")
     async def f_sites():

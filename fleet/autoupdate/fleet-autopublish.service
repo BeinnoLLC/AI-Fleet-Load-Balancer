@@ -1,0 +1,11 @@
+[Unit]
+Description=Fleet auto-publish: test a clean export of main and publish signed releases when main moved
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/workspace/beinno/AI-Fleet-Load-Balancer
+ExecStart=%h/workspace/beinno/AI-Fleet-Load-Balancer/.venv/bin/python %h/workspace/beinno/AI-Fleet-Load-Balancer/fleet_autopublish.py
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=3600

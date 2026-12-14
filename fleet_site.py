@@ -65,6 +65,44 @@ ROUTE_STALE_MAX_S = float(os.environ.get("FLEET_INVENTORY_ROUTE_MAX_AGE_S", "600
 SLUG = re.compile(r"[^a-z0-9_-]+")
 
 
+def pc_key(name) -> str:
+    """'MEDIANET 6', 'medianet-6', 'medianet6' -> 'medianet6' (group lists are matched on this)."""
+    return re.sub(r"[^a-z0-9]", "", str(name or "").lower())
+
+
+def parse_warm_groups(groups) -> dict:
+    """[{"pcs": [...], "models": [...]}, ...] (or {"pc": [models]}) -> {pc_key: [models]}. Bad entries are ignored;
+    glm/clef never land on a PC; the first group naming a PC wins."""
+    out: dict = {}
+    if isinstance(groups, dict):
+        groups = [{"pcs": [k], "models": v} for k, v in groups.items()]
+    for g in groups if isinstance(groups, list) else []:
+        if not isinstance(g, dict):
+            continue
+        models = g.get("models") if isinstance(g.get("models"), list) else ([g["model"]] if isinstance(g.get("model"), str) else [])
+        models = [m for m in models if isinstance(m, str) and m and not FORBIDDEN.match(m)]
+        for pc in g.get("pcs") or []:
+            k = pc_key(pc)
+            if k and models and k not in out:
+                out[k] = models
+    return out
+
+
+def node_files_hash(base: str, files) -> tuple[str, list]:
+    """Content hash of the node bundle files (same function on the PC agent): sha256 over name + sha256(bytes)."""
+    import hashlib
+    h, present = hashlib.sha256(), []
+    for f in files:
+        try:
+            with open(os.path.join(base, f), "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        present.append(f)
+        h.update(f.encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
+    return h.hexdigest(), present
+
+
 def gz_key(name: str) -> str:
     """Gizmo names come as "MEDIANET 1" and "MEDIANET10": drop whitespace before slugging."""
     return slug(re.sub(r"\s+", "", name or ""))
@@ -276,6 +314,14 @@ class Site:
         up = (fc.load_state().get("upstream_config") or {}).get("model_profiles")
         return sorted(up or DEFAULT_PROFILES, key=lambda p: -p["min_vram_gb"])
 
+    def warm_groups(self) -> dict:
+        """Default warm model per PC (hub config pc_warm_groups; the built-in default until the hub sends one)."""
+        up = fc.load_state().get("upstream_config") or {}
+        return parse_warm_groups(up["pc_warm_groups"] if "pc_warm_groups" in up else fn.DEFAULT_CONFIG.get("pc_warm_groups"))
+
+    def warm_for(self, name) -> list:
+        return list(self.warm_groups().get(pc_key(name), []))
+
     def config_for(self, vram_gb: float) -> dict:
         for p in self.profiles():
             if vram_gb >= p["min_vram_gb"]:
@@ -283,6 +329,17 @@ class Site:
                 models.sort(key=self._model_size)   # smallest first: the node is useful as early as possible
                 return {"models": models, "ctx": int(self.setting("ctx") or p.get("ctx", 8192)), "parallel": 1, "kv": "q8_0"}
         return {"models": [], "ctx": 8192, "parallel": 1, "kv": "q8_0"}
+
+    def node_config(self, vram_gb: float, name: str | None) -> dict:
+        """Profile by VRAM; a PC in a warm group also copies its group's models and gets them as `warm` (the default
+        model its agent keeps loaded while the PC is free - never a restriction on what else it may serve)."""
+        cfg = dict(self.config_for(vram_gb))
+        warm = self.warm_for(name) if name else []
+        models = list(cfg.get("models") or [])
+        if warm:
+            models += [m for m in warm if m not in models]
+            models.sort(key=self._model_size)
+        return {**cfg, "models": models, "warm": warm}
 
     def _model_size(self, name):
         try:
@@ -296,6 +353,10 @@ class Site:
         for p in self.profiles():
             for m in p["models"]:
                 if not FORBIDDEN.match(m) and m not in s:
+                    s.append(m)
+        for ms in self.warm_groups().values():
+            for m in ms:
+                if m not in s:
                     s.append(m)
         return s
 
@@ -324,7 +385,7 @@ class Site:
             p.update(ip=ip, port=int(body.get("serve_port") or 11434), vram_gb=round(vram, 1), enrolled=time.time(), inflight=0, fails=0, open_until=0)
         self.fst.audit("pc_enroll", name=name, ip=ip, status=v["status"], vram_gb=round(vram, 1), persistent=body.get("persistent"))
         install = self.install_wanted(name, ip)
-        return {"ok": True, "name": name, "node_id": v["node_id"], "status": v["status"], "token": tok, "install": install, "config": self.config_for(vram)}
+        return {"ok": True, "name": name, "node_id": v["node_id"], "status": v["status"], "token": tok, "install": install, "config": self.node_config(vram, name)}
 
     def node_auth(self, token: str):
         n, v = self.fst.node_by_token(token)
@@ -336,7 +397,8 @@ class Site:
             p = self.pcs.setdefault(name, {"inflight": 0, "fails": 0, "open_until": 0})
             p.update(ts=time.time(), models=status.get("models"), gpus=status.get("gpus") or [], loaded=status.get("loaded") or [],
                      yielded=bool(status.get("yielded")), yield_reason=status.get("yield_reason"), yield_until=status.get("yield_until"), version=status.get("version"),
-                     ollama_ok=status.get("ollama_ok") is True, user=status.get("user"), uptime_s=status.get("uptime_s"))
+                     ollama_ok=status.get("ollama_ok") is True, user=status.get("user"), uptime_s=status.get("uptime_s"),
+                     warm=status.get("warm") if isinstance(status.get("warm"), dict) else None)
             p.update({key: status.get(key) for key in ("model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_age_s", "model_inventory_error")})
             p["_model_inventory_received_monotonic"] = time.monotonic()
             vram = max([g.get("memory_total_mb", 0) for g in p["gpus"]] + [0]) / 1024.0 or p.get("vram_gb", 0)
@@ -346,7 +408,7 @@ class Site:
         for j in jobs:
             j["status"] = "sent"
         return {"ok": True, "approved": v["status"] == "approved", "install": bool(self.meta["install"].get(name) or self.meta.get("install_all")),
-                "config": self.config_for(vram), "jobs": [{k: j[k] for k in ("id", "type", "args")} for j in jobs],
+                "config": self.node_config(vram, name), "jobs": [{k: j[k] for k in ("id", "type", "args")} for j in jobs],
                 "eligible": self.eligibility(name)[0], "customer_active": not self.eligibility(name)[0],
                 "settings": {"gpu_check": bool(self.setting("gpu_check", False)),
                              "minutes": float(self.setting("minutes", 15))}}
@@ -456,11 +518,14 @@ class Site:
                         "loaded": _loaded_view(p.get("loaded")) if self.online(p) else None, "loaded_at": p.get("ts") if self.online(p) else None, "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
+                        "warm_assigned": self.warm_for(n), "warm_model": ((p.get("warm") or {}).get("model") if self.online(p) else None),
+                        "warm_state": ((p.get("warm") or {}).get("state") if self.online(p) else None),
+                        "warm_reason": ((p.get("warm") or {}).get("reason") if self.online(p) else None),
                         "boot_id": int((p.get("ts", 0) - (p.get("uptime_s") or 0)) // 30) if p.get("uptime_s") else None,
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at")
+    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason")
 
     def _node_extra(self, n) -> dict:
         """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
@@ -539,8 +604,11 @@ class Site:
             if not vram and not p.get("gpus") and not _is_embedding(model):
                 continue   # no GPU detected (e.g. medianet5): embeddings only, never generation on its CPU
             fits = bool(gb and vram and vram >= self._need_gb(gb, num_ctx))
-            # the model already resident first (no load), then the weakest card that fits
-            key = (p.get("inflight", 0), 0 if fits else 1, 0 if _resident(p, model) else 1, vram if fits else -vram, n)
+            # the model already resident first (no load), then a card with nothing else loaded (no eviction of an
+            # idle model, e.g. another PC's warm default), then the weakest card that fits
+            res = _resident(p, model)
+            evict = 0 if res or not (p.get("loaded") or []) else 1
+            key = (p.get("inflight", 0), 0 if fits else 1, 0 if res else 1, evict, vram if fits else -vram, n)
             if best is None or key < best[0]:
                 best = (key, n)
         return best[1] if best else None
@@ -708,6 +776,13 @@ class Site:
             conn.close()
 
     # ---- node bundle ----
+    def node_version(self) -> dict:
+        """What a running PC agent compares against (every 6 h): its own files' hash and the enroll script's."""
+        here = os.path.dirname(os.path.abspath(__file__))
+        node, files = node_files_hash(here, NODE_FILES)
+        enroll, _ = node_files_hash(here, ["fleet-pkg/windows/enroll.ps1"])
+        return {"node": node, "files": files, "enroll": enroll}
+
     def node_bundle(self) -> bytes:
         here = os.path.dirname(os.path.abspath(__file__))
         buf = io.BytesIO()
@@ -872,6 +947,8 @@ def make_lan_handler(site: Site):
                 except OSError:
                     return self._json(404, {"error": "enroll.ps1 not packaged"})
                 return self._send(200, txt.encode(), "text/plain; charset=utf-8")
+            if u.path == "/pc/node-version":
+                return self._json(200, site.node_version())
             if u.path == "/pc/node.zip":
                 return self._send(200, site.node_bundle(), "application/zip")
             if u.path.startswith("/pc/assets/"):

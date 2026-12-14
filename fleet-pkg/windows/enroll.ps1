@@ -55,9 +55,11 @@ if ($elevated) {
   Register-ScheduledTask -TaskName 'OpenJevIdle' -Action $act -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Principal (New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users') -Force | Out-Null
   Start-ScheduledTask -TaskName 'OpenJevIdle'
 }
+# KEEP_ALIVE 10m: a model a request brought in expires after 10 idle minutes; the agent keeps the PC's group default
+# loaded itself (keep_alive -1 per load, re-checked every minute) and unloads everything when a customer arrives.
 function Start-Ollama {
   $env:OLLAMA_HOST = '127.0.0.1:11435'; $env:OLLAMA_MODELS = "$Work\models"; $env:OLLAMA_NUM_PARALLEL = '1'; $env:OLLAMA_MAX_LOADED_MODELS = '1'
-  $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_KV_CACHE_TYPE = 'q8_0'; $env:OLLAMA_KEEP_ALIVE = '-1'; $env:OLLAMA_CONTEXT_LENGTH = '8192'
+  $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_KV_CACHE_TYPE = 'q8_0'; $env:OLLAMA_KEEP_ALIVE = '10m'; $env:OLLAMA_CONTEXT_LENGTH = '8192'
   Start-Process -FilePath "$Work\ollama\ollama.exe" -ArgumentList 'serve' -WindowStyle Hidden -PassThru
 }
 function Start-Agent {

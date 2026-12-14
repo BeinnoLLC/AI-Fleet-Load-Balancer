@@ -34,3 +34,15 @@ except Exception:
     pass
 if changed:
     subprocess.run(["systemctl", "restart", "openjev-fleet-site.service"], check=False)
+# the self-update timer ships with the release too (2026-12-14: every 6 h instead of 15 min, still 3 min after boot)
+timer_src = os.path.join(here, "fleet-pkg", "phase1", "openjev-fleet-update.timer")
+timer_dst = "/etc/systemd/system/openjev-fleet-update.timer"
+try:
+    if os.path.exists(timer_src) and os.path.exists(timer_dst) and open(timer_dst).read() != open(timer_src).read():
+        shutil.copy(timer_src, timer_dst)
+        os.chmod(timer_dst, 0o644)
+        subprocess.run(["systemctl", "daemon-reload"], check=False)
+        # restart re-arms the timer with the new interval; the running update (our parent) is a separate unit
+        subprocess.run(["systemctl", "restart", "openjev-fleet-update.timer"], check=False)
+except OSError:
+    pass
