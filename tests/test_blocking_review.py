@@ -93,7 +93,9 @@ const fmtPct=()=>'',fmtN=()=>'',fmtMs=()=>'',AGO=()=>'',errCls=()=>'';
 const hostTested=h=>{assert(h);return 'tested '+h.name};
 const base={known:true,worker:'worker',server:'server',site:'home',state:{key:'available',cls:'',txt:'Available'},samples:0,sr:null,codes:{},rpm:0};
 let fixture=[{...base,model:'<model>',h:{name:'host'}}];const pairRows=()=>fixture;
+const DEV={devices:[]},kpi=()=>'',inventoryVerified=()=>false;function mk(n){return String(n)}
 '''
+    harness += script[script.index('function modelPc('):script.index('function renderModels()')]
     harness += script[script.index('const MODEL_BADGE_HUES'):script.index('/* One shared action')]
     harness += script[script.index('function stateCell('):script.index('function workerStatusCell(')]
     harness += renderer + r'''

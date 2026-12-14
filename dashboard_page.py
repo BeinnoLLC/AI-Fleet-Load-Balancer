@@ -655,6 +655,66 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 @media(max-width:760px){.fl-box:not(.sm){--w:128px;--d:20px}.fl-stackboxes .fl-box+.fl-box{margin-top:-4px}}
 @media(prefers-reduced-motion:reduce){.fl-box.fl-drop,.fl-chip,.fl-enter{animation:none!important}.fl-await{opacity:1!important}}
 </style>
+<style id="fleet-queue-css">
+/* Top queue: every waiting request (inference + diagnostic batch) as a large 3D box; drag = visual order only. */
+.fq-box{--w:236px;--h:76px;--d:22px;height:calc(var(--h) + var(--d) + 8px);cursor:grab;outline:none;touch-action:auto}
+.fq-box .fl-cube{transform:rotateX(-13deg) rotateY(-11deg);transition:transform .25s cubic-bezier(.2,.7,.2,1)}
+.fq-box:hover .fl-cube,.fq-box:focus-visible .fl-cube,.fq-box.fq-sel .fl-cube{transform:rotateX(-17deg) rotateY(-16deg) translateY(-4px)}
+.fq-box:focus-visible .fl-ff,.fq-box.fq-sel .fl-ff{box-shadow:0 0 0 2px var(--primary)}
+.fq-box .fl-ff{padding:6px 9px 6px 20px;gap:3px;align-content:start}
+.fq-top{display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0}.fq-top .model-badge{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;max-width:150px}
+.fq-wait{font-size:12px;font-weight:700;color:var(--foreground);font-variant-numeric:tabular-nums;flex:none}
+.fq-line{display:block;font-size:11px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fq-line b{color:var(--foreground);font-weight:600}
+.fq-tgt{color:var(--foreground)}.fq-two{display:flex;gap:6px;align-items:baseline}.fq-cl{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fq-st{flex:none;color:var(--muted-foreground)}
+.fq-grip{position:absolute;left:3px;top:5px;bottom:5px;width:13px;display:grid;place-items:center;font-size:12px;line-height:1;color:var(--muted-foreground);cursor:grab;touch-action:none;border-radius:3px}
+.fq-grip:hover{background:color-mix(in srgb,var(--foreground) 8%,transparent)}
+.fq-box.fq-diag .fl-ff{background-image:repeating-linear-gradient(135deg,transparent 0 9px,color-mix(in srgb,hsl(var(--hue) 70% 60%) 9%,transparent) 9px 12px),linear-gradient(170deg,color-mix(in srgb,hsl(var(--hue) 70% 58%) 30%,var(--card)),color-mix(in srgb,hsl(var(--hue) 70% 48%) 16%,var(--card)))}
+.fq-box.fq-run .fl-ff{border-left:3px solid var(--success)}
+.fq-tag{font-size:9.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:0 5px;border-radius:4px;border:1px solid var(--line2);color:var(--muted-foreground);margin-right:4px}
+.fq-diag .fq-tag{color:var(--purple);border-color:color-mix(in srgb,var(--purple) 45%,transparent)}
+.fq-box.fq-dragging{z-index:50;cursor:grabbing;opacity:.92}.fq-box.fq-dragging .fl-cube{transform:rotateX(-20deg) rotateY(-20deg) translateY(-10px) scale(1.04)}
+.fq-box.fq-dragging .fl-shadow{opacity:.35;transform:translateY(8px) scale(1.1)}
+.fq-hint{font-size:11px;color:var(--muted-foreground)}
+.fq-reset{font-size:11px;padding:1px 8px;border-radius:6px;border:1px solid var(--line);background:none;color:var(--muted-foreground);cursor:pointer}
+#fq-pop{position:fixed;z-index:500;width:min(330px,calc(100vw - 16px));padding:10px 12px;border:1px solid var(--line2);border-radius:10px;background:var(--card);box-shadow:0 12px 32px rgba(0,0,0,.35);font-size:12px;pointer-events:none}
+#fq-pop dl,.fq-dl{display:grid;grid-template-columns:96px minmax(0,1fr);gap:5px 10px;margin:6px 0 0}#fq-pop dt,.fq-dl dt{color:var(--muted-foreground)}#fq-pop dd,.fq-dl dd{margin:0;overflow-wrap:anywhere}
+.fq-detail{padding:12px;font-size:13px}.fq-detail h3{margin:6px 0 2px;font-size:15px}.fq-detail h4{margin:14px 0 4px;font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--muted-foreground)}
+.fq-detail .fq-back{font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:none;color:var(--foreground);cursor:pointer}
+.fq-note{color:var(--muted-foreground);font-size:11.5px;margin:6px 0 0}
+.fl-chip[data-k]:not([data-k=ghost]){cursor:pointer}
+/* Idle workers shrink to compact boxes; a worker with real work spans two columns. */
+#fl-grid.fl-grid,#fl-pcs.fl-grid{grid-template-columns:repeat(auto-fill,minmax(200px,1fr));grid-auto-flow:row dense}
+.fl-card.fl-idle{gap:6px;padding:9px 11px;opacity:.86}
+.fl-card.fl-idle>.fl-chips,.fl-card.fl-idle>div:has(>.fl-models),.fl-card.fl-idle>div:has(>.fl-mline),.fl-card.fl-idle>.fl-foot,.fl-card.fl-idle .fl-sec>.fl-chips,.fl-card.fl-idle .fl-sec>div:has(>.fl-models),.fl-card.fl-idle .fl-sec>.fl-foot,.fl-card.fl-idle>.fl-sum{display:none}
+.fl-card.fl-idle .fl-slots .fl-sub{font-size:10.5px}
+.fl-idletag{font-size:11px;color:var(--muted-foreground)}
+.fl-card.fq-woke{animation:fq-grow .55s cubic-bezier(.2,.7,.2,1)}
+@media(min-width:761px){#fl-grid>.fl-card:not(.fl-idle),#fl-pcs>.fl-card:not(.fl-idle){grid-column:span 2}}
+@keyframes fq-grow{from{transform:scale(.94);box-shadow:0 0 0 3px color-mix(in srgb,var(--primary) 35%,transparent)}}
+@media(max-width:760px){.fl-box.fq-box{--w:min(260px,calc(100vw - 120px));--h:76px;--d:20px}}
+@media(prefers-reduced-motion:reduce){.fq-box .fl-cube,.fl-card.fq-woke{transition:none!important;animation:none!important}}
+</style>
+<style id="achievements-css">
+/* Achievements: five measured awards. Colours come from the theme tokens, so light and dark both read. */
+.ach-head{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:16px}
+.ach-head p{margin:4px 0 0;color:var(--muted-foreground);font-size:13px}
+.ach-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr));gap:16px}
+.ach-card{--c:var(--primary);position:relative;overflow:hidden;border:1px solid color-mix(in srgb,var(--c) 38%,var(--border));border-radius:14px;padding:18px;background:radial-gradient(120% 90% at 100% 0%,color-mix(in srgb,var(--c) 16%,transparent),transparent 60%),var(--card);display:grid;gap:10px;align-content:start;min-width:0}
+.ach-card.zeus{--c:var(--warning)}.ach-card.hammer{--c:var(--coral)}.ach-card.aegis{--c:var(--cyan)}.ach-card.falcon{--c:var(--purple)}.ach-card.atlas{--c:var(--success)}
+.ach-top{display:flex;align-items:center;gap:12px}
+.ach-ico{flex:none;width:44px;height:44px;border-radius:12px;display:grid;place-items:center;color:var(--c);background:color-mix(in srgb,var(--c) 15%,transparent);border:1px solid color-mix(in srgb,var(--c) 40%,transparent)}
+.ach-ico svg{width:24px;height:24px}
+.ach-top h3{margin:0;font-size:17px;letter-spacing:-.01em}.ach-top small{display:block;color:var(--muted-foreground);font-size:12px}
+.ach-win{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 0 2px;border-top:1px dashed var(--border)}
+.ach-name{font-size:15px;font-weight:700;overflow-wrap:anywhere;min-width:0}
+.ach-val{font-size:30px;font-weight:800;letter-spacing:-.03em;color:var(--c);font-variant-numeric:tabular-nums;white-space:nowrap}.ach-val small{font-size:13px;font-weight:600;color:var(--muted-foreground);margin-left:4px}
+.ach-meta{font-size:12px;color:var(--muted-foreground);display:flex;flex-wrap:wrap;gap:4px 12px}.ach-meta b{color:var(--foreground);font-variant-numeric:tabular-nums}
+.ach-runners{list-style:none;margin:0;padding:0;display:grid;gap:4px;font-size:12px}.ach-runners li{display:flex;justify-content:space-between;gap:8px;color:var(--muted-foreground)}.ach-runners li span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--foreground)}
+.ach-none{padding:12px;border:1px dashed var(--border);border-radius:10px;font-size:13px;color:var(--muted-foreground)}
+.ach-def{font-size:11.5px;color:var(--muted-foreground);margin:0;line-height:1.45}
+.ach-bar{height:6px;border-radius:3px;background:var(--muted);overflow:hidden}.ach-bar i{display:block;height:100%;background:var(--c)}
+.ach-foot{margin-top:14px;font-size:12px;color:var(--muted-foreground)}
+</style>
 </head>
 <body>
 <header><div class="hdr">
@@ -673,6 +733,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
       <button class="tab" data-tab="models">Models</button>
       <button class="tab" data-tab="tests">Tests</button>
       <button class="tab" data-tab="events">Events</button>
+      <button class="tab" data-tab="achievements">Achievements</button>
     </nav>
     <span class="live" id="live"><i></i><span id="livetxt">connecting…</span></span>
   </div>
@@ -744,7 +805,6 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
   </section>
   </details>
 
-  <section class="work-board" aria-labelledby="work-title"><div class="work-heading"><div><h2 id="work-title">Diagnostic batch queue</h2><p>Separate diagnostic inventory · partial coverage</p></div><span id="work-count" class="work-count">Waiting for queue inventory</span></div><p id="work-note" class="work-note">Open or hover over an item for details. All reported items remain accessible in the scrollable board.</p><div id="work-lanes" class="work-lanes" tabindex="0" role="region" aria-label="All reported queued and running requests"><div class="work-empty">Queue inventory unavailable. Aggregate routing counters below do not identify individual requests.</div></div></section>
 </section>
 <section id="tab-nodes" class="hide">
   <div class="kpis" id="nkpis"></div>
@@ -756,15 +816,16 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <button class="view-toggle btn" data-view-target="nodes" aria-label="Toggle grid/list view" title="Toggle grid/list view" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="view-grid" fill="none" stroke="currentColor" stroke-width="2" d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z"/><path class="view-list" fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18M3 12h18M3 19h18"/></svg></button>
   </div>
   <div class="card" id="ntwrap"><div class="tbl-wrap"><table id="nt" class="lt"><thead><tr>
-    <th class="sortable" data-k="name">Name</th><th class="sortable" data-k="state">Status</th><th class="hide-sm">GPU</th>
-    <th class="sortable" data-k="vram">VRAM</th><th class="sortable r" data-k="util">Usage / success</th><th class="sortable hide-sm" data-k="models">Models</th>
-    <th>Activity</th><th class="sortable r" data-k="seen">Last seen</th><th class="hide-sm">Address</th>
+    <th class="sortable" data-k="name">Name</th><th class="sortable" data-k="state">Status · activity</th><th class="hide-sm">GPU</th>
+    <th class="sortable" data-k="vram">VRAM</th><th class="sortable r" data-k="util">Usage / success ↓</th><th class="sortable hide-sm" data-k="models">Models</th>
+    <th class="sortable r" data-k="seen">Last seen</th><th class="hide-sm">Address</th>
   </tr></thead><tbody></tbody></table></div></div>
   <div class="state-legend">G Gizmo · I installer · H heartbeat · ▶ inference · U user · gray unknown</div><div class="servers" id="servers"></div>
 </section>
 
 <!-- ================= MODELS ================= -->
 <section id="tab-models" class="hide">
+  <div class="kpis" id="m-kpis"></div>
   <div class="toolbar">
     <input class="in" id="msearch" placeholder="Search model, worker, failure…" style="flex:1;min-width:160px;max-width:300px">
     <select class="in" id="fm" aria-label="Filter model"><option value="">All models</option></select><span id="model-filter-badge"></span>
@@ -807,9 +868,10 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 
 <section id="tab-tests" class="hide">
   <h2>Tests</h2>
+  <div class="kpis" id="t-kpis"></div>
   <div class="toolbar">
     <label>Prompt <select id="t-preset" class="in"><option value="ping">Quick ping</option></select></label>
-    <label>Controller <select id="t-controller-filter" class="in"><option value="*">All devices</option></select></label>
+    <label>Site <select id="t-controller-filter" class="in"><option value="*">All devices</option></select></label>
     <button id="t-run-all" class="btn">Test all</button><button id="t-stop" class="btn" disabled>Stop</button>
     <span id="t-progress" role="status" aria-live="polite">0 of 0</span><span id="t-single-status" class="muted" role="status" aria-live="polite"></span>
   </div>
@@ -817,6 +879,13 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
   <div class="tbl-wrap"><table id="t-table"><thead><tr><th>PC / device</th><th>GPU</th><th>Model</th><th>Result</th><th>Latency</th><th>Generation speed</th><th class="row-actions" aria-label="Actions"></th></tr></thead><tbody></tbody></table></div>
 </section>
 <section id="device-detail" class="hide card" style="padding:1rem"></section>
+<!-- ================= ACHIEVEMENTS ================= -->
+<section id="tab-achievements" class="hide">
+  <div class="ach-head"><div><div class="eyebrow">Hall of fame</div><h2>Achievements</h2><p>Five awards measured from the events log. A candidate needs a minimum sample count, so one lucky request never wins.</p></div>
+    <label>Window <select id="ach-window" class="in"><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="30d">Last 30 days</option></select></label></div>
+  <div id="ach-grid" class="ach-grid" aria-live="polite"></div>
+  <p id="ach-foot" class="ach-foot"></p>
+</section>
 <!-- ================= EVENTS ================= -->
 <section id="tab-events" class="hide">
   <h2>Events</h2><p class="muted">Recorded fleet activity</p>
@@ -1306,10 +1375,34 @@ function fillSelect(sel,vals,label){
   const cur=sel.value,html=`<option value="">${label}</option>`+vals.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('');
   if(sel._h!==html){sel.innerHTML=html;sel._h=html;sel.value=vals.includes(cur)?cur:''}
 }
+/* Models overview + guards. A PC row is shown only when that PC's own verified inventory lists the model;
+   provenance shows where the model list came from, and NAS / local storage only when an entry reports it. */
+function modelPc(worker){return (DEV&&DEV.devices||[]).find(d=>d.kind==='pc'&&(d.name===worker||d.host_label===worker))||null}
+function pcHasModel(d,model){const want=mk(model);return inventoryVerified(d)&&(d.models||[]).some(m=>mk(m.name)===want)}
+function modelProvenance(r){
+  const d=modelPc(r.worker),entry=d?(d.models||[]).find(m=>mk(m.name)===mk(r.model)):null;
+  const storage=entry&&String(entry.storage||entry.store||entry.origin||'').toLowerCase();
+  const where=storage==='nas'||storage==='nfs'?'NAS cache':storage==='local'?'local disk':null;
+  const src=d?(d.model_inventory_source||d.pc_models_source||null):null;
+  if(!where&&!src)return '';
+  return `<span class="m-prov" title="${esc((where?'Stored on '+where+'. ':'Storage location not reported. ')+(src?'Model list from '+src+'.':''))}">${where?esc(where):'storage not reported'}${src?' · '+esc(String(src).replace(/_/g,' ')):''}</span>`;
+}
+function renderModelKpis(rows){
+  const known=rows.filter(r=>r.samples>=5&&r.sr!=null);
+  const healthy=known.filter(r=>r.sr>=95).length,below=known.filter(r=>r.sr<80).length;
+  const tot=known.reduce((a,r)=>a+r.samples,0),avg=tot?known.reduce((a,r)=>a+r.sr*r.samples,0)/tot:null;
+  const sp=rows.map(r=>r.toks).filter(Number.isFinite).sort((a,b)=>a-b),med=sp.length?(sp.length%2?sp[(sp.length-1)/2]:(sp[sp.length/2-1]+sp[sp.length/2])/2):null;
+  setHTML($('#m-kpis'),[
+    kpi('Healthy pairs',`${healthy}<small> / ${known.length}</small>`,'success ≥ 95% · pairs with ≥ 5 samples','',healthy?'good':''),
+    kpi('Below threshold',`${below}`,'success < 80% (the router demotes below 80%)','',below?'bad':''),
+    kpi('Average success',avg==null?'—':fmtPct(avg),tot?'weighted by '+fmtN(tot)+' samples':'no pair with ≥ 5 samples'),
+    kpi('Median generation speed',med==null?'—':Math.round(med)+'<small> tok/s</small>',sp.length?'median of '+sp.length+' pair medians':'no speed measured'),
+  ].join(''));
+}
 function renderModels(){
   if(!OV)return;
   const gone=$('#fst').value==='gone';
-  let rows=pairRows().filter(r=>gone?!r.known:r.known);
+  let rows=pairRows().filter(r=>gone?!r.known:r.known).filter(r=>{const d=modelPc(r.worker);return !d||pcHasModel(d,r.model)});
   const uniq=f=>[...new Set(rows.map(f))].filter(Boolean).sort();
   fillSelect($('#fm'),uniq(r=>r.model),'All models');setHTML($('#model-filter-badge'),$('#fm').value?modelBadge($('#fm').value):'');fillSelect($('#fw'),uniq(r=>r.worker),'All workers');
   fillSelect($('#fs'),uniq(r=>r.server),'All servers');fillSelect($('#fsite'),uniq(r=>r.site),'All sites');
@@ -1317,13 +1410,14 @@ function renderModels(){
   rows=rows.filter(r=>(!f.m||r.model===f.m)&&(!f.w||r.worker===f.w)&&(!f.s||r.server===f.s)&&(!f.site||r.site===f.site)
     &&(!f.st||f.st==='gone'||r.state.key===f.st||(f.st==='problem'&&['demoted','circuit','offline'].includes(r.state.key)))
     &&(!f.q||(r.model+' '+r.worker+' '+r.server+' '+r.why).toLowerCase().includes(f.q)));
+  renderModelKpis(rows);
   const k=msort.k;rows.sort((a,b)=>{const x=a[k]??-1,y=b[k]??-1;return (typeof x==='string'?x.localeCompare(y):x-y)*(msort.asc?1:-1)||a.model.localeCompare(b.model)||a.worker.localeCompare(b.worker)});
   setHTML($('#mt tbody'),rows.map(r=>{
     const cls=r.samples<5||r.sr==null?'n':(r.sr>=95?'g':(r.sr>=80?'a':'r'));
     const codes=Object.entries(r.codes).sort((a,b)=>b[1]-a[1]).map(([c,n])=>`${c}×${n}`).join(' ');
     return `<tr data-k="${esc(r.model+'|'+r.worker)}">
       <td class="c-model" data-label="Model">${modelBadge(r.model)}${r.h?hostTested(r.h):''}</td>
-      <td class="c-worker"><span class="wk">${esc(r.worker)}</span></td>
+      <td class="c-worker"><span class="wk">${esc(r.worker)}</span>${modelProvenance(r)}</td>
       <td class="c-server hide-sm">${esc(r.server)}</td><td class="c-site hide-sm">${esc(r.site)}</td>
       <td class="c-state">${stateCell(r.state.key==='gone'||(r.state.key==='available'&&r.state.cls==='p-dim')?'pending':r.state.key,r.state.key==='demoted'&&r.probe!=null?'Recovery probe in '+r.probe+'s':'',r.state.txt)}</td>
       <td class="c-sr r"><span class="ml">success </span><span class="sr ${cls}">${r.sr==null?'—':fmtPct(r.sr)}</span></td>
@@ -1473,42 +1567,35 @@ function wInfo(w){
     used:gs.length&&gs.every(g=>Number.isFinite(g.memory_used_mb))?gs.reduce((a,g)=>a+g.memory_used_mb/1024,0):null,tot:gs.length&&gs.every(g=>Number.isFinite(g.memory_total_mb))?gs.reduce((a,g)=>a+g.memory_total_mb/1024,0):null,
     util:measuredUtil(w),models:w.loaded||w.models||[]};
 }
+/* One plain row per worker/device, all servers mixed, sorted by measured GPU utilisation (unknown last).
+   The server is a sub-label, the state is an icon plus a short activity label; the full reason is the tooltip. */
+function nodeActivity(w,now){
+  const r=reasonOf(w,now);
+  if(r){const short=String(r.txt).split(/[:;·(]/)[0].trim().replace(/\s+/g,' '),cut=short.length>30?short.slice(0,29)+'…':short;
+    return `<span class="nact warn" title="${esc(r.txt)}">${esc(cut===cut.toUpperCase()?cut.charAt(0)+cut.slice(1).toLowerCase():cut.charAt(0).toUpperCase()+cut.slice(1))}</span>${r.until?` <span class="cd">${UNTIL(r.until,r.pre||'back in ')}</span>`:''}`}
+  if(w.kind==='pc')return (w.inflight||0)>0?`<span class="nact info">${w.inflight} running</span>`:'<span class="nact">Idle</span>';
+  return (w.inflight||0)>0?`<span class="nact info num">${w.inflight}/${w.slots||0} busy</span>`:`<span class="nact num">Idle · ${w.slots||0} slots</span>`;
+}
 function renderNodeList(servers,wmatch,smatchF,stf){
-  const now=NODES.ts;
-  const rows=[];
-  servers.forEach(s=>{
-    const smatch=smatchF(s),ws=s.workers.filter(w=>wmatch(w)||(smatch&&!stf));
-    if(!ws.length&&!(smatch&&!stf))return;
-    ws.sort(compareWorkers);
-    const avail=s.workers.filter(w=>workerState(w).key==='available').length,busy=s.workers.filter(w=>workerState(w).key==='busy').length;
-    const col=COLL.has(s.key);
-    rows.push(`<tr class="srow" data-k="${esc(s.key)}" tabindex="0" aria-expanded="${!col}" aria-label="${esc(s.name)} · ${col?'expand':'collapse'} workers"><td colspan="9"><div class="sgrp">
-      <span class="caret row-chevron" aria-hidden="true">${col?'▸':'▾'}</span><span class="ico">${s.icon}</span>
-      ${statusDot(s.online?'available':'offline')}<b class="sn">${esc(s.name)}</b><span class="sl">${s.label}</span><span class="pill ${s.status.cls}">${s.status.txt}</span>
-      <span class="smeta">${s.meta.join('<span class="dot">·</span>')}</span>
-      <span class="cnt num">${s.workers.length} worker(s) · <b class="good">${avail}</b> available · <b class="info">${busy}</b> in use</span></div></td></tr>`);
-    if(col)return;
-    if(!ws.length)rows.push(`<tr class="wrow" data-k="e:${esc(s.key)}"><td colspan="9" class="empty ind">${s.empty||'No workers match.'}</td></tr>`);
-    ws.forEach(w=>{
-      const S=workerState(w),i=wInfo(w),r=reasonOf(w,now);
-      const label=w.kind==='pc'?'Worker · PC':(workerGpus(w).length===1?`Worker · GPU${workerGpus(w)[0].index==null?'':' '+workerGpus(w)[0].index}`:'Worker · GPU');
-      const act=r?reasonHTML(r):(w.kind==='pc'?'<span class="muted">idle</span>':`<span class="num">${w.inflight||0}/${w.slots||0}</span> slots busy`);
-      const port=(String(w.url||'').match(/:(\d+)$/)||[])[1];
-      const addr=[w.ip,w.kind!=='pc'&&port?':'+port:'',w.agent||w.version||''].filter(Boolean).join(' · ');
-      rows.push(`<tr class="wrow ws-${S.key}" data-k="w:${esc(s.key)}:${esc(w.name)}">
-        <td class="c-name ind" data-label="Name"><div class="wcell">${statusDot(S.key)}<div class="ell"><b>${enrolledDevice(w)?deviceLink(enrolledDevice(w)):esc(w.name)}</b><span class="sub">${label}</span></div></div></td>
-        <td class="c-st" data-label="State">${workerStatusCell(w)}</td>
-        <td class="c-gpu hide-sm" data-label="GPU"><span class="gpu-chip" title="${esc(i.gpu)}">${esc(i.gpu)}</span></td>
-        <td class="c-vram" data-label="VRAM">${i.used!=null?vbar(i.used,i.tot):`<div class="ib"><span class="vram-chip num">${i.tot!=null?i.tot+' GB':'—'}</span></div>`}</td>
-        <td class="c-util r num" data-label="Usage / success"><span class="ml">util </span>${usageBar('gpu_util',i.util)}${workerGpus(w).map(g=>hostSuccess(w,g)).join('')||successCell({})}</td>
-        <td class="c-mod" data-label="Models / tests">${modelChip(w)}${hostTested(w)}</td>
-        <td class="c-act" data-label="Activity"><div class="ell">${act}</div></td>
-        <td class="c-seen r num" data-label="Last seen">${w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>'}</td>
-        <td class="c-addr hide-sm mono" data-label="Address"><div class="ell">${esc(addr)||'—'}</div></td></tr>`);
-    });
+  const now=NODES.ts,list=[];
+  servers.forEach(s=>{const smatch=smatchF(s);s.workers.filter(w=>wmatch(w)||(smatch&&!stf)).forEach(w=>list.push({s,w}))});
+  list.sort((a,b)=>compareWorkers(a.w,b.w));
+  const rows=list.map(({s,w})=>{
+    const S=workerState(w),i=wInfo(w);
+    const label=w.kind==='pc'?'PC':(workerGpus(w).length===1?`GPU${workerGpus(w)[0].index==null?'':' '+workerGpus(w)[0].index}`:'GPU host');
+    const port=(String(w.url||'').match(/:(\d+)$/)||[])[1];
+    const addr=[w.ip,w.kind!=='pc'&&port?':'+port:'',w.agent||w.version||''].filter(Boolean).join(' · ');
+    return `<tr class="wrow nrow ws-${S.key}" data-k="w:${esc(s.key)}:${esc(w.name)}">
+      <td class="c-name" data-label="Name"><div class="wcell">${statusDot(S.key)}<div class="ell"><b>${enrolledDevice(w)?deviceLink(enrolledDevice(w)):esc(w.name)}</b><span class="sub">${esc(label)} · ${esc(s.name)}</span></div></div></td>
+      <td class="c-st" data-label="Status"><div class="nstat">${workerStatusCell(w)}${nodeActivity(w,now)}</div></td>
+      <td class="c-gpu hide-sm" data-label="GPU"><span class="gpu-chip" title="${esc(i.gpu)}">${esc(i.gpu)}</span></td>
+      <td class="c-vram" data-label="VRAM">${i.used!=null?vbar(i.used,i.tot):`<div class="ib"><span class="vram-chip num">${i.tot!=null?i.tot+' GB':'—'}</span></div>`}</td>
+      <td class="c-util r num" data-label="Usage / success"><span class="ml">util </span>${usageBar('gpu_util',i.util)}${workerGpus(w).map(g=>hostSuccess(w,g)).join('')||successCell({})}</td>
+      <td class="c-mod" data-label="Models / tests">${modelChip(w)}${hostTested(w)}</td>
+      <td class="c-seen r num" data-label="Last seen">${w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>'}</td>
+      <td class="c-addr hide-sm mono" data-label="Address"><div class="ell">${esc(addr)||'—'}</div></td></tr>`;
   });
-  setHTML($('#nt tbody'),rows.join('')||'<tr data-k="none"><td colspan="9" class="empty">No servers match.</td></tr>');
-  document.querySelectorAll('#nt th.sortable').forEach(th=>{th.classList.toggle('sorted',th.dataset.k===NSORT.k);th.classList.toggle('asc',th.dataset.k===NSORT.k&&NSORT.asc)});
+  setHTML($('#nt tbody'),rows.join('')||'<tr data-k="none"><td colspan="8" class="empty">No workers match.</td></tr>');
 }
 function toggleServerRow(row){const k=row.dataset.k;COLL.has(k)?COLL.delete(k):COLL.add(k);try{localStorage.setItem('fleet.collapsed',JSON.stringify([...COLL]))}catch(_){}renderNodes();[...document.querySelectorAll('#nt .srow')].find(r=>r.dataset.k===k)?.focus({preventScroll:true})}
 $('#nt tbody').addEventListener('click',e=>{if(e.target.closest('button,a,input,select,textarea,[role=menu]'))return;const row=e.target.closest('.srow');if(row)toggleServerRow(row)});
@@ -1653,6 +1740,30 @@ function testEmbeddingDetails(r){
   const fields=[['Dimensions',e.dimensions],['Embedding count',e.count],['Related similarity',s.related],['Unrelated A similarity',s.unrelated_a],['Unrelated B similarity',s.unrelated_b]];
   return '<div class="test-embedding"><h4>Embedding result</h4><dl>'+fields.filter(([,v])=>Number.isFinite(v)).map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(k.includes('similarity')?v.toFixed(4):v)+'</dd>').join('')+'</dl><p class="muted">Similarity scores are reported measurements, not a quality verdict.</p></div>';
 }
+/* What a test asked for vs what answered, and the concrete error; overview counts for the Tests tab. */
+function testWhereHTML(d,m,r){
+  if(!r||r.running||r.queued)return '';
+  const a=r.actual||{},sel=r.selected||{},name=id=>{const x=DEV.devices.find(v=>v.id===id);return x?(x.name||x.id):id};
+  const selDev=sel.device||d.id,actDev=a.device||null,mismatch=actDev&&actDev!==selDev;
+  const gpu=a.gpu!=null?'GPU '+esc(a.gpu):'GPU not confirmed';
+  const modelMismatch=a.model&&a.model!==m.name;
+  const err=r.error?(typeof r.error==='string'?r.error:[r.error.code,r.error.message].filter(Boolean).join(': ')):'';
+  const ran=actDev?`Ran on <b class="${mismatch?'warn':''}">${esc(name(actDev))}</b>${a.confirmation&&a.confirmation!=='none'?' <span title="How the answering device was confirmed">('+esc(a.confirmation)+')</span>':''}`:'Answering device <b>not confirmed</b>';
+  return `<div class="t-where"><span>${ran}</span>${mismatch||!actDev?`<span>selected <b>${esc(name(selDev))}</b></span>`:''}<span>${gpu}</span>${modelMismatch?`<span class="warn">answered as ${esc(a.model)}</span>`:''}${err?`<span class="t-err">${esc(err)}</span>`:''}</div>`;
+}
+function renderTestKpis(pairs){
+  const rs=pairs.map(({d,m})=>TEST_RESULTS.get(testKey(d.id,m.name))).filter(Boolean);
+  const v=rs.map(testPresentation),n=k=>v.filter(x=>x.state===k).length;
+  const lat=rs.filter(r=>r.ok&&Number.isFinite(r.elapsed_ms)).map(r=>r.elapsed_ms);
+  const avg=lat.length?lat.reduce((a,b)=>a+b,0)/lat.length:null;
+  setHTML($('#t-kpis'),[
+    kpi('Inventory pairs',fmtN(pairs.length),'device × model pairs with a verified inventory'),
+    kpi('Passed',fmtN(n('ok')),rs.length?Math.round(100*n('ok')/rs.length)+'% of '+rs.length+' tested':'no results yet','',n('ok')?'good':''),
+    kpi('Failed',fmtN(n('error')),n('skipped')?n('skipped')+' skipped / cancelled':'latest result per pair','',n('error')?'bad':''),
+    kpi('Running / queued',`${n('running')}<small> / ${n('queued')}</small>`,'this browser and active batches','',n('running')?'info':''),
+    kpi('Average latency',avg==null?'—':fmtMs(avg),lat.length?'mean of '+lat.length+' passed tests':'no passed tests with a latency'),
+  ].join(''));
+}
 function renderTests(){
   const body=$('#t-table tbody'),active=document.activeElement;
   const focusDetail=active?.closest('.t-detail');
@@ -1660,13 +1771,14 @@ function renderTests(){
   const openDetails=new Set([...body.querySelectorAll('.t-detail details[open]')].map(d=>{const r=d.closest('.t-detail').previousElementSibling;return testKey(r.dataset.device,r.dataset.modelRow)}));
   const focusIndex=focusRow?[...focusRow.querySelectorAll('a,button,[tabindex]')].indexOf(active):-1;
   const expanded=new Set([...body.querySelectorAll('.t-row[aria-expanded="true"]')].map(r=>testKey(r.dataset.device,r.dataset.modelRow)));
+  renderTestKpis(testPairs());
   body.innerHTML=prepareRows(testPairs().map(({d,m})=>{
     const r=TEST_RESULTS.get(testKey(d.id,m.name)),view=testPresentation(r),state=view.state;
     const finished=r?.finished_at_iso||(Number.isFinite(r?.finished_at)?new Date(r.finished_at*1000).toISOString():null);
     const detail=r?JSON.stringify({selected:{...r.selected,gpu:d.gpus,digest:m.digest},actual:r.actual,operation:r.operation,model:r.model,digest:r.digest,confirmation:r.actual?.confirmation,finished_at_iso:finished,elapsed_ms:r.elapsed_ms,ttft_ms:r.operation==='embed'?undefined:r.ttft_ms,embedding:r.embedding,error:r.error},null,2)+'\n\n'+(r.response||''):'No test has been run for this device and model.';
     return `<tr class="t-row" data-device="${esc(d.id)}" data-model-row="${esc(m.name)}" data-status="${state}" tabindex="0" aria-expanded="false">
       <td data-label="Device">${statusDot(deviceState(d))} ${deviceLink(d)}</td><td data-label="GPU">${(d.gpus||[]).map(g=>gpuLabel(g.name)).join(' ')||'not collected'}</td><td data-label="Model">${modelBadge(m.name)}</td>
-      <td data-label="Result">${stateCell(state,view.reason+(finished&&!Number.isNaN(Date.parse(finished))?' · Finished: '+new Date(finished).toLocaleString():''),view.label)}</td>
+      <td data-label="Result">${stateCell(state,view.reason+(finished&&!Number.isNaN(Date.parse(finished))?' · Finished: '+new Date(finished).toLocaleString():''),view.label)}${testWhereHTML(d,m,r)}</td>
       <td data-label="Latency">${Number.isFinite(r?.elapsed_ms)?esc(r.elapsed_ms)+' ms':'—'}</td><td data-label="Generation speed">${r?.operation==='embed'?'<span class="muted">Embedding</span>':Number.isFinite(r?.tokens_per_s)?r.tokens_per_s.toFixed(1)+' tok/s':'—'}</td>
       <td>${testAction(d,m)}</td></tr><tr class="t-detail hide"><td colspan="7"><div class="test-result-detail"><h4>${esc(view.label)}</h4><p>${esc(view.reason)}</p>${testEmbeddingDetails(r)}<details><summary>Technical details</summary><pre>${esc(detail)}</pre></details></div></td></tr>`;
   }).join(''));
@@ -1722,7 +1834,7 @@ const TestProgress={state:null,minimized:false,timer:null,
     $('#t-progress').textContent=text;$('#t-modal-count').textContent=text;$('#t-pill').textContent=text;
     $('#t-modal-progress').innerHTML=testProgressSegments(rows);
     const lanes=new Map();rows.forEach((row,index)=>{const target=testProgressDevice(row,index);if(!lanes.has(target.key))lanes.set(target.key,{...target,rows:[]});lanes.get(target.key).rows.push(row)});
-    $('#t-lanes').innerHTML=[...lanes.values()].map(lane=>{const current=lane.rows.filter(r=>r.status==='running');return `<div class="t-lane" data-device="${esc(lane.label)}"><b>${esc(lane.label)}</b> ${current.length?'<span class="t-spinner" aria-label="Running"></span>':''}${lane.controller?`<div class="muted">Controller: ${esc(lane.controller)}</div>`:''}<p>${current.length?current.map(r=>modelBadge(r.model)).join(' '):'No test running'}</p>${testProgressSegments(lane.rows)}</div>`}).join('');
+    $('#t-lanes').innerHTML=[...lanes.values()].map(lane=>{const current=lane.rows.filter(r=>r.status==='running');return `<div class="t-lane" data-device="${esc(lane.label)}"><b>${esc(lane.label)}</b> ${current.length?'<span class="t-spinner" aria-label="Running"></span>':''}<p>${current.length?current.map(r=>modelBadge(r.model)).join(' '):'No test running'}</p>${testProgressSegments(lane.rows)}</div>`}).join('');
     for(const row of rows){
       const key=testKey(row.device,row.model),meta={id:state.batch_id,started:Number.isFinite(state.started)?state.started*1000:null};
       if(row.result)mergeTestResult(key,row.result,meta);
@@ -1783,23 +1895,9 @@ function detailChart(key,s,h,label=''){
 }
 let WORKLOADS=null,WORKLOADS_LOADING=false;
 function renderWorkloads(data,error=false){
-  const box=$('#work-lanes');
-  if(error||!data?.collected||!Array.isArray(data.items)){
-    $('#work-count').textContent=error?'Queue feed unavailable':'Queue inventory unavailable';
-    $('#work-note').textContent='A current request inventory could not be retrieved.';
-    setHTML(box,'<div class="work-empty">Individual queue items are unavailable. Aggregate routing counters do not identify requests.</div>');return;
-  }
-  WORKLOADS=data;
-  const items=data.items.filter(x=>['queued','running'].includes(x.status));
-  const running=items.filter(x=>x.status==='running').length,queued=items.length-running;
-  $('#work-count').textContent=running+' running · '+queued+' queued';
-  $('#work-note').textContent=(data.complete===true?'All reported items shown. ':'Partial inventory — diagnostic batches only; single tests and normal inference are not listed. ')+(Number.isFinite(data.observed_at)?'Snapshot '+new Date(data.observed_at*1000).toLocaleTimeString()+'. ':'')+'Open or hover over an item for details.';
-  if(!items.length){setHTML(box,'<div class="work-empty">No queued or running requests reported in this snapshot.</div>');return}
-  const groups=new Map();for(const item of items){const key=item.resource_key||'unassigned';if(!groups.has(key))groups.set(key,[]);groups.get(key).push(item)}
-  const opened=new Set([...box.querySelectorAll('details[open]')].map(x=>x.dataset.k));
-  const age=(item)=>{const stamp=item.status==='running'?item.started_at:item.enqueued_at;return Number.isFinite(stamp)&&Number.isFinite(data.observed_at)?Math.max(0,Math.floor(data.observed_at-stamp))+'s '+(item.status==='running'?'elapsed':'waiting'):'time not reported'};
-  const itemHTML=item=>{const fields=[['Request',item.id],['Device',item.device_label||item.device],['GPU',item.gpu_label??item.gpu_index],['Model',item.model],['State',item.status],['Wait reason',item.wait_reason],['Queued at',Number.isFinite(item.enqueued_at)?new Date(item.enqueued_at*1000).toLocaleString():null],['Started at',Number.isFinite(item.started_at)?new Date(item.started_at*1000).toLocaleString():null]];return `<details class="work-item" data-k="${esc(item.id)}" data-status="${esc(item.status)}" ${opened.has(String(item.id))?'open':''}><summary><span>${modelBadge(item.model||'Model not reported')}</span><span class="work-age">${esc(age(item))}</span></summary><div class="work-detail"><dl>${fields.filter(([,v])=>v!=null&&v!=='').map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(v)+'</dd>').join('')}</dl></div></details>`};
-  setHTML(box,[...groups.entries()].map(([key,rows])=>{const sample=rows[0],label=key==='unassigned'?'Resource not reported':(sample.device_label||sample.device||'Device not reported')+' · '+(sample.gpu_label||(sample.gpu_index!=null?'GPU '+sample.gpu_index:'GPU not reported'));return `<article class="work-lane" data-k="${esc(key)}"><header><b>${esc(label)}</b><span class="work-muted">${rows.length} requests</span></header><div class="work-columns">${['running','queued'].map(state=>{const lane=rows.filter(x=>x.status===state);return `<section class="work-column"><h3>${state} · ${lane.length}</h3>${lane.map(itemHTML).join('')||'<p class="work-muted">None reported</p>'}</section>`}).join('')}</div></article>`}).join(''));
+  /* Diagnostic batch rows are drawn in the top Live queue (FLEET-QUEUE block); this only stores them. */
+  if(error||!data?.collected||!Array.isArray(data.items)){FQ.diagErr=true;FQ.diag=[];return}
+  WORKLOADS=data;FQ.diagErr=false;FQ.diag=data.items.filter(x=>['queued','running'].includes(x.status));
 }
 function detailEvents(rows){
   return rows?.length?rows.map(e=>{
@@ -2251,7 +2349,9 @@ function flAnimate(before){
   document.querySelectorAll('#fleet-live .fl-box[data-k]').forEach(el=>nowBoxes.set(el.dataset.k,el));
   document.querySelectorAll('#fleet-live .fl-chip[data-k]').forEach(el=>nowChips.set(el.dataset.k,el));
   const slide=(sel,old,pre)=>document.querySelectorAll(sel).forEach(el=>{const o=old.get(el.dataset.k);if(!o)return;const n=el.getBoundingClientRect(),dx=o.left-n.left,dy=o.top-n.top;if(Math.abs(dx)>1||Math.abs(dy)>1)jobs.push(()=>flSlide(el,dx,dy,pre+el.dataset.k))});
-  slide('#fl-grid>[data-k]',before.cards,'card:');slide('#fl-pcs>[data-k]',before.pcs,'pc:');
+  /* cards never slide across each other: a moved card changes place at once and fades in (no overlap at any width) */
+  const settle=(sel,old,pre)=>document.querySelectorAll(sel).forEach(el=>{const o=old.get(el.dataset.k);if(!o)return;const n=el.getBoundingClientRect();if(Math.abs(o.left-n.left)>1||Math.abs(o.top-n.top)>1)jobs.push(()=>{const a=el.animate([{opacity:.35},{opacity:1}],{duration:380,easing:'ease-out'});FL.anim.set(pre+el.dataset.k,a);a.onfinish=a.oncancel=()=>FL.anim.delete(pre+el.dataset.k)})});
+  settle('#fl-grid>[data-k]',before.cards,'card:');settle('#fl-pcs>[data-k]',before.pcs,'pc:');
   for(const [key,b] of before.boxes){
     const el=nowBoxes.get(key);
     if(el){
@@ -2262,7 +2362,7 @@ function flAnimate(before){
     }
     const rid=FL.reqOf.get(key),chip=rid?nowChips.get(String(rid)):null;
     if(chip&&!before.chips.has(String(rid))){const to=chip.getBoundingClientRect(),go=flHold(chip);jobs.push(()=>flFly(b.node,b.rect,to,go))}
-    else jobs.push(()=>flFly(b.node,b.rect,null));
+    else{const r=rid&&((FL.live&&FL.live.routes)||[]).find(x=>String(x.request_id)===String(rid)&&x.device_name),k=r&&(FL.hostKey.get(r.device_name)||r.device_name),card=k&&document.querySelector('#fleet-live .fl-card[data-anchor="'+CSS.escape(k)+'"]');jobs.push(()=>flFly(b.node,b.rect,card?card.getBoundingClientRect():null))}
   }
   for(const [key,el] of nowBoxes)if(!before.boxes.has(key)){el.classList.add('fl-drop');el.addEventListener('animationend',()=>el.classList.remove('fl-drop'),{once:true})}
   jobs.forEach(j=>j());
@@ -2285,30 +2385,32 @@ function flRender(){
   const before=motion?flSnapshot():null;
   FL.anim.forEach(a=>a.cancel());FL.anim.clear();
   const entries=(live&&live.queue&&live.queue.entries)||[];
-  const cards=flSortCards(flMachines(live,flCards(live,ov)),live,FL.order);FL.order=cards.map(c=>c.key);
+  const cards=fqHoldOrder('m',flMachines(live,flCards(live,ov)),c=>c.key,l=>flSortCards(l,live,FL.order));FL.order=cards.map(c=>c.key);
   FL.hostKey=new Map(cards.flatMap(c=>flMembers(c).map(m=>[m.name,c.key])));
   const split=flSplitQueue(entries,new Set(cards.flatMap(c=>flMembers(c).map(m=>m.key)))),last=flLastRoutes(live);
   $('#fleet-live').classList.toggle('fl-stale',!!FL.failed);
   $('#fl-sample').classList.toggle('hide',!(live&&live.sample===true));
   setHTML($('#fl-kpis'),flKpis(live,cards));
-  setHTML($('#fl-grid'),cards.length?cards.map(c=>flCardHTML(c,epoch,flMachineLast(c,last),split.stack)).join(''):'<p class="fl-empty">'+(ov?'No GPU hosts reported':'Waiting for fleet overview')+'</p>');
-  const pcs=flSortPcs((live&&live.pcs)||[],live,FL.pcOrder),sites=(live&&live.sites)||[];FL.pcOrder=pcs.map(flPcKey);
+  setHTML($('#fl-grid'),cards.length?cards.map(c=>fqMarkIdle(flCardHTML(c,epoch,flMachineLast(c,last),new Map()),fqIdleHost(c,entries))).join(''):'<p class="fl-empty">'+(ov?'No GPU hosts reported':'Waiting for fleet overview')+'</p>');
+  const pcs=fqHoldOrder('p',(live&&live.pcs)||[],flPcKey,l=>flSortPcs(l,live,FL.pcOrder)),sites=(live&&live.sites)||[];FL.pcOrder=pcs.map(flPcKey);
   $('#fl-pcsec').classList.toggle('hide',!pcs.length&&!sites.length);
   setHTML($('#fl-pchead'),pcs.length||sites.length?flPcHeadHTML(pcs,sites,epoch):'');
-  setHTML($('#fl-pcs'),pcs.map(p=>flPcCardHTML(p,epoch)).join(''));
-  setHTML($('#fl-qlane'),split.lane.map(e=>flBoxHTML(e,epoch,false)).join(''));
+  setHTML($('#fl-pcs'),pcs.map(p=>fqMarkIdle(flPcCardHTML(p,epoch),fqIdlePc(p))).join(''));
+  const qitems=fqRenderLane(live,epoch),qdiag=qitems.filter(q=>q.kind==='diagnostic').length;
   for(const e of entries)if(e.request_id)FL.reqOf.set(flQKey(e),e.request_id);
   if(FL.reqOf.size>600)FL.reqOf.clear();
   const assigned=entries.length-split.lane.length,collected=live&&live.collected&&live.collected.queue;
-  $('#fl-qcount').textContent=!live?'waiting for feed':split.lane.length+' unassigned'+(assigned?' · '+assigned+' waiting on a GPU':'')+(collected?'':' · from route events');
+  $('#fl-qcount').textContent=!live?'waiting for feed':entries.length+' waiting'+(assigned?' · '+assigned+' assigned to one GPU':'')+(qdiag?' · '+qdiag+' diagnostic':'')+(collected?'':' · from route events')+(FQ.diagErr?' · diagnostic feed unavailable':'');
   $('#fl-qnote').textContent=live&&live.queue&&live.queue.source?'source: '+live.queue.source:'';
-  const empty=$('#fl-qempty');empty.hidden=split.lane.length>0;
-  empty.textContent=!live?'Waiting for feed':(live.queue.source==='not collected'?'Queue not collected':assigned?'No unassigned requests · '+assigned+' already waiting on a GPU (see the stacks below)':'Queue empty · requests are getting a slot straight away');
+  const empty=$('#fl-qempty');empty.hidden=qitems.length>0;
+  empty.textContent=!live?'Waiting for feed':(live.queue.source==='not collected'?'Queue not collected':'Queue empty · requests are getting a slot straight away · no diagnostic rows waiting');
   const unrep=$('#fl-unrep'),un=(live&&live.unattributed_inflight)||[],nr=(live&&live.not_reported)||[];
   unrep.classList.toggle('hide',!un.length&&!nr.length);setHTML(unrep,flUnrepHTML(un,nr,epoch));
   flRenderTicker(live);
   flDrawStatic();
+  fqWoke();
   if(before)flAnimate(before);
+  fqRefreshDrawer();
   if(live)flRoutePulses(live);
   flTick();
 }
@@ -2340,6 +2442,216 @@ addEventListener('resize',()=>{if(tab==='live')flDrawStatic()});
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&tab==='live'){FL.primed=false;flKick()}});
 if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{if(tab==='live')flDrawStatic()}).observe($('#fl-stage'));
 /* FLEET-LIVE-END */
+/* FLEET-QUEUE-BEGIN: one top queue for every waiting request (admission queue + diagnostic batch rows).
+   Boxes are draggable to reorder them on screen only (the front's order is unchanged), hover shows the
+   details, click opens them in the Events drawer with the routing context the live feed carries. */
+const FQ={order:[],sel:null,selItem:null,drag:null,diag:[],diagAt:null,diagErr:null,idle:new Set(),items:[]};
+function fqItems(live,epoch){
+  const out=[];
+  for(const e of ((live&&live.queue&&live.queue.entries)||[])){
+    const w=flNum(e.wait_s);
+    out.push({key:flQKey(e),kind:'inference',model:e.model||null,client:e.client||null,priority:e.priority||null,status:'queued',
+      since:w!=null?epoch-w:null,request_id:e.request_id||null,position:e.position??null,targets:e.targets||[],any:!!e.any_capable,
+      target:flTarget(e),model_source:e.model_source||null});
+  }
+  for(const d of FQ.diag){
+    const st=d.status==='running'?d.started_at:d.enqueued_at;
+    const gpu=d.gpu_label||(d.gpu_index!=null?'GPU '+d.gpu_index:null);
+    out.push({key:'diag:'+d.id,kind:'diagnostic',model:d.model||null,client:'diagnostic batch',priority:null,status:d.status,
+      since:Number.isFinite(st)?st:null,request_id:null,batch:String(d.id).split(':')[0],device:d.device_label||d.device||null,gpu,
+      target:(d.status==='running'?'running on ':'for ')+(d.device_label||d.device||'device not reported')+(gpu?' · '+gpu:''),reason:d.wait_reason||null});
+  }
+  const idx=new Map(FQ.order.map((k,i)=>[k,i]));
+  const sorted=out.map((it,i)=>({it,i})).sort((a,b)=>{const x=idx.has(a.it.key)?idx.get(a.it.key):1e6+a.i,y=idx.has(b.it.key)?idx.get(b.it.key):1e6+b.i;return x-y}).map(x=>x.it);
+  FQ.order=FQ.order.filter(k=>out.some(it=>it.key===k));
+  return sorted;
+}
+function fqStateText(it){
+  if(it.kind==='diagnostic')return it.status==='running'?'running':'queued';
+  return (it.position!=null?'#'+it.position+' · ':'')+(it.priority||'waiting');
+}
+function fqBoxHTML(it){
+  const model=it.model||'model not collected';
+  const wait=it.since!=null?'<span class="fq-wait" data-el="'+it.since.toFixed(1)+'"></span>':'<span class="fq-wait">wait not reported</span>';
+  return '<div class="fl-box fq-box'+(it.model?'':' nm')+(it.kind==='diagnostic'?' fq-diag':'')+(it.status==='running'?' fq-run':'')+(FQ.sel===it.key?' fq-sel':'')+'" data-k="'+esc(it.key)+'" role="listitem" tabindex="0"'
+   +' aria-label="'+esc(model+' · '+(it.client||'client not collected')+' · '+fqStateText(it)+' · '+(it.reason||it.target))+'" style="--hue:'+(it.model?modelHue(it.model):200)+'">'
+   +'<span class="fl-cube"><span class="fl-f fl-ff"><span class="fq-grip" aria-hidden="true" title="Drag to reorder (on screen only)">⠿</span>'
+   +'<span class="fq-top">'+modelBadge(model)+wait+'</span>'
+   +'<span class="fq-line fq-two"><span class="fq-cl"><span class="fq-tag">'+(it.kind==='diagnostic'?'diag':'req')+'</span><b title="'+esc(it.client||'client not collected')+'">'+esc(it.client||'client not collected')+'</b></span><span class="fq-st">'+esc(fqStateText(it))+'</span></span>'
+   +'<span class="fq-line fq-tgt" title="'+esc(it.reason||it.target)+'">'+esc(it.reason?'⏳ '+it.reason:'→ '+it.target)+'</span>'
+   +'</span><span class="fl-f fl-ft"></span><span class="fl-f fl-fs"></span></span><span class="fl-shadow"></span></div>';
+}
+function fqFields(it){
+  const now=Date.now()/1000;
+  return [['Kind',it.kind==='diagnostic'?'Diagnostic batch row':'Inference request'],['Model',it.model||'not collected'],['Client',it.client||'not collected'],
+    ['State',fqStateText(it)],['Wait',it.since!=null?dur(now-it.since):'not reported'],
+    ...(it.kind==='diagnostic'?[['Device',it.device||'not reported'],['GPU',it.gpu||'not reported'],['Wait reason',it.reason||'not reported'],['Batch',it.batch]]
+      :[['Target',it.target],['Candidates',it.any?'any capable GPU':(it.targets.length?it.targets.join(', '):'not collected')],['Request',it.request_id||'not collected']])];
+}
+const fqDL=rows=>'<dl class="fq-dl">'+rows.map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+(typeof v==='object'&&v&&v.html?v.html:esc(v))+'</dd>').join('')+'</dl>';
+/* Routing context for one request id from the live feed: route phases carry device/GPU/fallback; routing
+   decisions carry no request id, so the nearest one with the same model (and client) is shown and labelled. */
+function fqContext(rid,it){
+  const live=FL.live||{},routes=rid?(live.routes||[]).filter(r=>String(r.request_id)===String(rid)):[];
+  let card=null;for(const c of (live.hosts||[]))for(const x of (c.inflight||[]))if(String(x.request_id)===String(rid))card={host:c.name,x};
+  for(const p of (live.pcs||[]))for(const x of (p.inflight||[]))if(String(x.request_id)===String(rid))card={host:p.name,x};
+  const r=routes.slice().sort((a,b)=>(b.ts||0)-(a.ts||0))[0]||null;
+  const model=(it&&it.model)||(r&&r.model)||(card&&card.x.model),client=it&&it.client,t0=(it&&it.since)||(r&&r.queued_at)||null;
+  const host=(r&&r.device_name)||(card&&card.host)||(it&&it.targets&&it.targets.length===1?it.targets[0]:null);
+  const dec=(live.decisions||[]).filter(d=>d.model&&model&&d.model===model&&(!client||!d.client||d.client===client)&&(!host||!d.host||d.host===host)&&(t0==null||Math.abs((d.ts||0)-t0)<120))
+    .sort((a,b)=>Math.abs((a.ts||0)-(t0||a.ts||0))-Math.abs((b.ts||0)-(t0||b.ts||0)))[0]||null;
+  return {r,card,dec,routes};
+}
+function fqDrawerHTML(it,rid){
+  const c=fqContext(rid||(it&&it.request_id),it),r=c.r,x=c.card&&c.card.x;
+  const model=(it&&it.model)||(r&&r.model)||(x&&x.model);
+  const head=it?(FQ.items.some(q=>q.key===it.key)?'Waiting in the queue':'Left the queue'):(x?'Running':'Request');
+  const dev=(r&&r.device_name)||(c.card&&c.card.host)||(it&&it.kind==='diagnostic'?it.device:null);
+  const gpu=r&&r.gpu_index!=null?'GPU '+r.gpu_index:x&&x.gpu_index!=null?'GPU '+x.gpu_index:(it&&it.gpu)||null;
+  const fb=(r&&(r.from_device_name||r.from_device))||(x&&x.rerouted_from)||null;
+  const rows=[['Selected device',dev||(it&&it.kind!=='diagnostic'?(it.targets.length===1?it.targets[0]+' (assigned, not started)':'not selected yet'):'not reported')],
+    ['GPU',gpu||'not reported'],['Model',{html:model?modelBadge(model):'not collected'}],
+    ['Wait',r&&Number.isFinite(r.wait_ms)?fmtMs(r.wait_ms):(it&&it.since!=null?dur(Date.now()/1000-it.since)+(head==='Waiting in the queue'?' so far':''):'not reported')],
+    ['Outcome',r?(flOut(r.outcome).t+' · '+(r.state||'state not reported')):(x?'running':'no route event yet')],
+    ['Latency',r&&Number.isFinite(r.latency_ms)?fmtMs(r.latency_ms):'not reported'],
+    ['Fallback',fb?'rerouted from '+fb:'no fallback recorded'],
+    ...(r&&r.attribution_basis?[['PC match',r.attribution_basis]]:[]),...(r&&r.why?[['Route note',r.why]]:[])];
+  return '<div class="fq-detail" id="fq-detail"><button class="fq-back" type="button" data-fq-back>← All events</button>'
+   +'<small style="display:block;margin-top:10px;color:var(--muted-foreground)">Live item · '+esc(head)+'</small><h3>'+esc(model||'model not collected')+'</h3>'
+   +(it?'<h4>Queue item</h4>'+fqDL(fqFields(it)):'')
+   +'<h4>Routing</h4>'+fqDL(rows)
+   +'<h4>Routing decision</h4>'+(c.dec?fqDL([['Time',hhmm(c.dec.ts)],['Outcome',flOut(c.dec.outcome).t],['Host',c.dec.host||'not recorded'],['Client',c.dec.client||'not recorded'],['Reason',c.dec.why||'no reason recorded']])
+      +'<p class="fq-note">Decisions carry no request id: this is the nearest decision for the same model'+(it&&it.client?', client':'')+' and host within 2 minutes, so it may belong to a sibling request.</p>':'<p class="fq-note">No matching routing decision (same model'+(it&&it.client?', client':'')+' and host, within 2 minutes) in the recent decisions.</p>')
+   +(c.routes.length>1?'<h4>Route phases</h4>'+fqDL(c.routes.slice().sort((a,b)=>(a.ts||0)-(b.ts||0)).map(p=>[hhmm(p.ts),(p.state||'?')+' · '+(p.device_name||'device not reported')])):'')
+   +'</div>';
+}
+function fqOpen(it,rid){
+  FQ.sel=it?it.key:null;FQ.selItem=it||null;FQ.selRid=rid||(it&&it.request_id)||null;
+  $('#ev-drawer-list').innerHTML=fqDrawerHTML(it,FQ.selRid);toggleDrawer(true);
+  document.querySelectorAll('#fl-qlane .fq-box').forEach(b=>b.classList.toggle('fq-sel',b.dataset.k===FQ.sel));
+}
+function fqRefreshDrawer(){
+  if(!$('#fq-detail')||$('#ev-drawer').getAttribute('aria-hidden')!=='false')return;
+  const it=FQ.items.find(q=>q.key===FQ.sel)||FQ.selItem;if(it)FQ.selItem=it;
+  const html=fqDrawerHTML(it,FQ.selRid);const box=$('#ev-drawer-list');if(box._fq!==html){box.innerHTML=html;box._fq=html}
+}
+const fqPop=document.createElement('div');fqPop.id='fq-pop';fqPop.hidden=true;fqPop.setAttribute('role','tooltip');document.body.append(fqPop);
+function fqShowPop(el){
+  const it=FQ.items.find(q=>q.key===el.dataset.k);if(!it||FQ.drag)return;
+  fqPop.innerHTML='<b>'+esc(it.model||'model not collected')+'</b>'+fqDL(fqFields(it))+'<div class="fq-note">Click for routing details · drag ⠿ to reorder on screen</div>';
+  fqPop.hidden=false;const r=el.getBoundingClientRect(),w=fqPop.offsetWidth,h=fqPop.offsetHeight;
+  let left=Math.min(Math.max(8,r.left),innerWidth-w-8),top=r.bottom+6;if(top+h>innerHeight-8)top=Math.max(8,r.top-h-6);
+  fqPop.style.left=left+'px';fqPop.style.top=top+'px';
+}
+function fqHidePop(){fqPop.hidden=true}
+function fqRenderLane(live,epoch){
+  FQ.items=fqItems(live,epoch);
+  if(!FQ.drag)setHTML($('#fl-qlane'),FQ.items.map(fqBoxHTML).join(''));
+  return FQ.items;
+}
+/* drag to reorder: the box moves inside the lane while the pointer crosses other boxes; order is kept per session */
+function fqDragStart(e,box){
+  if(e.button>0)return;
+  const onGrip=!!e.target.closest('.fq-grip');if(e.pointerType==='touch'&&!onGrip)return;
+  FQ.drag={box,x:e.clientX,y:e.clientY,moved:false,id:e.pointerId};
+}
+function fqDragMove(e){
+  const d=FQ.drag;if(!d||e.pointerId!==d.id)return;
+  if(!d.moved){if(Math.hypot(e.clientX-d.x,e.clientY-d.y)<6)return;d.moved=true;d.box.classList.add('fq-dragging');fqHidePop();try{d.box.setPointerCapture(e.pointerId)}catch(_){}}
+  e.preventDefault();
+  const lane=$('#fl-qlane'),boxes=[...lane.querySelectorAll('.fq-box')].filter(b=>b!==d.box);
+  let before=null;for(const b of boxes){const r=b.getBoundingClientRect();if(e.clientY<r.top-4)continue;if(e.clientY>r.bottom+4)continue;if(e.clientX<r.left+r.width/2){before=b;break}}
+  if(!before){const firstBelow=boxes.find(b=>b.getBoundingClientRect().top>e.clientY+4);before=firstBelow||null}
+  if(before!==d.box.nextSibling)lane.insertBefore(d.box,before);
+}
+function fqDragEnd(e){
+  const d=FQ.drag;if(!d||(e&&e.pointerId!==d.id))return;FQ.drag=null;
+  if(d.moved){d.box.classList.remove('fq-dragging');FQ.order=[...$('#fl-qlane').querySelectorAll('.fq-box')].map(b=>b.dataset.k);d.box._noclick=true;fqHint()}
+}
+function fqMove(box,dir){
+  const keys=FQ.items.map(q=>q.key),i=keys.indexOf(box.dataset.k),j=i+dir;if(i<0||j<0||j>=keys.length)return;
+  [keys[i],keys[j]]=[keys[j],keys[i]];FQ.order=keys;FQ.items=fqItems(FL.live,Date.now()/1000);
+  setHTML($('#fl-qlane'),FQ.items.map(fqBoxHTML).join(''));const nb=$('#fl-qlane').querySelector('[data-k="'+CSS.escape(keys[j])+'"]');if(nb)nb.focus();fqHint();
+}
+function fqHint(){const h=$('#fq-hint');if(h)h.innerHTML=FQ.order.length?'Custom order on this screen only · <button type="button" class="fq-reset" data-fq-reset>Reset</button>':'Drag ⠿ or Alt+←/→ to reorder on screen · click a box for details'}
+(function fqWire(){
+  const lane=$('#fl-qlane');if(!lane)return;
+  const head=$('#fl-queue .fl-lane-head');if(head&&!$('#fq-hint'))head.insertAdjacentHTML('beforeend','<span id="fq-hint" class="fq-hint"></span>');fqHint();
+  lane.addEventListener('pointerdown',e=>{const b=e.target.closest('.fq-box');if(b)fqDragStart(e,b)});
+  addEventListener('pointermove',fqDragMove,{passive:false});addEventListener('pointerup',fqDragEnd);addEventListener('pointercancel',e=>{const d=FQ.drag;if(d){d.box.classList.remove('fq-dragging');FQ.drag=null}});
+  lane.addEventListener('click',e=>{const b=e.target.closest('.fq-box');if(!b)return;if(b._noclick){b._noclick=false;return}const it=FQ.items.find(q=>q.key===b.dataset.k);if(it){fqHidePop();fqOpen(it)}});
+  lane.addEventListener('keydown',e=>{const b=e.target.closest('.fq-box');if(!b)return;if(e.key==='Enter'||e.key===' '){e.preventDefault();const it=FQ.items.find(q=>q.key===b.dataset.k);if(it)fqOpen(it)}else if(e.altKey&&(e.key==='ArrowLeft'||e.key==='ArrowRight')){e.preventDefault();fqMove(b,e.key==='ArrowLeft'?-1:1)}});
+  lane.addEventListener('pointerover',e=>{const b=e.target.closest('.fq-box');if(b&&e.pointerType!=='touch')fqShowPop(b)});
+  lane.addEventListener('pointerout',e=>{const b=e.target.closest('.fq-box');if(b&&!b.contains(e.relatedTarget))fqHidePop()});
+  lane.addEventListener('focusin',e=>{const b=e.target.closest('.fq-box');if(b)fqShowPop(b)});lane.addEventListener('focusout',fqHidePop);
+  addEventListener('scroll',fqHidePop,{passive:true});
+  $('#fl-queue').addEventListener('click',e=>{if(e.target.closest('[data-fq-reset]')){FQ.order=[];fqHint();flRender()}});
+  for(const id of ['#fl-grid','#fl-pcs'])$(id).addEventListener('click',e=>{const c=e.target.closest('.fl-chip[data-k]');if(!c||c.dataset.k==='ghost')return;fqOpen(null,c.dataset.k)});
+  $('#ev-drawer-list').addEventListener('click',e=>{if(e.target.closest('[data-fq-back]')){FQ.sel=null;FQ.selItem=null;FQ.selRid=null;renderDrawerEvents();document.querySelectorAll('#fl-qlane .fq-sel').forEach(b=>b.classList.remove('fq-sel'))}},true);
+})();
+/* Re-rank at most every 6 s; in between keep the shown order (new cards go last, gone ones drop out). */
+const FQ_HOLD={};
+function fqHoldOrder(id,list,key,sort){
+  const h=FQ_HOLD[id],now=Date.now();
+  if(!h||now-h.at>6000){const out=sort(list);FQ_HOLD[id]={at:now,order:out.map(key)};return out}
+  const idx=new Map(h.order.map((k,i)=>[k,i]));
+  const out=list.slice().sort((a,b)=>(idx.has(key(a))?idx.get(key(a)):1e6)-(idx.has(key(b))?idx.get(key(b)):1e6));
+  h.order=out.map(key);return out;
+}
+/* Idle = nothing in flight and nothing waiting for it: the card collapses to a compact box. */
+function fqIdleHost(c,entries){
+  const D=flMembers(c).map(flMemberData),names=new Set(flMembers(c).map(m=>m.name));
+  return D.every(d=>d.used===0&&!(d.q>0))&&!entries.some(e=>(e.targets||[]).length===1&&names.has(e.targets[0]));
+}
+const fqIdlePc=p=>flNum(p.inflight_count)===0&&!(p.inflight||[]).length&&!(flNum(p.queue_depth)>0);
+function fqMarkIdle(html,idle,key){return idle?html.replace('<article class="fl-card ','<article class="fl-card fl-idle '):html}
+function fqWoke(){
+  const now=new Set();document.querySelectorAll('#fl-grid>.fl-card,#fl-pcs>.fl-card').forEach(el=>{if(el.classList.contains('fl-idle'))now.add(el.dataset.k);else if(FQ.idle.has(el.dataset.k)&&!flReduced()){el.classList.add('fq-woke');el.addEventListener('animationend',()=>el.classList.remove('fq-woke'),{once:true})}});
+  FQ.idle=now;
+}
+/* FLEET-QUEUE-END */
+/* ACHIEVEMENTS-BEGIN: five awards measured from events.db (GET /gpu/achievements); no number is made up here. */
+const ACH={data:null,window:'7d',loading:false,err:null};
+const ACH_ICON={
+  zeus:'<path d="M13 2 4 14h7l-1 8 9-12h-7z" fill="currentColor"/>',
+  hammer:'<path d="M3 8l5-5 4 4-2 2 9 9-3 3-9-9-2 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
+  aegis:'<path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m8.5 12 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  falcon:'<path d="M2 12c6-1 9-5 12-9 0 4-1 7-3 9l10 1-11 2c-2 3-5 5-8 6 2-3 3-5 3-7z" fill="currentColor"/>',
+  atlas:'<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" fill="none" stroke="currentColor" stroke-width="1.6"/>'};
+function achFmt(v,unit){if(v==null)return '—';return unit==='tok/s'||unit==='req/h'?(v>=100?Math.round(v):v.toFixed(1)):v.toFixed(1)}
+function achRange(a){const f=t=>new Date(t*1000).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});return f(a.since)+' → '+f(a.until)}
+function achCardHTML(a){
+  const w=a.winner,isModel=a.id==='zeus'||a.id==='atlas',pct=a.unit.startsWith('%');
+  const nm=w?(isModel?modelBadge(w.name):a.id==='falcon'?modelBadge(w.model)+' <span class="muted">on '+esc(w.worker)+'</span>':esc(w.name)):'';
+  const n=w?(a.id==='aegis'?fmtN(w.available)+' of '+fmtN(w.samples)+' samples available':a.id==='falcon'?fmtN(w.samples)+' speed readings':a.id==='atlas'?fmtN(w.requests)+' requests':fmtN(w.ok)+' ok · '+fmtN(w.fail)+' failed'+(w.neutral?' · '+fmtN(w.neutral)+' not counted':'')):'';
+  return '<article class="ach-card '+esc(a.id)+'" data-k="'+esc(a.id)+'"><div class="ach-top"><span class="ach-ico"><svg viewBox="0 0 24 24" aria-hidden="true">'+(ACH_ICON[a.id]||'')+'</svg></span><div><h3>'+esc(a.title)+'</h3><small>'+esc(a.metric)+'</small></div></div>'
+   +(w?'<div class="ach-win"><span class="ach-name">'+nm+'</span><span class="ach-val">'+achFmt(w.value,a.unit)+'<small>'+esc(a.unit)+'</small></span></div>'
+      +(pct?'<div class="ach-bar" role="img" aria-label="'+esc(w.value+' '+a.unit)+'"><i style="width:'+Math.max(0,Math.min(100,w.value))+'%"></i></div>':'')
+      +'<div class="ach-meta"><span>'+esc(n)+'</span></div>'
+      +(a.runners_up.length?'<ol class="ach-runners" aria-label="Runners-up">'+a.runners_up.map((r,i)=>'<li><span>'+(i+2)+'. '+esc(r.name)+'</span><span class="tnum">'+achFmt(r.value,a.unit)+' '+esc(a.unit)+' · n='+fmtN(r.samples)+'</span></li>').join('')+'</ol>':'')
+     :'<div class="ach-none">No winner in this window: no candidate reached '+fmtN(a.min_samples)+' samples ('+a.candidates+' candidate'+(a.candidates===1?'':'s')+' seen, '+fmtN(a.samples)+' samples in total).</div>')
+   +'<div class="ach-meta"><span>Window <b>'+esc(achRange(a))+'</b></span><span>Samples <b>'+fmtN(a.samples)+'</b></span><span>Minimum <b>'+fmtN(a.min_samples)+'</b></span><span>Eligible <b>'+a.eligible+' / '+a.candidates+'</b></span></div>'
+   +'<p class="ach-def">'+esc(a.definition)+'</p></article>';
+}
+function renderAchievements(){
+  const box=$('#ach-grid');if(!box)return;
+  if(ACH.err&&!ACH.data){setHTML(box,'<div class="ach-none" data-k="err">Achievements unavailable: '+esc(ACH.err)+'</div>');return}
+  if(!ACH.data){setHTML(box,'<div class="ach-none" data-k="wait">Loading measured awards…</div>');return}
+  const d=ACH.data;
+  if(d.available===false){setHTML(box,'<div class="ach-none" data-k="err">Events database unavailable'+(d.error?': '+esc(d.error):'')+'</div>');return}
+  setHTML(box,(d.awards||[]).map(achCardHTML).join(''));
+  setText($('#ach-foot'),'Measured from '+(d.source||'events')+' · '+fmtN(d.requests_counted)+' client requests in the window · refreshed '+new Date().toLocaleTimeString()+(ACH.err?' · last refresh failed: '+ACH.err:''));
+}
+async function loadAchievements(){
+  if(ACH.loading)return;ACH.loading=true;
+  try{const r=await fetch('/gpu/achievements?window='+encodeURIComponent(ACH.window),{cache:'no-store',signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error('HTTP '+r.status);ACH.data=await r.json();ACH.err=null}
+  catch(e){ACH.err=String(e.message||e)}
+  finally{ACH.loading=false}
+  renderAchievements();
+}
+$('#ach-window').onchange=e=>{ACH.window=e.target.value;ACH.data=null;renderAchievements();loadAchievements()};
+setInterval(()=>{if(tab==='achievements'&&!document.hidden)loadAchievements()},60000);
+/* ACHIEVEMENTS-END */
 
 function refreshThemeCharts(){Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];for(const k in WCOL)delete WCOL[k];if(OV){renderKPIs(OV);renderTraffic(OV);renderGpuPanels()}}
 function applyTheme(value){let saved='dark';try{saved=localStorage.getItem('fleetTheme')||'dark'}catch(_){}
@@ -2355,7 +2667,7 @@ async function routeHash(){
   if(parts[0]==='device'||parts[0]==='gpu'){
     show('nodes');history.replaceState(null,'','#'+h);$('#tab-nodes').classList.add('hide');const panel=$('#device-detail');panel.classList.remove('hide');panel.textContent='Loading device…';
     try{const r=await fetch('/gpu/devices/'+encodeURIComponent(decodeURIComponent(parts[1])));if(!r.ok)throw Error('Device unavailable');const d=await r.json();d._receivedAt=performance.now();if(location.hash==='#'+h)renderDeviceDetail(d,parts[0]==='gpu'?decodeURIComponent(parts[2]):null,'#'+h)}catch(e){if(location.hash==='#'+h)panel.textContent=String(e)}
-  }else{if(h==='events'&&raw.includes('?')){const q=new URLSearchParams(raw.split('?')[1]);for(const [key,id] of [['type','evtype'],['severity','evseverity'],['device','evdevice'],['gpu','evgpu'],['model','evmodel'],['q','evq']])if(q.has(key))$('#'+id).value=q.get(key);eventsPage=Number(q.get('page')||1)}show(['overview','live','nodes','models','tests','events'].includes(h)?h:'overview')}
+  }else{if(h==='events'&&raw.includes('?')){const q=new URLSearchParams(raw.split('?')[1]);for(const [key,id] of [['type','evtype'],['severity','evseverity'],['device','evdevice'],['gpu','evgpu'],['model','evmodel'],['q','evq']])if(q.has(key))$('#'+id).value=q.get(key);eventsPage=Number(q.get('page')||1)}show(['overview','live','nodes','models','tests','events','achievements'].includes(h)?h:'overview')}
 }
 window.addEventListener('hashchange',routeHash);
 
@@ -2392,13 +2704,14 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();sc
 function show(t){
   if(tab!==t){routing.suppressMotion=true;rtStopMotion()}
   tab=t;document.querySelectorAll('.tab').forEach(b=>{const on=b.dataset.tab===t;if(b.classList.contains('active')!==on)b.classList.toggle('active',on)});
-  ['overview','live','nodes','models','tests','events'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
+  ['overview','live','nodes','models','tests','events','achievements'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
   if(t==='overview'&&OV){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);loadHistory();loadMiniEvents();Object.values(charts).forEach(c=>c.resize())}
   if(t==='live'){routingLayout();refreshDevices().then(routingLayout);loadWorkloads();FL.primed=false;flKick()}
   if(t==='models')loadRouterStats(true).then(renderModels);
   if(t==='nodes')loadNodes();
   if(t==='events')refreshDevices().then(loadEvents);
   if(t==='tests')loadDevices();
+  if(t==='achievements'){renderAchievements();loadAchievements()}
   $('#device-detail').classList.add('hide');
   liveTick($('#tab-'+t));
   history.replaceState(null,'','#'+t);
@@ -2434,6 +2747,8 @@ DASHBOARD_UI_OVERRIDES = """
 #mt .c-worker,#mt .c-server,#mt .c-site{white-space:normal;overflow-wrap:anywhere}
 #nt .c-st,#ht .c-st{width:44px!important;max-width:44px;text-align:center}
 #nt .c-st .sub,#ht .c-st .sub{display:block!important;white-space:normal}
+.m-prov{display:block;font-size:11px;color:var(--muted-foreground);white-space:normal}#t-kpis{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}@media(max-width:600px){#t-table td[data-label="Result"]{width:100%!important;display:block!important}#t-table td[data-label] .t-where{grid-column:1/-1}}.t-where span{white-space:normal;overflow-wrap:anywhere}.t-where{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11.5px;color:var(--muted-foreground)}.t-where b{color:var(--foreground);font-weight:600}.t-where .warn,.t-where b.warn{color:var(--warning)}.t-where .t-err{flex-basis:100%;color:var(--destructive);overflow-wrap:anywhere}
+#nt .c-st{width:auto!important;max-width:220px!important;text-align:left}#nt .nstat{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}#nt .nact{font-size:12px;color:var(--muted-foreground);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}#nt .nact.warn{color:var(--warning)}#nt .nact.info{color:var(--blue)}#nt .nstat .cd{font-size:11px;white-space:nowrap}#nt th:nth-child(2){width:15%}
 .rt-viewport{flex:1;min-width:0}.rt-queue{max-width:220px}.rt-queue-list{max-height:240px;overflow:auto}.rt-queue-slot{flex:none}
 #mt{table-layout:auto!important}#mt td,#mt th{width:auto!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-worker{min-width:170px!important}#mt .c-model{min-width:232px!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-model .model-badge{white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important;max-width:none!important}#tab-models .tbl-wrap{max-width:100%;overflow-x:auto}
 @media(max-width:800px){#mt{display:table!important;width:100%;min-width:1100px}#mt thead{display:table-header-group!important}#mt tbody{display:table-row-group!important}#mt tr{display:table-row!important}#mt td,#mt th{display:table-cell!important;padding:10px 12px!important;vertical-align:middle}#mt td.hide-sm,#mt th.hide-sm{display:none!important}#mt td .ml{display:none}#mt .c-worker{min-width:170px}#mt .c-model{min-width:232px!important}}
