@@ -29,6 +29,18 @@ import fleet_platform as fp
 import fleet_site_pcmodels
 
 log = logging.getLogger("fleet_site")
+def _is_embedding(model) -> bool:
+    m = str(model or "").lower()
+    return any(k in m for k in ("embed", "bge-", "bge:", "minilm", "e5-"))
+
+
+def _resident(p: dict, model) -> bool:
+    if not model:
+        return False
+    names = {(x.get("name") if isinstance(x, dict) else str(x)) for x in (p.get("loaded") or [])}
+    return model in names or f"{model}:latest" in names
+
+
 DEFAULT_PROFILES = [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192},
                     {"min_vram_gb": 0, "models": ["qwen2.5:3b", "llama3.2:3b"], "ctx": 8192}]
 FORBIDDEN = re.compile(r"^(glm|clef)", re.I)   # never on these 6-8 GB cards
@@ -516,8 +528,11 @@ class Site:
             if p.get("inflight", 0) >= 1:      # parallel 1 per PC: never queue behind a running job on a customer PC
                 continue
             gb, vram = self._model_gb(p, model), p.get("vram_gb") or 0
+            if not vram and not p.get("gpus") and not _is_embedding(model):
+                continue   # no GPU detected (e.g. medianet5): embeddings only, never generation on its CPU
             fits = bool(gb and vram and vram >= self._need_gb(gb, num_ctx))
-            key = (p.get("inflight", 0), 0 if fits else 1, vram if fits else -vram, n)
+            # the model already resident first (no load), then the weakest card that fits
+            key = (p.get("inflight", 0), 0 if fits else 1, 0 if _resident(p, model) else 1, vram if fits else -vram, n)
             if best is None or key < best[0]:
                 best = (key, n)
         return best[1] if best else None
