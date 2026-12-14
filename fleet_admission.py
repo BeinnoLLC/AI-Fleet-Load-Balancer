@@ -92,6 +92,9 @@ def knobs() -> dict:
         "site_kv_bytes": max(1.0, _num("FLEET_SITE_KV_BYTES_PER_TOKEN", 131072.0)),
         "site_rank": "weakest" if os.environ.get("FLEET_SITE_RANK", "bottom").strip().lower() == "weakest" else "bottom",
         "light_reserved_after_s": max(0.0, _num("FLEET_LIGHT_RESERVED_AFTER_S", 15.0)),
+        # A model above this size runs one request per GPU (0 = off): two 64k glm streams on one 24 GB card
+        # spilled KV to the CPU and hit the 300 s first-byte timeout (vulcan-g1, 2026-12-14).
+        "heavy_one_gb": max(0.0, _num("FLEET_HEAVY_ONE_PER_GPU_GB", 12.0)),
     }
 
 
@@ -319,7 +322,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
          counts: dict, loaded: set, excluded: dict, remaining_s: float, hermes: bool,
          primary_cap: Optional[int] = None, depth: Optional[dict] = None,
          hold: Optional[dict] = None, oldest: Optional[dict] = None, k: Optional[dict] = None,
-         ctx: Optional[dict] = None, waited_s: Optional[float] = None, other_variant: Optional[set] = None) -> Plan:
+         ctx: Optional[dict] = None, waited_s: Optional[float] = None, other_variant: Optional[set] = None,
+         resident: Optional[dict] = None) -> Plan:
     """Which hosts may take this request right now. rows: snapshot rows + registry fields + 'cap'.
 
     primary (the scheduler's pick) is preferred only while it is itself eligible;
@@ -346,6 +350,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             r["power_rank"] = site_rank(gpus, k)
             r["temp"] = max((g["temp"] for g in gpus if isinstance(g.get("temp"), (int, float))), default=None)
     other_variant = other_variant or set()
+    resident = resident or {}   # url -> model keys resident there (/api/ps); unknown hosts are never guessed busy
+    want_key = model_key(model) if model else None
     bands = device_select.capability_bands(rows, tier, {**device_select.DEFAULTS}) if rows else {}
     out = Plan(cold_load_s=round((size_gb or 0.0) * k["cold_s_per_gb"], 1))
     eligible = []
@@ -356,6 +362,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         eff = cap
         if reserved and not hermes and cap > 0:
             eff = max(0, cap - k["self_reserve"])
+        if k.get("heavy_one_gb") and size_gb and size_gb > k["heavy_one_gb"] and url not in members_of and eff > 1:
+            eff = 1
         inflight = counts.get(url, 0)
         temp = r.get("temp")
         full = cap > 0 and inflight >= eff
@@ -401,6 +409,14 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             why = f"too small for {size_gb:.0f} GB (max_model_gb {r['max_model_gb']})"
         elif url in other_variant and inflight > 0 and size_gb and not _fits(r.get("gpus"), size_gb, k["hot_c"])[0]:
             why = (f"another variant of {model} is resident and busy; a second load does not fit "
+                   f"({_fits(r.get('gpus'), size_gb, k['hot_c'])[1]})")
+        elif (url not in members_of and inflight > 0 and size_gb and url not in loaded and url not in other_variant
+              and resident.get(url) and want_key not in resident[url]
+              and r.get("gpus") and not _fits(r.get("gpus"), size_gb, k["hot_c"])[0]):
+            # A cold model on a GPU that is serving another model: Ollama would hold this request until the
+            # running ones finish, evict them, load, and the evicted model reloads next (the gemma3:12b /
+            # qwen3:14b <-> glm swaps behind vulcan-g1's timeouts). Wait until it is idle or go elsewhere.
+            why = (f"busy with another model; loading {model} would evict it "
                    f"({_fits(r.get('gpus'), size_gb, k['hot_c'])[1]})")
         trial = False
         if why is None and circuit_block:

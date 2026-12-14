@@ -125,7 +125,8 @@ def test_raider_is_the_last_resort_for_light_work_when_everything_else_is_full()
     assert f["raider"]["url"] not in [u for u, _ in free.choices]           # any free weaker host wins
 
 
-def test_raider_keeps_one_slot_for_hermes_on_heavy_work():
+def test_raider_keeps_one_slot_for_hermes_on_heavy_work(monkeypatch):
+    monkeypatch.setenv("FLEET_HEAVY_ONE_PER_GPU_GB", "0")   # the Hermes reserve itself, without the one-heavy-per-GPU cap
     f = fleet()
     only = [f["raider"]]
     counts = {f["raider"]["url"]: 2}

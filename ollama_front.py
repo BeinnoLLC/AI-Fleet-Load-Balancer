@@ -872,6 +872,16 @@ def _build_app() -> FastAPI:
                 best = (key, h["url"])
         return best[1] if best else None
 
+    def _resident_by_url(health, rows):
+        """url -> model keys resident there (health's /api/ps view), for the busy-GPU eviction guard."""
+        out = {}
+        hosts = getattr(health, "hosts", None) or {}
+        for r in rows:
+            h = hosts.get((r.get("url") or "").rstrip("/")) or hosts.get(r.get("url"))
+            if h is not None and getattr(h, "loaded", None):
+                out[r["url"]] = set(h.loaded)
+        return out
+
     def _fleet_chooser(model, primary, hint, hermes, deadline, primary_cap, box, enqueued_at=None):
         """choices() for AdmissionQueue.acquire_any: every host that may take this request now, best first.
 
@@ -965,7 +975,8 @@ def _build_app() -> FastAPI:
                 remaining_s=deadline - time.monotonic(), hermes=hermes, primary_cap=primary_cap,
                 depth={u: queue.depth(u) for u in urls} if queue is not None else {},
                 hold={u: gpu.hold_estimate(u, k["default_hold_s"]) for u in urls},
-                oldest={u: gpu.oldest_booking_age(u) for u in urls}, k=k, ctx=ctx)
+                oldest={u: gpu.oldest_booking_age(u) for u in urls}, k=k, ctx=ctx,
+                resident=_resident_by_url(health, rows))
             if primary and prim is None:
                 # A pick with no snapshot row at all (e.g. this host's raw Ollama when it is
                 # not in fleet_hosts.json) is a distinct host: allowed last, never first.
