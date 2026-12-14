@@ -310,6 +310,15 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         else:
             e["reason"] = f"free {e['inflight']}/{e['eff_cap']}" + (" (warm)" if e["warm"] else " (cold)")
     out.choices = [(e["url"], e["eff_cap"] if e["cap"] > 0 else None) for e in order]
+    if eligible and all(e["cap"] > 0 and e["inflight"] >= e["eff_cap"] for e in eligible):
+        # Every healthy capable host is full: a broken-circuit host with a FREE slot is taken
+        # (last, as a trial) instead of shedding the request while it sits idle. A full one is
+        # never waited on. "already failed this request" is never a trial (see above). A circuit
+        # still inside its open back-off goes after half_open / cooling-down hosts.
+        for t in sorted([r for r in out.report.values() if r["trial"] and (r["cap"] <= 0 or r["inflight"] < r["eff_cap"])],
+                        key=lambda e: (str(e["reason"]).startswith("circuit open"), e["url"] != primary, e["band"], e["name"])):
+            t["reason"] += " - last-resort trial: every healthy capable host is full"
+            out.choices.append((t["url"], t["eff_cap"] if t["cap"] > 0 else None))
     if not eligible:
         trials = sorted([r for r in out.report.values() if r["trial"]], key=lambda e: (e["url"] != primary, e["band"], e["name"]))
         if trials:

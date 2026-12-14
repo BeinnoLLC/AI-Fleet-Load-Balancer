@@ -70,10 +70,14 @@ def test_declared_inventory_without_the_model_disqualifies_a_remote_primary():
 def test_half_open_host_never_waited_on_while_others_exist():
     rows = fleet()
     rows[2]["circuit"] = "half_open"                     # vulcan-g1
-    counts = {S: 2, G0: 2}                               # everyone else busy
+    counts = {S: 2, G0: 2, G1: 3}                        # everyone busy, vulcan-g1 too
     p = plan(rows, G1, counts=counts)
     assert G1 not in [u for u, _ in p.choices] and G1 not in p.candidates
     assert "circuit half_open" in p.report[G1]["reason"]
+    # With free slots it is taken last as a trial rather than shedding (tests/test_trial_when_all_full.py),
+    # but it is still never a waited-on candidate.
+    p = plan(rows, G1, counts={S: 2, G0: 2})
+    assert [u for u, _ in p.choices][-1] == G1 and G1 not in p.candidates
 
 
 def test_broken_circuit_is_only_a_last_resort_trial():
