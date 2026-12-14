@@ -416,7 +416,11 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
     warm_waits = [e["est_wait_s"] for e in normal if e["warm"]]
     out.best_warm_wait_s = min(warm_waits) if warm_waits else None
     others_full = not any(e["eff_cap"] <= 0 or e["inflight"] < e["eff_cap"] for e in normal)
-    trial_hosts = [r for r in out.report.values() if r["trial"]]
+    all_trials = [r for r in out.report.values() if r["trial"]]
+    # A reserved host in trial (half-open circuit, cool-down) is still reserved: for light work it
+    # is held to the same last-resort gate as a healthy one, never a way around it.
+    trial_hosts = [r for r in all_trials if tier == "heavy" or not r["reserved"]]
+    held_trials = [r for r in all_trials if r not in trial_hosts]
     if tier == "heavy":
         reserved_ok = others_full
     else:
@@ -462,11 +466,20 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
     if tier == "heavy":
         final += (reserved_rows if reserved_ok else []) + trials
     else:
-        final += trials + (reserved_rows if reserved_ok else [])
+        final += trials
+        if reserved_ok:
+            reserved_trials = sorted([t for t in held_trials if not is_full(t)], key=lambda e: (e["band"], e["name"]))
+            for t in reserved_trials:
+                t["reason"] += " - light last resort: every other capable host is full"
+            final += reserved_rows + reserved_trials
+    for t in held_trials:
+        if t not in final:
+            t["reason"] += " (reserved: last resort for light work, not open yet)"
     if none_healthy and trials:
         out.candidates = [t["url"] for t in trials] + [e["url"] for e in reserved_rows if e["eff_cap"] > 0 or e["cap"] <= 0]
     else:
         out.candidates = [e["url"] for e in sorted(normal, key=key) + reserved_rows if e["eff_cap"] > 0 or e["cap"] <= 0]
+    out.candidates += [t["url"] for t in held_trials if t["url"] not in out.candidates]
     for e in eligible:
         if is_full(e):
             e["reason"] = (f"full {e['inflight']}/{e['eff_cap']}"
