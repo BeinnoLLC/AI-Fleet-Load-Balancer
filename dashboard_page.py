@@ -816,9 +816,9 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <button class="view-toggle btn" data-view-target="nodes" aria-label="Toggle grid/list view" title="Toggle grid/list view" aria-pressed="false"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path class="view-grid" fill="none" stroke="currentColor" stroke-width="2" d="M3 3h6v6H3zM15 3h6v6h-6zM3 15h6v6H3zM15 15h6v6h-6z"/><path class="view-list" fill="none" stroke="currentColor" stroke-width="2" d="M3 5h18M3 12h18M3 19h18"/></svg></button>
   </div>
   <div class="card" id="ntwrap"><div class="tbl-wrap"><table id="nt" class="lt"><thead><tr>
-    <th class="sortable" data-k="name">Name</th><th class="sortable" data-k="state">Status</th><th class="hide-sm">GPU</th>
-    <th class="sortable" data-k="vram">VRAM</th><th class="sortable r" data-k="util">Usage / success</th><th class="sortable hide-sm" data-k="models">Models</th>
-    <th>Activity</th><th class="sortable r" data-k="seen">Last seen</th><th class="hide-sm">Address</th>
+    <th class="sortable" data-k="name">Name</th><th class="sortable" data-k="state">Status · activity</th><th class="hide-sm">GPU</th>
+    <th class="sortable" data-k="vram">VRAM</th><th class="sortable r" data-k="util">Usage / success ↓</th><th class="sortable hide-sm" data-k="models">Models</th>
+    <th class="sortable r" data-k="seen">Last seen</th><th class="hide-sm">Address</th>
   </tr></thead><tbody></tbody></table></div></div>
   <div class="state-legend">G Gizmo · I installer · H heartbeat · ▶ inference · U user · gray unknown</div><div class="servers" id="servers"></div>
 </section>
@@ -1540,42 +1540,35 @@ function wInfo(w){
     used:gs.length&&gs.every(g=>Number.isFinite(g.memory_used_mb))?gs.reduce((a,g)=>a+g.memory_used_mb/1024,0):null,tot:gs.length&&gs.every(g=>Number.isFinite(g.memory_total_mb))?gs.reduce((a,g)=>a+g.memory_total_mb/1024,0):null,
     util:measuredUtil(w),models:w.loaded||w.models||[]};
 }
+/* One plain row per worker/device, all servers mixed, sorted by measured GPU utilisation (unknown last).
+   The server is a sub-label, the state is an icon plus a short activity label; the full reason is the tooltip. */
+function nodeActivity(w,now){
+  const r=reasonOf(w,now);
+  if(r){const short=String(r.txt).split(/[:;·(]/)[0].trim().replace(/\s+/g,' '),cut=short.length>30?short.slice(0,29)+'…':short;
+    return `<span class="nact warn" title="${esc(r.txt)}">${esc(cut===cut.toUpperCase()?cut.charAt(0)+cut.slice(1).toLowerCase():cut.charAt(0).toUpperCase()+cut.slice(1))}</span>${r.until?` <span class="cd">${UNTIL(r.until,r.pre||'back in ')}</span>`:''}`}
+  if(w.kind==='pc')return (w.inflight||0)>0?`<span class="nact info">${w.inflight} running</span>`:'<span class="nact">Idle</span>';
+  return (w.inflight||0)>0?`<span class="nact info num">${w.inflight}/${w.slots||0} busy</span>`:`<span class="nact num">Idle · ${w.slots||0} slots</span>`;
+}
 function renderNodeList(servers,wmatch,smatchF,stf){
-  const now=NODES.ts;
-  const rows=[];
-  servers.forEach(s=>{
-    const smatch=smatchF(s),ws=s.workers.filter(w=>wmatch(w)||(smatch&&!stf));
-    if(!ws.length&&!(smatch&&!stf))return;
-    ws.sort(compareWorkers);
-    const avail=s.workers.filter(w=>workerState(w).key==='available').length,busy=s.workers.filter(w=>workerState(w).key==='busy').length;
-    const col=COLL.has(s.key);
-    rows.push(`<tr class="srow" data-k="${esc(s.key)}" tabindex="0" aria-expanded="${!col}" aria-label="${esc(s.name)} · ${col?'expand':'collapse'} workers"><td colspan="9"><div class="sgrp">
-      <span class="caret row-chevron" aria-hidden="true">${col?'▸':'▾'}</span><span class="ico">${s.icon}</span>
-      ${statusDot(s.online?'available':'offline')}<b class="sn">${esc(s.name)}</b><span class="sl">${s.label}</span><span class="pill ${s.status.cls}">${s.status.txt}</span>
-      <span class="smeta">${s.meta.join('<span class="dot">·</span>')}</span>
-      <span class="cnt num">${s.workers.length} worker(s) · <b class="good">${avail}</b> available · <b class="info">${busy}</b> in use</span></div></td></tr>`);
-    if(col)return;
-    if(!ws.length)rows.push(`<tr class="wrow" data-k="e:${esc(s.key)}"><td colspan="9" class="empty ind">${s.empty||'No workers match.'}</td></tr>`);
-    ws.forEach(w=>{
-      const S=workerState(w),i=wInfo(w),r=reasonOf(w,now);
-      const label=w.kind==='pc'?'Worker · PC':(workerGpus(w).length===1?`Worker · GPU${workerGpus(w)[0].index==null?'':' '+workerGpus(w)[0].index}`:'Worker · GPU');
-      const act=r?reasonHTML(r):(w.kind==='pc'?'<span class="muted">idle</span>':`<span class="num">${w.inflight||0}/${w.slots||0}</span> slots busy`);
-      const port=(String(w.url||'').match(/:(\d+)$/)||[])[1];
-      const addr=[w.ip,w.kind!=='pc'&&port?':'+port:'',w.agent||w.version||''].filter(Boolean).join(' · ');
-      rows.push(`<tr class="wrow ws-${S.key}" data-k="w:${esc(s.key)}:${esc(w.name)}">
-        <td class="c-name ind" data-label="Name"><div class="wcell">${statusDot(S.key)}<div class="ell"><b>${enrolledDevice(w)?deviceLink(enrolledDevice(w)):esc(w.name)}</b><span class="sub">${label}</span></div></div></td>
-        <td class="c-st" data-label="State">${workerStatusCell(w)}</td>
-        <td class="c-gpu hide-sm" data-label="GPU"><span class="gpu-chip" title="${esc(i.gpu)}">${esc(i.gpu)}</span></td>
-        <td class="c-vram" data-label="VRAM">${i.used!=null?vbar(i.used,i.tot):`<div class="ib"><span class="vram-chip num">${i.tot!=null?i.tot+' GB':'—'}</span></div>`}</td>
-        <td class="c-util r num" data-label="Usage / success"><span class="ml">util </span>${usageBar('gpu_util',i.util)}${workerGpus(w).map(g=>hostSuccess(w,g)).join('')||successCell({})}</td>
-        <td class="c-mod" data-label="Models / tests">${modelChip(w)}${hostTested(w)}</td>
-        <td class="c-act" data-label="Activity"><div class="ell">${act}</div></td>
-        <td class="c-seen r num" data-label="Last seen">${w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>'}</td>
-        <td class="c-addr hide-sm mono" data-label="Address"><div class="ell">${esc(addr)||'—'}</div></td></tr>`);
-    });
+  const now=NODES.ts,list=[];
+  servers.forEach(s=>{const smatch=smatchF(s);s.workers.filter(w=>wmatch(w)||(smatch&&!stf)).forEach(w=>list.push({s,w}))});
+  list.sort((a,b)=>compareWorkers(a.w,b.w));
+  const rows=list.map(({s,w})=>{
+    const S=workerState(w),i=wInfo(w);
+    const label=w.kind==='pc'?'PC':(workerGpus(w).length===1?`GPU${workerGpus(w)[0].index==null?'':' '+workerGpus(w)[0].index}`:'GPU host');
+    const port=(String(w.url||'').match(/:(\d+)$/)||[])[1];
+    const addr=[w.ip,w.kind!=='pc'&&port?':'+port:'',w.agent||w.version||''].filter(Boolean).join(' · ');
+    return `<tr class="wrow nrow ws-${S.key}" data-k="w:${esc(s.key)}:${esc(w.name)}">
+      <td class="c-name" data-label="Name"><div class="wcell">${statusDot(S.key)}<div class="ell"><b>${enrolledDevice(w)?deviceLink(enrolledDevice(w)):esc(w.name)}</b><span class="sub">${esc(label)} · ${esc(s.name)}</span></div></div></td>
+      <td class="c-st" data-label="Status"><div class="nstat">${workerStatusCell(w)}${nodeActivity(w,now)}</div></td>
+      <td class="c-gpu hide-sm" data-label="GPU"><span class="gpu-chip" title="${esc(i.gpu)}">${esc(i.gpu)}</span></td>
+      <td class="c-vram" data-label="VRAM">${i.used!=null?vbar(i.used,i.tot):`<div class="ib"><span class="vram-chip num">${i.tot!=null?i.tot+' GB':'—'}</span></div>`}</td>
+      <td class="c-util r num" data-label="Usage / success"><span class="ml">util </span>${usageBar('gpu_util',i.util)}${workerGpus(w).map(g=>hostSuccess(w,g)).join('')||successCell({})}</td>
+      <td class="c-mod" data-label="Models / tests">${modelChip(w)}${hostTested(w)}</td>
+      <td class="c-seen r num" data-label="Last seen">${w.last_seen_s_ago!=null?AGO(now-w.last_seen_s_ago):'<span class="muted">—</span>'}</td>
+      <td class="c-addr hide-sm mono" data-label="Address"><div class="ell">${esc(addr)||'—'}</div></td></tr>`;
   });
-  setHTML($('#nt tbody'),rows.join('')||'<tr data-k="none"><td colspan="9" class="empty">No servers match.</td></tr>');
-  document.querySelectorAll('#nt th.sortable').forEach(th=>{th.classList.toggle('sorted',th.dataset.k===NSORT.k);th.classList.toggle('asc',th.dataset.k===NSORT.k&&NSORT.asc)});
+  setHTML($('#nt tbody'),rows.join('')||'<tr data-k="none"><td colspan="8" class="empty">No workers match.</td></tr>');
 }
 function toggleServerRow(row){const k=row.dataset.k;COLL.has(k)?COLL.delete(k):COLL.add(k);try{localStorage.setItem('fleet.collapsed',JSON.stringify([...COLL]))}catch(_){}renderNodes();[...document.querySelectorAll('#nt .srow')].find(r=>r.dataset.k===k)?.focus({preventScroll:true})}
 $('#nt tbody').addEventListener('click',e=>{if(e.target.closest('button,a,input,select,textarea,[role=menu]'))return;const row=e.target.closest('.srow');if(row)toggleServerRow(row)});
@@ -2691,6 +2684,7 @@ DASHBOARD_UI_OVERRIDES = """
 #mt .c-worker,#mt .c-server,#mt .c-site{white-space:normal;overflow-wrap:anywhere}
 #nt .c-st,#ht .c-st{width:44px!important;max-width:44px;text-align:center}
 #nt .c-st .sub,#ht .c-st .sub{display:block!important;white-space:normal}
+#nt .c-st{width:auto!important;max-width:220px!important;text-align:left}#nt .nstat{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}#nt .nact{font-size:12px;color:var(--muted-foreground);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}#nt .nact.warn{color:var(--warning)}#nt .nact.info{color:var(--blue)}#nt .nstat .cd{font-size:11px;white-space:nowrap}#nt th:nth-child(2){width:15%}
 .rt-viewport{flex:1;min-width:0}.rt-queue{max-width:220px}.rt-queue-list{max-height:240px;overflow:auto}.rt-queue-slot{flex:none}
 #mt{table-layout:auto!important}#mt td,#mt th{width:auto!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-worker{min-width:170px!important}#mt .c-model{min-width:232px!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-model .model-badge{white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important;max-width:none!important}#tab-models .tbl-wrap{max-width:100%;overflow-x:auto}
 @media(max-width:800px){#mt{display:table!important;width:100%;min-width:1100px}#mt thead{display:table-header-group!important}#mt tbody{display:table-row-group!important}#mt tr{display:table-row!important}#mt td,#mt th{display:table-cell!important;padding:10px 12px!important;vertical-align:middle}#mt td.hide-sm,#mt th.hide-sm{display:none!important}#mt td .ml{display:none}#mt .c-worker{min-width:170px}#mt .c-model{min-width:232px!important}}
