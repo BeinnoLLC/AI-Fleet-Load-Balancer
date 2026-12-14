@@ -58,7 +58,7 @@ Host site-vm
 Proposed owner: `beinno-vms`, read-only by default (`ssh site-vm fleetctl status|version|logs`); changes (`update|rollback|restart`) need the bot's normal approval. Because sshd then sees the connection from localhost, leave `--ssh-from` at its default (any) and rely on Access plus the key.
 
 ## 5. Updates and rollback
-- Automatic: `openjev-fleet-update.timer` (boot + 3 min, then every 15 min). Manual: `fleetctl update` (`--check` only looks, `--force` reinstalls).
+- Automatic: `openjev-fleet-update.timer` (boot + 3 min, then every 6 h). Manual: `fleetctl update` (`--check` only looks, `--force` reinstalls).
 - Trust: the hub signs every release manifest (Ed25519). The VM pins the hub's public key at install time and refuses anything that does not verify, or whose size or sha256 differs from the signed manifest, or whose zip tries to write outside its folder.
 - Swap: new files go to `/opt/openjev-fleet/releases/<version>`, then the `current` link is switched atomically (`previous` keeps the old one), then the heartbeat service restarts. If it does not report a good heartbeat within 120 s, the link is switched back, the bad version is remembered and not retried, and the journal says why.
 - Manual rollback: `fleetctl rollback`. History: `fleetctl version` (shows last update result).

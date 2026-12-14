@@ -1,0 +1,10 @@
+[Unit]
+Description=Fleet auto-publish check (10 min after boot, then every 6 h)
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

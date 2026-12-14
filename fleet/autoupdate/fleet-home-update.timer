@@ -1,0 +1,9 @@
+[Unit]
+Description=Fleet home-node update check from raider (5 min after boot, then every 6 h; the updater adds up to 30 min jitter)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=6h
+
+[Install]
+WantedBy=timers.target

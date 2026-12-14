@@ -1,9 +1,9 @@
 [Unit]
-Description=Check the main hub for a new site-controller release
+Description=Check the main hub for a new site-controller release (3 min after boot, then every 6 h)
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=15min
+OnUnitActiveSec=6h
 RandomizedDelaySec=120
 Persistent=true
 
