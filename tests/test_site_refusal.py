@@ -129,3 +129,32 @@ def test_other_site_503_is_still_a_failure(monkeypatch, tmp_path):
     assert len(site.posts) == 1
     assert r.status_code == 503 and "model runner crashed" in r.text   # body passed through intact
     assert not refused and cooldown                                     # counted as a host failure, as before
+
+
+def test_refusal_from_a_peer_without_members_is_per_model_too(monkeypatch, tmp_path):
+    # A controller reached as a plain peer (no member PCs reported, e.g. through another front or
+    # before its first state frame) answers with the same wording: still a per-model refusal.
+    site = F.FakeHost("medianet-vm", SIZES, refuse={BIG})
+    vulcan = F.FakeHost("vulcan-g1", SIZES)
+    hosts = [{"name": "medianet-vm", "url": site.url, "slots": 2, "power_rank": 10},
+             {"name": "vulcan-g1", "url": vulcan.url, "slots": 2, "power_rank": 50}]
+    app, state, db = F.build(monkeypatch, tmp_path, hosts, env={"DEVICE_SELECT": "weakest_capable"})
+
+    async def go():
+        await F.start(app, state, wait_for=("medianet-vm", "vulcan-g1"))
+        try:
+            msg = {"messages": [{"role": "user", "content": "hi"}], "stream": False}
+            async with F.client(app) as c:
+                r1 = await c.post("/api/chat", json={"model": BIG, **msg})
+                r2 = await c.post("/api/chat", json={"model": SMALL, **msg})
+            return r1, r2, state["gpu"].site_refused(site.url, BIG), site.url in state["gpu"].upstream_err
+        finally:
+            await F.stop(state)
+    try:
+        r1, r2, refused, cooldown = asyncio.run(go())
+    finally:
+        site.close()
+        vulcan.close()
+    assert r1.status_code == 200 and "vulcan-g1" in r1.text, r1.text    # re-picked at once
+    assert r2.status_code == 200 and "medianet-vm" in r2.text, r2.text  # other models keep the weakest host
+    assert refused and not cooldown

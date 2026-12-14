@@ -3123,10 +3123,11 @@ def _build_app() -> FastAPI:
             status = resp.status_code
             if target == UPSTREAM and not diagnostic:  # tracked so a yielded host can abort in-flight work (user_yield.inflight_abort_s)
                 state.setdefault("local_resps", set()).add(resp)
-            if (routed and gpu is not None and target != UPSTREAM and model and status in (429, 503)
-                    and _is_site(gpu, queue_target)):
+            if routed and gpu is not None and target != UPSTREAM and model and status in (429, 503):
                 # A site controller's 503 may be a capacity refusal for THIS model ("no PC
-                # available"): read the small body to tell it apart from a real failure.
+                # available"): read the small body to tell it apart from a real failure. Any
+                # peer is checked (a controller may be reached through a peer front, or not yet
+                # report members); only the controller's own wording counts as a refusal.
                 raw = b""
                 async for chunk in resp.aiter_raw():
                     raw += chunk
