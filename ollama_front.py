@@ -113,6 +113,39 @@ DEFAULT_QUESTIONS = {
 HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding",
        "upgrade", "proxy-authenticate", "proxy-authorization", "te", "trailer"}
 
+# A peer's 429/503 body is read this far to tell a controller's capacity refusal from a real failure.
+PEER_ERROR_DRAIN_CAP = 65536
+
+
+async def _buffer_peer_error(resp: httpx.Response, cap: int | None = None) -> tuple[httpx.Response, bytes]:
+    """Read a peer's error body (at most `cap` bytes, decoded) and rebuild a self-consistent response.
+
+    The upstream response is always closed. The rebuilt one carries the same status, request and
+    headers except content-length / transfer-encoding / content-encoding, which describe the original
+    wire body and no longer hold for the decoded, possibly capped bytes; httpx derives a correct
+    content-length from them.
+    """
+    cap = PEER_ERROR_DRAIN_CAP if cap is None else cap
+    raw = b""
+    try:
+        async for chunk in resp.aiter_bytes():
+            raw += chunk
+            if len(raw) >= cap:
+                raw = raw[:cap]
+                break
+    finally:
+        await resp.aclose()
+    headers = httpx.Headers(resp.headers)
+    for name in ("content-length", "transfer-encoding", "content-encoding"):
+        headers.pop(name, None)
+    return httpx.Response(resp.status_code, headers=headers, content=raw, request=resp.request), raw
+
+
+async def _single_chunk(data: bytes):
+    if data:
+        yield data
+
+
 # --- /api/tags snapshot ---------------------------------------------------- #
 # Real Ollama re-parses GGUF metadata for every model on this endpoint; on a
 # FUSE-backed model store that takes tens of seconds and health pollers can
@@ -3210,18 +3243,15 @@ def _build_app() -> FastAPI:
             status = resp.status_code
             if target == UPSTREAM and not diagnostic:  # tracked so a yielded host can abort in-flight work (user_yield.inflight_abort_s)
                 state.setdefault("local_resps", set()).add(resp)
+            buffered = False
             if routed and gpu is not None and target != UPSTREAM and model and status in (429, 503):
                 # A site controller's 503 may be a capacity refusal for THIS model ("no PC
                 # available"): read the small body to tell it apart from a real failure. Any
                 # peer is checked (a controller may be reached through a peer front, or not yet
                 # report members); only the controller's own wording counts as a refusal.
-                raw = b""
-                async for chunk in resp.aiter_raw():
-                    raw += chunk
-                    if len(raw) > 65536:
-                        break
-                await resp.aclose()
-                text = raw[:4096].decode("utf-8", "replace") if not resp.headers.get("content-encoding") else ""
+                resp, raw = await _buffer_peer_error(resp)
+                buffered = True
+                text = raw[:4096].decode("utf-8", "replace")
                 if fleet_admission.is_site_refusal(status, text):
                     gpu.end_request(queue_target, slot_token)
                     emit_route('error')  # this attempt is over; the re-pick is a new route row
@@ -3237,8 +3267,7 @@ def _build_app() -> FastAPI:
                     request.state.site_refused_url = queue_target
                     return JSONResponse({"error": f"site {site_name} has no PC for {model} right now ({detail})"},
                                         status_code=status, headers={"Retry-After": "3"})
-                # Not a refusal: hand the already-read body on unchanged.
-                resp = httpx.Response(status, headers=resp.headers, stream=httpx.ByteStream(raw), request=resp.request)
+                # Not a refusal: the rebuilt response hands the already-read body on.
             if (routed and gpu is not None and target != UPSTREAM
                     and not getattr(request.state, "tried", None)
                     and (status in (404, 502, 503, 504))
@@ -3301,7 +3330,7 @@ def _build_app() -> FastAPI:
                 body_bytes = 0
                 tail = b""
                 err_why = None
-                upstream_iter = resp.aiter_raw()
+                upstream_iter = _single_chunk(resp.content) if buffered else resp.aiter_raw()
                 watch_task = asyncio.ensure_future(_poll_client_disconnect(request))
                 chunk_task = None
                 try:
