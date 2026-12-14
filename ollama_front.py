@@ -526,6 +526,100 @@ def _remember_model(affinity, model, url, now):
         affinity.pop(min(affinity, key=lambda k: affinity[k]["at"]))
 
 
+def _native_path(native: dict) -> str:
+    return "/api/generate" if "prompt" in native else "/api/chat"
+
+
+def _openai_to_native_generate(payload: dict, n: int, model_override: str | None = None) -> dict | None:
+    """OpenAI /v1/completions body -> native /api/generate body carrying options.num_ctx.
+
+    Used where a fitted window must be forwarded (a site controller serves natively); only a
+    plain string prompt converts, anything else keeps the OpenAI passthrough.
+    """
+    model, prompt = payload.get("model"), payload.get("prompt")
+    if not isinstance(model, str) or not model:
+        return None
+    if isinstance(prompt, list) and len(prompt) == 1 and isinstance(prompt[0], str):
+        prompt = prompt[0]
+    if not isinstance(prompt, str) or payload.get("n") not in (None, 1) or payload.get("suffix"):
+        return None
+    src = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+    opts: dict = {}
+    for k in ("temperature", "top_p", "seed", "top_k", "repeat_penalty"):
+        v = src.get(k, payload.get(k))
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            opts[k] = v
+    mt = src.get("num_predict", payload.get("max_tokens"))
+    if isinstance(mt, (int, float)) and not isinstance(mt, bool):
+        opts["num_predict"] = mt
+    st = src.get("stop", payload.get("stop"))
+    if isinstance(st, str) and st:
+        opts["stop"] = [st]
+    elif isinstance(st, list) and st:
+        opts["stop"] = st
+    opts["num_ctx"] = n
+    body = {"model": model_override or model, "prompt": prompt, "stream": bool(payload.get("stream")), "options": opts}
+    if payload.get("keep_alive") is not None:
+        body["keep_alive"] = payload["keep_alive"]
+    return body
+
+def _v1_native_completions_relabeler(model: str, stream: bool):
+    """bytes-in / bytes-out converter: native /api/generate response -> OpenAI /v1/completions."""
+    rid = f"cmpl-native-{int(time.time())}"
+    created = int(time.time())
+    buf = b""
+
+    def doc(text: str, finish, usage=None) -> dict:
+        d = {"id": rid, "object": "text_completion", "created": created, "model": model,
+             "system_fingerprint": "fp_ollama", "choices": [{"index": 0, "text": text, "finish_reason": finish}]}
+        if usage is not None:
+            d["usage"] = usage
+        return d
+
+    def usage_of(d: dict):
+        pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
+        return {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct} if (pt or ct) else None
+
+    def feed(chunk: bytes, flush: bool = False) -> list[bytes]:
+        nonlocal buf
+        buf += chunk
+        if not stream:
+            if not flush:
+                return []
+            try:
+                d = json.loads(buf.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return [buf]
+            finish = "length" if d.get("done_reason") == "length" else "stop"
+            return [json.dumps(doc(d.get("response") or "", finish, usage_of(d) or {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}),
+                               separators=(",", ":")).encode("utf-8")]
+        out = []
+        while True:
+            line, sep, rest = buf.partition(b"\n")
+            if not sep:
+                break
+            buf = rest
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            done = bool(d.get("done"))
+            finish = ("length" if d.get("done_reason") == "length" else "stop") if done else None
+            if d.get("response") or done:
+                out.append(b"data: " + json.dumps(doc(d.get("response") or "", finish, usage_of(d) if done else None),
+                                                   separators=(",", ":")).encode() + b"\n\n")
+            if done:
+                out.append(b"data: [DONE]\n\n")
+                buf = b""
+                return out
+        return out
+
+    return feed
+
+
 def _build_app() -> FastAPI:
     # import the proven engine (it reads OLLAMA_URL, so point it at the upstream)
     os.environ.setdefault("OLLAMA_URL", UPSTREAM)
@@ -1244,6 +1338,29 @@ def _build_app() -> FastAPI:
         return {"object": "list", "data": out}
 
     _SHOW_CACHE: dict = {}
+    state["show_cache"] = _SHOW_CACHE
+
+    def _show_host_label(url: str) -> str:
+        """The host NAME for X-Fleet-Show-Host; a peer URL (internal topology) is never exposed."""
+        if url == UPSTREAM:
+            return "local"
+        gpu = state.get("gpu")
+        u = (url or "").rstrip("/")
+        for h in (gpu.snapshot() if gpu is not None else []):
+            if (h.get("url") or "").rstrip("/") == u and h.get("name"):
+                return str(h["name"])
+        return "peer"
+
+    def _show_cache_put(key, value, ttl: float) -> None:
+        """Bounded cache: drop expired entries, then the oldest ones beyond FLEET_SHOW_CACHE_MAX."""
+        now = time.monotonic()
+        for k in [k for k, v in _SHOW_CACHE.items() if now - v[0] >= ttl]:
+            _SHOW_CACHE.pop(k, None)
+        limit = max(1, int(os.environ.get("FLEET_SHOW_CACHE_MAX", "256") or 256))
+        _SHOW_CACHE[key] = value
+        while len(_SHOW_CACHE) > limit:
+            _SHOW_CACHE.pop(min(_SHOW_CACHE, key=lambda k: _SHOW_CACHE[k][0]), None)
+    state["show_cache_put"] = _show_cache_put
 
     def _show_targets(model: str) -> list:
         """Where to ask /api/show for the model: hosts whose inventory lists it (the same lists routing
@@ -1306,9 +1423,9 @@ def _build_app() -> FastAPI:
                 last = (502, json.dumps({"error": f"/api/show failed on {url}: {type(exc).__name__}"}).encode())
                 continue
             if r.status_code == 200:
-                label = "local" if url == UPSTREAM else url
+                label = _show_host_label(url)
                 if ttl > 0:
-                    _SHOW_CACHE[ck] = (time.monotonic(), r.content, label)
+                    _show_cache_put(ck, (time.monotonic(), r.content, label), ttl)
                 return Response(r.content, media_type="application/json", headers={"X-Fleet-Show-Host": label})
             last = (r.status_code, r.content)
         return Response(last[1], status_code=last[0], media_type="application/json")
@@ -2470,7 +2587,7 @@ def _build_app() -> FastAPI:
             # Site controller: the window the weakest eligible PC holds (fleet_admission
             # controller_members), not a forced 64k the 4/8 GB cards cannot hold. Served via
             # native /api/chat (a controller cannot store pinned variants).
-            if path != "/v1/chat/completions":
+            if path not in ("/v1/chat/completions", "/v1/completions"):
                 return None
             key = (target, model, site_n, "site")
             if key not in _dyn_ctx_logged:
@@ -2984,9 +3101,9 @@ def _build_app() -> FastAPI:
                 if isinstance(patch, str):
                     body = json.dumps({**with_suppress, "model": patch}).encode()
                 elif isinstance(patch, dict) and "v1_native" in patch:
-                    if path == "/v1/chat/completions":
-                        native = _openai_to_native_chat(with_suppress, patch["v1_native"],
-                                                        patch.get("model"))
+                    if path in ("/v1/chat/completions", "/v1/completions"):
+                        convert = _openai_to_native_chat if path == "/v1/chat/completions" else _openai_to_native_generate
+                        native = convert(with_suppress, patch["v1_native"], patch.get("model"))
                         if native:
                             v1_native = native
                             body = json.dumps(native).encode()
@@ -2996,10 +3113,9 @@ def _build_app() -> FastAPI:
                                 _v1_native_logged.add(key)
                                 events.log("routing", chosen_upstream=target, model=model,
                                            why=(f"this host cannot store pinned variants — serving "
-                                                f"OpenAI shape via native /api/chat at num_ctx {patch['v1_native']}"))
+                                                f"OpenAI shape via native {_native_path(native)} at num_ctx {patch['v1_native']}"))
                     else:
-                        # /v1/completions cannot map 1:1 onto /api/chat; degrade as
-                        # before (daemon default window) and keep OpenAI passthrough.
+                        # Not a shape we can convert; degrade (daemon default window), keep OpenAI passthrough.
                         events.log("routing", chosen_upstream=target, model=model,
                                    why=f"cannot pin on this host ({patch.get('model') or 'variant create failed'}); serving default window")
                 elif isinstance(patch, dict):
@@ -3060,7 +3176,7 @@ def _build_app() -> FastAPI:
                             fallback_from=getattr(request.state, 'route_previous_device', None))
                 if phase == 'error':
                     request.state.route_previous_device = route_device
-        upstream_path = "/api/chat" if v1_native is not None else path
+        upstream_path = _native_path(v1_native) if v1_native is not None else path
         url = f"{target}{upstream_path}"
         # Per-request timeout belongs on build_request(): httpx >=0.20 stores
         # it in request.extensions and send() deliberately has no timeout kwarg.
@@ -3195,7 +3311,7 @@ def _build_app() -> FastAPI:
                     route_headers = _route_headers_for(target, route_reason)
                     site_plan["plan"] = admit_box.get("plan")
                     body, with_suppress, v1_native = await _shape_for(target, _orig_body, _orig_ws)
-                    upstream_path = "/api/chat" if v1_native is not None else path
+                    upstream_path = _native_path(v1_native) if v1_native is not None else path
                     url = f"{target}{upstream_path}"
                     req = state["client"].build_request(
                         request.method, url, headers=headers, content=body,
@@ -3307,7 +3423,8 @@ def _build_app() -> FastAPI:
                 # The request was converted to native /api/chat; re-shape the
                 # native response (NDJSON / one JSON doc) back into the OpenAI
                 # /v1 payload the caller actually asked for.
-                conv = _v1_native_relabeler(model, bool(v1_native.get("stream")))
+                conv = (_v1_native_completions_relabeler if "prompt" in v1_native else _v1_native_relabeler)(
+                    model, bool(v1_native.get("stream")))
                 fwd = {k: v for k, v in fwd.items() if k.lower() not in ("content-length",)}
                 media_type_out = ("text/event-stream" if v1_native.get("stream")
                                   else "application/json")
