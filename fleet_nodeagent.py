@@ -22,7 +22,38 @@ import fleet_models as fm
 import fleet_platform as fp
 
 BLOCKED = ("/api/pull", "/api/push", "/api/create", "/api/delete", "/api/copy", "/api/blobs")
-VERSION = "node-1"
+VERSION = "node-2"
+WARM_IDLE_S = 600.0          # another model served: re-warm the group default only after this long without requests
+KV_BYTES_PER_TOKEN = 131072  # same fit as the site router (fleet_site.Site._need_gb)
+TRACKED = ("/api/chat", "/api/generate", "/api/embed", "/api/embeddings", "/v1/chat/completions", "/v1/completions", "/v1/embeddings")
+
+
+def is_embedding(model) -> bool:
+    m = str(model or "").lower()
+    return any(k in m for k in ("embed", "bge-", "bge:", "bge", "minilm", "e5-"))
+
+
+def need_gb(size_bytes: float, num_ctx: int) -> float:
+    return (size_bytes / 1e9) * 1.1 + 0.5 + int(num_ctx) * KV_BYTES_PER_TOKEN / 1073741824
+
+
+def files_hash(base: str, files) -> str:
+    """Must equal fleet_site.node_files_hash: sha256 over name + sha256(bytes) of the files present."""
+    import hashlib
+    h = hashlib.sha256()
+    for f in files:
+        try:
+            with open(os.path.join(base, f), "rb") as fh:
+                data = fh.read()
+        except OSError:
+            continue
+        h.update(f.encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
+    return h.hexdigest()
+
+
+def same_model(a, b) -> bool:
+    a, b = str(a or ""), str(b or "")
+    return a == b or a == b + ":latest" or b == a + ":latest"
 
 
 def log(m):
@@ -92,6 +123,11 @@ class Agent:
         self.booted = time.time()
         self.first_model_at = None
         self.removed = False
+        self.last_request = 0.0              # last proxied inference request (any model), start or end
+        self.eligible_at = 0.0               # last site sync that said "free" (no session, not maintenance)
+        self.warm_status: dict = {}           # what the dashboard shows: assigned / model / state / reason
+        self.node_version: dict = {}
+        self.update_pending = False
         os.makedirs(self.work, exist_ok=True)
         self.ystate = None
         try:
@@ -135,7 +171,8 @@ class Agent:
         return {"models": local, "model_inventory_source": "own_ollama", "model_inventory_status": "verified" if ok else "unavailable",
                 "model_inventory_at": collected_at, "model_inventory_age_s": time.monotonic() - collected_mono if collected_mono is not None else None, "model_inventory_error": inventory_error,
                 "loaded": loaded, "gpus": gpus, "yielded": self.yielded,
-                "yield_reason": self.yield_reason, "yield_until": getattr(self, "yield_until", None), "version": VERSION, "uptime_s": uptime_s(), "ollama_ok": ok, "user": os.environ.get("USERNAME") or os.environ.get("USER")}
+                "yield_reason": self.yield_reason, "yield_until": getattr(self, "yield_until", None), "version": VERSION, "uptime_s": uptime_s(), "ollama_ok": ok, "user": os.environ.get("USERNAME") or os.environ.get("USER"),
+                "warm": dict(getattr(self, "warm_status", {}) or {}), "node_version": dict(getattr(self, "node_version", {}) or {})}
 
     def tick_yield(self):
         if not self.ystate:
@@ -198,15 +235,138 @@ class Agent:
                     time.sleep(10)
             self.stop.wait(15)
 
+    def busy_for_customer(self) -> bool:
+        """Customer on the PC, maintenance, or no fresh word from the site that the PC is free (fail closed)."""
+        return bool(self.yielded or self.gizmo_yield or self.removed or time.time() - self.eligible_at > 30)
+
+    def vram_gb(self) -> float:
+        gpus = json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus()
+        return max([float(g.get("memory_total_mb") or 0) for g in gpus] + [0.0]) / 1024.0
+
+    def pick_warm(self, inventory: list, vram: float) -> tuple[str | None, str]:
+        """The model to keep warm and why. Group default first (in order); if it does not fit this card (weights +
+        KV at the forwarded ctx) or is not here yet, the next smaller model of the PC's own inventory that fits."""
+        ctx = int(self.config.get("ctx", 8192))
+        sizes = {m["name"]: float(m.get("size") or 0) for m in inventory if isinstance(m, dict) and m.get("name")}
+        def size_of(name):
+            return next((v for k, v in sizes.items() if same_model(k, name)), None)
+        def fits(name):
+            sz = size_of(name)
+            if sz is None:
+                return False
+            if not vram:
+                return is_embedding(name)          # no GPU (medianet5): embeddings on the CPU only
+            return vram >= need_gb(sz, ctx)
+        want = list(self.config.get("warm") or [])
+        notes = []
+        for m in want:
+            if fits(m):
+                return next(k for k in sizes if same_model(k, m)), "group default"
+            sz = size_of(m)
+            notes.append(f"{m} not in this PC's inventory yet" if sz is None else
+                         (f"{m} needs a GPU" if not vram else f"{m} needs {need_gb(sz, ctx):.1f} GB at ctx {ctx}, card has {vram:.1f} GB"))
+        if want:
+            emb = all(is_embedding(m) for m in want)
+            cap = max([size_of(m) or 0 for m in want] + [0])
+            # default size unknown (not copied yet): only the models the VM assigned to this PC qualify
+            pool = sizes if cap else {k: v for k, v in sizes.items() if any(same_model(k, x) for x in self.config.get("models") or [])}
+            cands = sorted(((sz, k) for k, sz in pool.items() if is_embedding(k) == emb and (not cap or sz <= cap) and fits(k)), reverse=True)
+            if cands:
+                return cands[0][1], "fallback: " + "; ".join(notes)
+            return None, "; ".join(notes) or "nothing fits"
+        # PC not in any group: the old behaviour, smallest profile model present
+        ms = [m for m in (self.config.get("models") or []) if size_of(m) is not None]
+        return (next(k for k in sizes if same_model(k, ms[0])), "profile default") if ms else (None, "no profile model here yet")
+
+    def _load(self, model: str) -> None:
+        if is_embedding(model):
+            jpost(self.ollama + "/api/embed", {"model": model, "input": "warm", "keep_alive": -1}, timeout=300)
+        else:
+            jpost(self.ollama + "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": int(self.config.get("ctx", 8192))}}, timeout=300)
+
     def warm(self):
-        ms = [m for m in (self.config.get("models") or []) if fm.have(self.store, m)]
-        if not ms or self.yielded or self.gizmo_yield:
+        """Every minute while the PC is free: keep the group default loaded (keep_alive -1). Never pinned against other
+        work: a request for another model may evict it; once nothing asked for anything for WARM_IDLE_S the other model
+        is unloaded and the default comes back. Never loads while a customer is on the PC."""
+        assigned = list(self.config.get("warm") or [])
+        if self.busy_for_customer():
+            self.warm_status = {"assigned": assigned, "model": None, "state": "yielded", "reason": self.yield_reason or "customer / not eligible", "ts": time.time()}
             return
         try:
-            if not jget(self.ollama + "/api/ps").get("models"):
-                jpost(self.ollama + "/api/generate", {"model": ms[0], "keep_alive": -1, "options": {"num_ctx": int(self.config.get("ctx", 8192))}}, timeout=300)
+            inventory = jget(self.ollama + "/api/tags").get("models") or []
+            loaded = [m.get("name") for m in jget(self.ollama + "/api/ps").get("models", [])]
+        except Exception as e:
+            self.warm_status = {"assigned": assigned, "model": None, "state": "error", "reason": f"ollama not answering: {type(e).__name__}", "ts": time.time()}
+            return
+        model, why = self.pick_warm(inventory, self.vram_gb())
+        st = {"assigned": assigned, "model": model, "ts": time.time()}
+        if not model:
+            self.warm_status = {**st, "state": "not_loaded", "reason": why}
+            return
+        if any(same_model(x, model) for x in loaded):
+            self.warm_status = {**st, "state": "loaded", "reason": why}
+            return
+        if not assigned and loaded:
+            self.warm_status = {**st, "state": "other_loaded", "reason": "profile PC: something is loaded already"}
+            return
+        with self.inflight_lock:
+            busy = bool(self.inflight)
+        if busy:
+            self.warm_status = {**st, "state": "busy", "reason": "serving a request"}
+            return
+        idle = time.time() - self.last_request
+        if loaded and idle < WARM_IDLE_S:
+            self.warm_status = {**st, "state": "other_loaded", "reason": f"{', '.join(loaded)} served {idle:.0f}s ago; default returns after {WARM_IDLE_S:.0f}s idle"}
+            return
+        try:
+            for other in loaded:     # free the card for the default (the other model's caller has been idle)
+                jpost(self.ollama + "/api/generate", {"model": other, "keep_alive": 0})
+            if self.busy_for_customer():
+                return
+            self._load(model)
+            if self.busy_for_customer():     # a customer arrived during the load: give the GPU back right away
+                self.unload_all()
+                self.warm_status = {**st, "state": "yielded", "reason": "customer arrived during warm-up"}
+                return
+            log(f"warm: {model} loaded ({why})")
+            self.warm_status = {**st, "state": "loaded", "reason": why}
         except Exception as e:
             log(f"warm failed: {e}")
+            self.warm_status = {**st, "state": "error", "reason": f"load failed: {str(e)[:120]}"}
+
+    # ---- self-update: compare our files with the VM's node bundle (at start, then every 6 h + jitter) ----
+    def check_version(self) -> bool:
+        """True when the VM serves a different node bundle / enroll script; then raise update.flag (the enroll
+        supervisor re-runs enroll.ps1, which fetches the new bundle) as soon as no request is in flight."""
+        try:
+            v = jget(self.site + "/pc/node-version", timeout=10)
+        except Exception as e:
+            self.node_version = {**self.node_version, "error": type(e).__name__, "checked": time.time()}
+            return False
+        here = os.path.dirname(os.path.abspath(__file__))
+        mine = files_hash(here, v.get("files") or [])
+        base = self.node_version.get("enroll_at_start") or v.get("enroll")
+        self.node_version = {"local": mine[:12], "site": str(v.get("node", ""))[:12], "enroll_at_start": base, "checked": time.time()}
+        return bool(v.get("node")) and (mine != v.get("node") or (v.get("enroll") and v.get("enroll") != base))
+
+    def version_loop(self):
+        import random
+        every = float(self.cfg.get("FLEET_VERSION_CHECK_S", "21600"))
+        jitter = float(self.cfg.get("FLEET_VERSION_JITTER_S", "1800"))
+        first = True
+        while not self.stop.is_set():
+            if self.check_version():
+                self.update_pending = True
+                log("node bundle changed on the site VM: refreshing when idle")
+                while not self.stop.is_set():
+                    with self.inflight_lock:
+                        idle = not self.inflight
+                    if idle:
+                        open(os.path.join(self.work, "update.flag"), "w").write("1")
+                        return
+                    self.stop.wait(10)
+            self.stop.wait(30 if first and not self.node_version.get("site") else every + random.uniform(0, jitter))
+            first = False
 
     # ---- jobs ----
     def run_job(self, j):
@@ -254,6 +414,8 @@ class Agent:
                 self.gizmo_yield = (not r["eligible"]) if "eligible" in r else bool(r.get("customer_active"))
                 if self.gizmo_yield and not was:
                     self.stop_work("Gizmo: not eligible")
+                if not self.gizmo_yield:
+                    self.eligible_at = time.time()
                 if r.get("install") is False and getattr(self, "was_installed", False):
                     self.removed = True
                     self.stop.set()
@@ -271,6 +433,8 @@ class Agent:
             self.stop.wait(interval)
 
     def warm_loop(self):
+        if self.approved and not self.stop.wait(5):
+            self.warm()             # first warm right after start (Ollama is up by then on a normal boot)
         while not self.stop.wait(60):
             if self.approved:
                 self.warm()
@@ -438,6 +602,8 @@ class Agent:
                     code = 503 if (agent.yielded or agent.gizmo_yield) else 403
                     self.send_response(code); self.send_header("Retry-After", "30"); self.send_header("Content-Length", "0"); self.end_headers(); return
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+                if path in TRACKED:
+                    agent.last_request = time.time()
                 if body and path in ("/api/chat", "/api/generate"):
                     try:
                         d = json.loads(body)
@@ -475,6 +641,8 @@ class Agent:
                     with agent.inflight_lock:
                         agent.inflight.discard(conn)
                     conn.close()
+                    if path in TRACKED:
+                        agent.last_request = time.time()
 
             do_GET = do_POST = handle_any
 
@@ -492,7 +660,7 @@ class Agent:
                 log(f"enroll failed: {e}")
                 time.sleep(5)
         self.serve()
-        for t in (self.sync_loop, self.copier, self.warm_loop):
+        for t in (self.sync_loop, self.copier, self.warm_loop, self.version_loop):
             threading.Thread(target=t, daemon=True).start()
         while not self.stop.is_set():
             time.sleep(1)
