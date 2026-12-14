@@ -552,6 +552,8 @@ def _build_app() -> FastAPI:
     events.log = _log_and_track
     state["mstats"] = mstats
     state["caps"] = _ms.CapabilityCache()
+    from site_pc_models import PcModelBook
+    state["pc_models"] = PcModelBook(store)   # per-PC Medianet model lists, SQLite pc_model_lists
 
     @app.on_event("startup")
     async def _up():

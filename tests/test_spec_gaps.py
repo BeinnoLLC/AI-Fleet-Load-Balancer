@@ -191,7 +191,7 @@ def test_per_pc_verified_list_is_authoritative_and_empty_means_none():
     ok = pc("medianet1", models=("a:1b",))
     empty = dict(pc("medianet2", models=("a:1b",)), routable_models=[])
     _, eligible, skipped = fa.controller_members([ok, empty], "a:1b", 1.0, fa.knobs())
-    assert [g["name"] for g in eligible] == ["medianet1"] and skipped["medianet2"] == "model not on its inventory"
+    assert [g["name"] for g in eligible] == ["medianet1"] and skipped["medianet2"] == "model not on this PC"
 
 
 # ------------------------------------------ front level (E2E) gaps, real process

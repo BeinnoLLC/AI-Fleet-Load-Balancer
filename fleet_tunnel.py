@@ -192,6 +192,14 @@ def mount_tunnel(app, fst, state: dict | None):
                 sess.last_rx = time.time()
                 t = d.get("t")
                 if t == "state":
+                    book = (state or {}).get("pc_models")
+                    if book is not None and isinstance(d.get("nodes"), list):
+                        # per-PC model lists: stored, aged and never replaced by the controller list
+                        # once a PC has sent its own (site_pc_models.PcModelBook)
+                        try:
+                            d = {**d, "nodes": book.apply(name, d["nodes"])}
+                        except Exception as exc:
+                            log.warning("per-PC model lists for %s: %s", name, exc)
                     sess.state = d
                     sess.state_received_monotonic = time.monotonic()
                     gpu = (state or {}).get("gpu")

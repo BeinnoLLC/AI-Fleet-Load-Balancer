@@ -12,7 +12,7 @@ from fleet_diagnostic import result
 import fleet_site
 
 
-@pytest.mark.parametrize('version', [1, 2])
+@pytest.mark.parametrize('version', [1, 2, 3])
 def test_migration_failure_rolls_back_and_retries(version):
     class Interrupted(sqlite3.Connection):
         fail = True
@@ -26,11 +26,13 @@ def test_migration_failure_rolls_back_and_retries(version):
             FleetStore(':memory:')
         if version == 1:
             assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='test_runs'").fetchone()
-        else:
+        elif version == 2:
             assert 'actual_digest' not in {r[1] for r in db.execute('PRAGMA table_info(test_runs)')}
+        else:
+            assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='pc_model_lists'").fetchone()
         db.fail = False
         store = FleetStore(':memory:')
-        assert len(db.execute('SELECT * FROM schema_version').fetchall()) == 2
+        assert len(db.execute('SELECT * FROM schema_version').fetchall()) == 3
         store.close()
 
 
@@ -46,7 +48,7 @@ def test_recover_partial_schema_without_losing_rows(tmp_path):
     store.close()
     store = FleetStore(path)
     assert len(store.latest()) == 1
-    assert len(store.db.execute('SELECT * FROM schema_version').fetchall()) == 2
+    assert len(store.db.execute('SELECT * FROM schema_version').fetchall()) == 3
     store.close()
 
 

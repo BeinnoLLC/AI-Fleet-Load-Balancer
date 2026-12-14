@@ -28,7 +28,7 @@ def test_migrations_and_restart(tmp_path):
         assert new.latest() == [out]
         assert new.db.execute('SELECT actual_digest FROM test_runs').fetchone()[0] == 'sha256:abc'
         assert new.devices() == d['devices']
-        assert new.db.execute('SELECT count(*) FROM schema_version').fetchone()[0] == 2
+        assert new.db.execute('SELECT count(*) FROM schema_version').fetchone()[0] == 3
         sample = dict(new.db.execute('SELECT * FROM health_samples').fetchone())
         assert sample['temp_c'] == 45 and sample['cpu_pct'] is None
         assert new.db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'

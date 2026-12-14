@@ -246,7 +246,7 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
         elif m.get("ollama_ok") is False:
             why = "Ollama not ready"
         elif why is None and want and want not in _names(rows):
-            why = "model not on its inventory"
+            why = "model not on this PC"
         card, win = None, None
         sent = sent_variant(model, site=True)
         resident = bool(sent and sent in {variant_key(x.get("name") if isinstance(x, dict) else x) for x in m.get("loaded") or []})

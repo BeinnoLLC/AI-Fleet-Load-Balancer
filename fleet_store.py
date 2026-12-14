@@ -33,6 +33,40 @@ class FleetStore:
                         self.db.execute(f'ALTER TABLE test_runs ADD COLUMN {name} TEXT')
                 self.db.execute('CREATE INDEX IF NOT EXISTS inventory_latest ON inventory_snapshots(device_id,id)')
                 self.db.execute('INSERT INTO schema_version VALUES(2,?)', (time.time(),))
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if not self.db.execute('SELECT 1 FROM schema_version WHERE version=3').fetchone():
+                # Per-PC model lists from each Medianet PC's own Ollama (site_pc_models.py). Append-only,
+                # never pruned: one row per change of a PC's list (or every FLEET_PC_MODELS_PERSIST_S).
+                self.db.execute('CREATE TABLE IF NOT EXISTS pc_model_lists(id INTEGER PRIMARY KEY, observed_at REAL, '
+                                'site TEXT, pc TEXT, collected_at REAL, source TEXT, model_count INTEGER, models_json TEXT)')
+                self.db.execute('CREATE INDEX IF NOT EXISTS pc_model_latest ON pc_model_lists(site,pc,id)')
+                self.db.execute('INSERT INTO schema_version VALUES(3,?)', (time.time(),))
+
+    def save_pc_models(self, site, pc, collected_at, source, rows, observed_at=None):
+        with self.lock, self.db:
+            self.insert('pc_model_lists', {'observed_at': time.time() if observed_at is None else observed_at, 'site': site,
+                                           'pc': pc, 'collected_at': collected_at, 'source': source,
+                                           'model_count': len(rows), 'models_json': json.dumps(rows)})
+
+    def latest_pc_models(self):
+        """{(site, pc): (collected_at, source, rows)} from the newest stored row of every PC."""
+        with self.lock:
+            cur = self.db.execute('SELECT p.site, p.pc, p.collected_at, p.source, p.models_json FROM pc_model_lists p '
+                                  'JOIN (SELECT site, pc, MAX(id) id FROM pc_model_lists GROUP BY site, pc) m ON p.id = m.id')
+            out = {}
+            for site, pc, at, source, rows in cur.fetchall():
+                try:
+                    out[(site, pc)] = (at, source, json.loads(rows))
+                except ValueError:
+                    continue
+            return out
+
+    def pc_model_history(self, site, pc, limit=50):
+        with self.lock:
+            return [dict(r) for r in self.db.execute('SELECT observed_at, collected_at, source, model_count, models_json FROM '
+                                                     'pc_model_lists WHERE site=? AND pc=? ORDER BY id DESC LIMIT ?',
+                                                     (site, pc, limit)).fetchall()]
 
     def insert(self, table, values):
         self.db.execute(f'INSERT INTO {table} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})', tuple(values.values()))
