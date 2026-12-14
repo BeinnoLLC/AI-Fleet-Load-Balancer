@@ -715,6 +715,74 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .ach-bar{height:6px;border-radius:3px;background:var(--muted);overflow:hidden}.ach-bar i{display:block;height:100%;background:var(--c)}
 .ach-foot{margin-top:14px;font-size:12px;color:var(--muted-foreground)}
 </style>
+<style id="fleet-badges-css">
+/* FLEET-BADGES: leaderboard, badge bricks, trophy shelves, reveal. Grids reflow (auto-fill/minmax), no fixed widths. */
+.fb-root{display:grid;gap:22px;margin-top:28px;min-width:0}
+.fb-root h3.fb-h{margin:0 0 10px;font-size:15px;letter-spacing:-.01em}
+.fb-head{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap}
+.fb-head p{margin:4px 0 0;color:var(--muted-foreground);font-size:13px;max-width:70ch}
+.fb-tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.fb-boards{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,290px),1fr));gap:14px}
+.fb-board,.fb-panel,.fb-shelf,.fb-tile{min-width:0;border:1px solid var(--border);border-radius:14px;background:var(--card);padding:14px}
+.fb-board header{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:8px;min-width:0}
+.fb-board header b{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.fb-board header small{color:var(--muted-foreground);font-size:11.5px;white-space:nowrap}
+.fb-rows{list-style:none;margin:0;padding:0;display:grid;gap:2px}
+.fb-row{display:grid;grid-template-columns:1.6em 2.6em minmax(0,1fr) auto;align-items:center;gap:6px;padding:6px 4px;border-radius:8px;font-size:13px}
+.fb-row:nth-child(1){background:color-mix(in srgb,var(--warning) 10%,transparent)}
+.fb-rank{font-weight:800;font-variant-numeric:tabular-nums;color:var(--muted-foreground)}.fb-row:nth-child(1) .fb-rank{color:var(--warning)}
+.fb-mv{font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap}.fb-up{color:var(--success)}.fb-dn{color:var(--destructive)}.fb-eq{color:var(--muted-foreground)}.fb-new{color:var(--primary)}
+.fb-nm{min-width:0;display:grid}.fb-nm span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:600}
+.fb-nm small{color:var(--muted-foreground);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fb-val{font-weight:800;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+.fb-def{margin:8px 0 0;font-size:11px;color:var(--muted-foreground);line-height:1.4}
+.fb-empty{padding:10px;border:1px dashed var(--border);border-radius:10px;font-size:12.5px;color:var(--muted-foreground)}
+.fb-two{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,360px),1fr));gap:14px}
+.fb-recent,.fb-goals{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+.fb-item{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:center;min-width:0}
+.fb-item>div{min-width:0}
+.fb-item b,.fb-item .fb-sub{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fb-sub{font-size:11.5px;color:var(--muted-foreground)}
+.fb-bar{height:6px;border-radius:3px;background:var(--muted);overflow:hidden;margin-top:4px}.fb-bar i{display:block;height:100%;background:var(--primary)}
+.fb-shelves{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,270px),1fr));gap:12px}
+.fb-shelf header{display:flex;justify-content:space-between;gap:8px;align-items:baseline;min-width:0;margin-bottom:8px}
+.fb-shelf header b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.fb-shelf header small{white-space:nowrap;color:var(--muted-foreground);font-size:11.5px}
+.fb-bricks{display:flex;flex-wrap:wrap;gap:6px 4px;padding:6px 6px 8px;border-bottom:6px solid color-mix(in srgb,var(--foreground) 14%,transparent);border-radius:0 0 4px 4px}
+.fb-filters{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.fb-cat{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:10px}
+.fb-tile{display:grid;grid-template-columns:auto minmax(0,1fr);gap:10px;align-items:start;padding:10px}
+.fb-tile b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fb-tile p{margin:2px 0 0;font-size:11.5px;color:var(--muted-foreground);line-height:1.35;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.fb-tier{font-size:10px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;color:hsl(var(--h) var(--sat) 45%)}
+.fb-tile.fb-locked{opacity:.62}
+.fb-more{justify-self:start}
+/* brick: flat front face, lighter top, darker right side, colour by tier */
+.fb-brick{--s:clamp(30px,7vw,40px);--d:calc(var(--s)*.22);position:relative;flex:none;display:inline-block;width:calc(var(--s) + var(--d));height:calc(var(--s) + var(--d));vertical-align:middle}
+.fb-brick i{position:absolute;inset:0;font-style:normal}
+.fb-brick .fb-bt{clip-path:polygon(0 var(--d),var(--d) 0,100% 0,var(--s) var(--d));background:hsl(var(--h) var(--sat) 68%)}
+.fb-brick .fb-bs{clip-path:polygon(var(--s) var(--d),100% 0,100% var(--s),var(--s) 100%);background:hsl(var(--h) var(--sat) 32%)}
+.fb-brick .fb-bf{inset:auto;left:0;top:var(--d);width:var(--s);height:var(--s);display:grid;place-items:center;font-size:calc(var(--s)*.52);line-height:1;border-radius:2px;background:linear-gradient(170deg,hsl(var(--h) var(--sat) 56%),hsl(var(--h) var(--sat) 46%));box-shadow:inset 0 0 0 1px hsl(var(--h) var(--sat) 38%)}
+.fb-brick.lg{--s:clamp(84px,26vw,124px)}
+.fb-brick.sm{--s:clamp(24px,6vw,30px)}
+.fb-brick.locked{filter:grayscale(1);opacity:.5}
+.fb-brick.locked .fb-bf{font-size:calc(var(--s)*.42);color:var(--foreground)}
+.t-bronze{--h:28;--sat:58%}.t-silver{--h:212;--sat:12%}.t-gold{--h:45;--sat:88%}.t-platinum{--h:186;--sat:48%}.t-legendary{--h:285;--sat:68%}
+.fb-chip{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted-foreground);white-space:nowrap}
+/* reveal */
+.fb-reveal{position:fixed;inset:0;z-index:1000;display:grid;place-items:center;padding:16px;background:color-mix(in srgb,#000 55%,transparent);overflow:hidden}
+.fb-reveal.hide{display:none}
+.fb-rcard{position:relative;z-index:2;width:min(100%,420px);border-radius:18px;background:var(--card);border:1px solid var(--border);padding:22px 20px;display:grid;justify-items:center;gap:8px;text-align:center;box-shadow:0 20px 60px rgba(0,0,0,.4)}
+.fb-rcard h2{margin:6px 0 0;font-size:22px;overflow-wrap:anywhere}.fb-rcard p{margin:0;color:var(--muted-foreground);font-size:13px;overflow-wrap:anywhere}
+.fb-rcard .fb-eyebrow{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--primary);font-weight:800}
+.fb-stage{perspective:700px;padding:10px}
+.fb-flip{animation:fb-flip 1.1s cubic-bezier(.2,.8,.2,1) both}
+@keyframes fb-flip{0%{transform:rotateY(180deg) scale(.4);filter:grayscale(1)}60%{transform:rotateY(-15deg) scale(1.12);filter:none}100%{transform:none}}
+.fb-confetti{position:absolute;inset:0;pointer-events:none;z-index:1}
+.fb-confetti i{position:absolute;top:-12px;left:var(--x);width:8px;height:12px;border-radius:2px;background:hsl(var(--c) 85% 60%);animation:fb-fall var(--t) linear var(--dl) forwards}
+@keyframes fb-fall{to{transform:translate(var(--dx),110vh) rotate(var(--r))}}
+@media(prefers-reduced-motion:reduce){.fb-flip,.fb-confetti i{animation:none!important}.fb-confetti{display:none}}
+</style>
 </head>
 <body>
 <header><div class="hdr">
@@ -885,6 +953,23 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <label>Window <select id="ach-window" class="in"><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="30d">Last 30 days</option></select></label></div>
   <div id="ach-grid" class="ach-grid" aria-live="polite"></div>
   <p id="ach-foot" class="ach-foot"></p>
+  <!-- FLEET-BADGES-BEGIN: leaderboard, badges, trophy shelves (GET /gpu/leaderboard, /gpu/badges, /gpu/badges/recent, /gpu/badges/progress) -->
+  <div id="fb-root" class="fb-root">
+    <div class="fb-head"><div><div class="eyebrow">Leaderboard</div><h2>Rankings &amp; badges</h2><p>Rankings measured from the events log. ▲▼ is the rank change against the same board 24 hours earlier. Points: badges weighted by tier.</p></div>
+      <div class="fb-tools"><label>Window <select id="fb-window" class="in"><option value="24h">Last 24 hours</option><option value="7d" selected>Last 7 days</option><option value="30d">Last 30 days</option><option value="all">All time</option></select></label>
+        <button id="fb-replay" class="btn" type="button">Replay latest badge</button></div></div>
+    <div id="fb-boards" class="fb-boards" aria-live="polite"></div>
+    <div class="fb-two">
+      <section class="fb-panel"><h3 class="fb-h">Recently earned</h3><ol id="fb-recent" class="fb-recent"></ol></section>
+      <section class="fb-panel"><h3 class="fb-h">Next goals</h3><ol id="fb-goals" class="fb-goals"></ol></section>
+    </div>
+    <section><h3 class="fb-h">Trophy shelves</h3><div id="fb-shelves" class="fb-shelves"></div><button id="fb-shelves-more" class="btn fb-more hide" type="button"></button></section>
+    <section><h3 class="fb-h" id="fb-cat-title">All badges</h3>
+      <div class="fb-filters"><select id="fb-fcat" class="in" aria-label="Category"><option value="">All categories</option></select><select id="fb-ftier" class="in" aria-label="Tier"><option value="">All tiers</option></select><select id="fb-fstate" class="in" aria-label="State"><option value="">Earned and locked</option><option value="earned">Earned</option><option value="locked">Locked</option></select></div>
+      <div id="fb-cat" class="fb-cat"></div></section>
+    <p id="fb-foot" class="ach-foot"></p>
+  </div>
+  <!-- FLEET-BADGES-END -->
 </section>
 <!-- ================= EVENTS ================= -->
 <section id="tab-events" class="hide">
@@ -2652,6 +2737,97 @@ async function loadAchievements(){
 $('#ach-window').onchange=e=>{ACH.window=e.target.value;ACH.data=null;renderAchievements();loadAchievements()};
 setInterval(()=>{if(tab==='achievements'&&!document.hidden)loadAchievements()},60000);
 /* ACHIEVEMENTS-END */
+/* FLEET-BADGES-BEGIN: leaderboard, badge bricks, next goals, trophy shelves and the unlock reveal. Every number comes from the API. */
+const FB={win:'7d',lb:null,cat:null,goals:null,recent:null,err:null,loading:false,shelvesAll:false,seenKey:'fleetBadgeSeen'};
+const FB_HT={model:'model',gpu:'GPU',device:'machine',fleet:'fleet'};
+const FB_TIERS=['legendary','platinum','gold','silver','bronze'];
+function fbSet(el,html){if(el&&el._fb!==html){el._fb=html;el.innerHTML=html}}
+function fbAgo(t){const s=Math.max(0,Date.now()/1000-t);return s<90?'just now':s<5400?Math.round(s/60)+' min ago':s<129600?Math.round(s/3600)+' h ago':Math.round(s/86400)+' d ago'}
+function fbNum(v){if(v==null)return '—';if(typeof v!=='number')return esc(v);return Math.abs(v)>=1000?Math.round(v).toLocaleString():(Math.round(v*10)/10).toString()}
+function fbBrick(b,cls,locked){const t=b?b.tier:'bronze';const ic=locked?(b&&b.hidden&&b.name==='???'?'?':(b?b.icon:'?')):(b?b.icon:'?');
+  return '<span class="fb-brick t-'+esc(t)+(cls?' '+cls:'')+(locked?' locked':'')+'" aria-hidden="true"><i class="fb-bt"></i><i class="fb-bs"></i><i class="fb-bf">'+esc(ic)+'</i></span>'}
+function fbMove(r){if(r.new)return '<span class="fb-mv fb-new" title="Not on this board 24 hours ago">NEW</span>';if(!r.move)return '<span class="fb-mv fb-eq" title="Same rank as 24 hours ago">•</span>';
+  return r.move>0?'<span class="fb-mv fb-up" title="Up '+r.move+' since 24 hours ago">▲'+r.move+'</span>':'<span class="fb-mv fb-dn" title="Down '+(-r.move)+' since 24 hours ago">▼'+(-r.move)+'</span>'}
+function fbBoard(b){
+  const rows=b.rows.length?'<ol class="fb-rows">'+b.rows.map(r=>{const sub=(FB_HT[r.htype]||r.htype)+' · n='+fmtN(r.samples)+' · '+r.badges+' badge'+(r.badges===1?'':'s')+' · '+fmtN(r.points)+' pts';
+    return '<li class="fb-row"><span class="fb-rank">'+r.rank+'</span>'+fbMove(r)+'<span class="fb-nm" title="'+esc(r.name+' — '+sub)+'"><span>'+esc(r.name)+'</span><small>'+esc(sub)+'</small></span><span class="fb-val">'+fbNum(r.value)+'<small class="muted"> '+esc(b.unit)+'</small></span></li>'}).join('')+'</ol>'
+    :'<div class="fb-empty">No candidate reached the minimum in this window.</div>';
+  return '<article class="fb-board" data-k="'+esc(b.id)+'"><header><b title="'+esc(b.title)+'">'+esc(b.title)+'</b><small>'+b.eligible+' ranked</small></header>'+rows+'<p class="fb-def">'+esc(b.definition)+'</p></article>'}
+function fbBadge(id){return (FB.cat&&FB.cat.badges||[]).find(b=>b.id===id)}
+function fbRender(){
+  const root=$('#fb-root');if(!root)return;
+  if(FB.err&&!FB.lb){fbSet($('#fb-boards'),'<div class="fb-empty">Leaderboard unavailable: '+esc(FB.err)+'</div>');return}
+  if(!FB.lb){fbSet($('#fb-boards'),'<div class="fb-empty">Loading rankings…</div>');return}
+  fbSet($('#fb-boards'),FB.lb.boards.map(fbBoard).join(''));
+  const rec=(FB.recent&&FB.recent.recent)||[];
+  fbSet($('#fb-recent'),rec.length?rec.slice(0,12).map(a=>'<li class="fb-item">'+fbBrick(a.badge,'sm')+'<div><b title="'+esc(a.badge.name+' — '+a.badge.desc)+'">'+esc(a.badge.name)+' <span class="fb-tier t-'+esc(a.badge.tier)+'">'+esc(a.badge.tier)+'</span></b><span class="fb-sub" title="'+esc(a.holder)+'">'+esc(a.holder)+' ('+esc(FB_HT[a.htype]||a.htype)+') · '+esc(fbNum(a.evidence.value))+' '+esc(a.evidence.unit||'')+' · '+(a.evidence.backfill?'from history':fbAgo(a.earned_at))+'</span></div></li>').join(''):'<li class="fb-empty">No badge earned yet.</li>');
+  const g=(FB.goals&&FB.goals.next_goals)||[];
+  fbSet($('#fb-goals'),g.length?g.map(x=>'<li class="fb-item">'+fbBrick(x.badge,'sm',true)+'<div><b title="'+esc(x.badge.name+' — '+x.badge.desc)+'">'+esc(x.badge.name)+' · '+esc(x.holder)+'</b><span class="fb-sub" title="'+esc(x.label)+'">'+esc(x.label)+' · '+esc(FB_HT[x.htype]||x.htype)+'</span><div class="fb-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(x.progress*100)+'"><i style="width:'+Math.round(x.progress*100)+'%"></i></div></div></li>').join(''):'<li class="fb-empty">No open goals measured yet.</li>');
+  const c=FB.cat;if(!c)return;
+  const sh=c.shelves||[],show=FB.shelvesAll?sh:sh.slice(0,8);
+  fbSet($('#fb-shelves'),show.length?show.map(s=>'<article class="fb-shelf" data-k="'+esc(s.htype+':'+s.holder)+'"><header><b title="'+esc(s.holder)+'">'+esc(s.holder)+'</b><small>'+esc(FB_HT[s.htype]||s.htype)+' · '+s.badges.length+' badges · '+fmtN(s.points)+' pts</small></header><div class="fb-bricks">'
+    +s.badges.map(fbBadge).filter(Boolean).sort((a,b)=>FB_TIERS.indexOf(a.tier)-FB_TIERS.indexOf(b.tier)).map(b=>'<span title="'+esc(b.name+' ('+b.tier+') — '+b.desc)+'">'+fbBrick(b,'sm')+'</span>').join('')+'</div></article>').join(''):'<div class="fb-empty">No trophies yet.</div>');
+  const more=$('#fb-shelves-more');more.classList.toggle('hide',sh.length<=8);more.textContent=FB.shelvesAll?'Show top 8':'Show all '+sh.length+' shelves';
+  const fc=$('#fb-fcat');if(fc.options.length<2){Object.entries(c.categories).forEach(([k,v])=>fc.add(new Option(v+' ('+(c.count_by_category[k]||0)+')',k)));Object.keys(c.tiers).forEach(t=>$('#fb-ftier').add(new Option(t+' · '+c.tiers[t]+' pts ('+(c.count_by_tier[t]||0)+')',t)))}
+  const fcv=fc.value,ft=$('#fb-ftier').value,fs=$('#fb-fstate').value;
+  const list=c.badges.filter(b=>(!fcv||b.category===fcv)&&(!ft||b.tier===ft)&&(!fs||(fs==='earned')===(b.earned_by.length>0)));
+  const earned=c.badges.filter(b=>b.earned_by.length).length;
+  setText($('#fb-cat-title'),'All badges · '+earned+' of '+c.count+' earned');
+  fbSet($('#fb-cat'),list.map(b=>{const n=b.earned_by.length,lock=!n;const who=n?b.earned_by.slice(0,3).map(e=>e.holder).join(', ')+(n>3?' +'+(n-3):''):'';
+    return '<div class="fb-tile t-'+esc(b.tier)+(lock?' fb-locked':'')+'" title="'+esc(b.name+' — '+b.desc+(b.rule?' ('+(b.rule.min?'min '+b.rule.min+' '+b.rule.min_unit:'no minimum')+')':''))+'">'+fbBrick(b,'',lock)+'<div><b>'+esc(b.name)+'</b><span class="fb-tier">'+esc(b.tier)+' · '+b.points+' pts</span><p>'+esc(b.desc)+'</p><span class="fb-sub" title="'+esc(who)+'">'+(n?'Held by '+esc(who):b.hidden?'Hidden':'Not earned yet')+'</span></div></div>'}).join('')||'<div class="fb-empty">No badge matches.</div>');
+  const lr=c.last_run||{};
+  setText($('#fb-foot'),c.count+' badges · '+c.awarded+' awarded · engine '+(lr.error?'error: '+lr.error:lr.at?'ran '+fbAgo(lr.at)+' in '+lr.took_s+' s':'has not run yet')+(FB.err?' · last refresh failed: '+FB.err:''));
+}
+async function fbJSON(u){const r=await fetch(u,{cache:'no-store',signal:AbortSignal.timeout(30000)});if(!r.ok)throw Error('HTTP '+r.status);return r.json()}
+async function fbLoad(){
+  if(FB.loading)return;FB.loading=true;
+  try{const [lb,cat,goals,recent]=await Promise.all([fbJSON('/gpu/leaderboard?window='+encodeURIComponent(FB.win)),fbJSON('/gpu/badges'),fbJSON('/gpu/badges/progress?limit=10'),fbJSON('/gpu/badges/recent?limit=40')]);
+    Object.assign(FB,{lb,cat,goals,recent,err:null});fbCheckNew(recent)}
+  catch(e){FB.err=String(e.message||e)}finally{FB.loading=false}
+  fbRender();
+}
+/* reveal: a brick flips and unlocks with confetti; reduced motion shows it still */
+const FB_Q=[];
+function fbCheckNew(recent){
+  const list=(recent&&recent.recent)||[];if(!list.length)return;
+  let seen=null;try{seen=localStorage.getItem(FB.seenKey)}catch(_){}
+  const top=Math.max(...list.map(a=>a.earned_at));
+  const rank=a=>FB_TIERS.indexOf(a.badge.tier);
+  let fresh;
+  if(seen==null){const last=list.filter(a=>a.earned_at===top).sort((a,b)=>rank(a)-rank(b));fresh=last.slice(0,1)}
+  else fresh=list.filter(a=>a.earned_at>+seen).sort((a,b)=>rank(a)-rank(b));
+  try{localStorage.setItem(FB.seenKey,String(top))}catch(_){}
+  if(!fresh.length)return;
+  const more=fresh.length-3;fresh.slice(0,3).forEach((a,i)=>FB_Q.push({a,more:i===Math.min(2,fresh.length-1)&&more>0?more:0}));
+  if(!document.querySelector('#fb-reveal:not(.hide)'))fbNext();
+}
+function fbReveal(a,more){
+  let ov=$('#fb-reveal');
+  if(!ov){ov=document.createElement('div');ov.id='fb-reveal';ov.className='fb-reveal hide';ov.setAttribute('role','dialog');ov.setAttribute('aria-modal','true');ov.setAttribute('aria-labelledby','fb-reveal-title');document.body.append(ov);
+    ov.addEventListener('click',e=>{if(e.target===ov||e.target.closest('[data-fb-close]'))fbClose()});document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!ov.classList.contains('hide'))fbClose()})}
+  const reduce=matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const conf=reduce?'':'<div class="fb-confetti">'+Array.from({length:70},()=>'<i style="--x:'+(Math.random()*100).toFixed(1)+'%;--dx:'+(Math.random()*160-80).toFixed(0)+'px;--r:'+(Math.random()*900-450).toFixed(0)+'deg;--c:'+Math.floor(Math.random()*360)+';--t:'+(2.2+Math.random()*2).toFixed(2)+'s;--dl:'+(Math.random()*.6).toFixed(2)+'s"></i>').join('')+'</div>';
+  const ev=a.evidence||{};
+  ov.innerHTML=conf+'<div class="fb-rcard"><div class="fb-eyebrow">Badge unlocked'+(a.badge.hidden?' · surprise!':'')+'</div><div class="fb-stage"><div class="'+(reduce?'':'fb-flip')+'">'+fbBrick(a.badge,'lg')+'</div></div>'
+    +'<h2 id="fb-reveal-title">'+esc(a.badge.icon+' '+a.badge.name)+'</h2><p><b>'+esc(a.holder)+'</b> ('+esc(FB_HT[a.htype]||a.htype)+') · <span class="fb-tier t-'+esc(a.badge.tier)+'">'+esc(a.badge.tier)+'</span> · '+a.badge.points+' pts</p><p>'+esc(a.badge.desc)+'</p>'
+    +'<p>Measured: <b>'+esc(fbNum(ev.value))+'</b> '+esc(ev.unit||'')+(ev.samples!=null?' · n='+esc(fbNum(ev.samples)):'')+(ev.backfill?' · found in history':' · '+fbAgo(a.earned_at))+'</p>'
+    +(more?'<p>+'+more+' more in Recently earned</p>':'')+'<button class="btn" type="button" data-fb-close>Nice!</button></div>';
+  ov.classList.remove('hide');ov.querySelector('[data-fb-close]').focus();
+  clearTimeout(FB.t);FB.t=setTimeout(fbClose,9000);
+}
+function fbClose(){const ov=$('#fb-reveal');if(ov){ov.classList.add('hide');ov.innerHTML=''}clearTimeout(FB.t);setTimeout(fbNext,250)}
+function fbNext(){const x=FB_Q.shift();if(x)fbReveal(x.a,x.more)}
+$('#fb-window').onchange=e=>{FB.win=e.target.value;FB.lb=null;fbRender();fbLoad()};
+['#fb-fcat','#fb-ftier','#fb-fstate'].forEach(s=>$(s).onchange=fbRender);
+$('#fb-shelves-more').onclick=()=>{FB.shelvesAll=!FB.shelvesAll;fbRender()};
+$('#fb-replay').onclick=()=>{const r=(FB.recent&&FB.recent.recent)||[];if(r.length){const top=Math.max(...r.map(a=>a.earned_at));const a=r.filter(x=>x.earned_at===top).sort((x,y)=>FB_TIERS.indexOf(x.badge.tier)-FB_TIERS.indexOf(y.badge.tier))[0];fbReveal(a,0)}};
+(()=>{const sec=$('#tab-achievements');if(!sec)return;const vis=()=>!sec.classList.contains('hide');
+  new MutationObserver(()=>{if(vis())fbLoad()}).observe(sec,{attributes:true,attributeFilter:['class']});
+  if(vis())fbLoad();
+  setInterval(()=>{if(document.hidden)return;if(vis())fbLoad();else fbJSON('/gpu/badges/recent?limit=40').then(r=>{FB.recent=r;fbCheckNew(r)}).catch(()=>{})},120000);
+  setTimeout(()=>{if(!vis())fbJSON('/gpu/badges/recent?limit=40').then(r=>{FB.recent=r;fbCheckNew(r)}).catch(()=>{})},4000);
+})();
+/* FLEET-BADGES-END */
 
 function refreshThemeCharts(){Object.values(charts).forEach(c=>c.destroy());for(const k in charts)delete charts[k];for(const k in WCOL)delete WCOL[k];if(OV){renderKPIs(OV);renderTraffic(OV);renderGpuPanels()}}
 function applyTheme(value){let saved='dark';try{saved=localStorage.getItem('fleetTheme')||'dark'}catch(_){}
