@@ -614,6 +614,21 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-lock{position:absolute;right:7%;top:30%;width:12%;height:auto;aspect-ratio:12/14;color:var(--warning);fill:var(--warning);filter:none}
 .fl-gpu.off{--fan:var(--muted-foreground)}.fl-gpu.off .fl-vram i{background:var(--muted-foreground)}.fl-gpu.off .fl-gcol .fl-gfx{opacity:.6}.fl-gpu.off .fl-art{filter:none}.fl-gpu.off .fl-gfx .fl-lock{opacity:1}
 .fl-gpus.n0 .fl-gpu{--fan:var(--muted-foreground)}.fl-gpus.n0 .fl-gfx{opacity:.55}
+/* Tests tab GPU badges (testGpuBadge): static, so nothing to change for reduced motion. */
+.tg-list{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.tg{--tg:var(--muted-foreground);position:relative;display:inline-flex;align-items:center;gap:5px;max-width:100%;min-width:0;box-sizing:border-box;padding:2px 8px 2px 3px;border-radius:999px;border:1px solid color-mix(in srgb,var(--tg) 45%,var(--line));background:color-mix(in srgb,var(--tg) 10%,var(--card));font-size:11.5px;line-height:1.35;color:var(--foreground);white-space:nowrap;vertical-align:middle;cursor:default}
+.tg-n{font-weight:650;min-width:0;overflow:hidden;text-overflow:ellipsis}.tg-v{flex:none;color:var(--tg);font-weight:650;font-variant-numeric:tabular-nums}
+.tg-i{flex:none;font-size:10px;font-weight:700;line-height:1.2;color:var(--muted-foreground);border:1px solid var(--line2);border-radius:4px;padding:0 3px}
+.tg-gfx{position:relative;flex:none;display:block;width:25px;height:14px;margin-bottom:2px;border-radius:3px;border:1px solid color-mix(in srgb,var(--tg) 55%,var(--line2));background:linear-gradient(180deg,var(--card2),color-mix(in srgb,var(--card2) 70%,var(--background)))}
+.tg-gfx::before{content:"";position:absolute;right:2px;top:3px;bottom:3px;width:8px;border-radius:1px;background:repeating-linear-gradient(90deg,var(--line2) 0 1px,transparent 1px 2.5px);opacity:.8}
+.tg-gfx::after{content:"";position:absolute;left:6px;right:5px;bottom:-3px;height:2px;border-radius:0 0 1px 1px;background:repeating-linear-gradient(90deg,color-mix(in srgb,var(--warning) 75%,transparent) 0 1.5px,transparent 1.5px 2.5px)}
+.tg-fan{position:absolute;left:1px;top:1px;width:10px;height:10px;border-radius:50%;border:1px solid color-mix(in srgb,var(--tg) 65%,var(--line2));background:var(--card);color:var(--tg)}.tg-fan svg{display:block;width:100%;height:100%;fill:currentColor}
+.tg-x{--tg:var(--purple)}.tg-hi{--tg:var(--blue)}.tg-mid{--tg:var(--cyan)}.tg-lo{--tg:var(--warning)}.tg-amd{--tg:var(--coral)}.tg-intel{--tg:var(--blue)}.tg-na{--tg:var(--muted-foreground)}
+.tg-x:not(.tg-unsure){box-shadow:0 0 0 1px color-mix(in srgb,var(--purple) 18%,transparent),0 0 8px color-mix(in srgb,var(--purple) 22%,transparent)}
+.tg-unsure{border-style:dashed;background:transparent;color:var(--muted-foreground)}.tg-unsure .tg-v{color:var(--muted-foreground)}.tg-unsure .tg-gfx{opacity:.6;filter:grayscale(.7)}
+.tg-q{flex:none;display:inline-grid;place-items:center;width:13px;height:13px;border-radius:50%;border:1px solid var(--line2);font-size:9.5px;font-weight:700;line-height:1;color:var(--muted-foreground);cursor:help}
+.tg-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
+.tg-none{border-style:dashed;background:transparent}.tg-none .tg-n{font-weight:500;color:var(--muted-foreground)}.tg-none .tg-gfx{border-style:dashed;opacity:.6}
 @keyframes fl-spin{to{transform:rotate(1turn)}}
 @media(prefers-reduced-motion:reduce){.fl-rotor{animation:none!important}.fl-ring{display:block}.fl-fan,.fl-gpu,.fl-art,.fl-vram i,.fl-vchips rect{transition:none!important}}
 .fl-temp.warn{color:var(--warning)}.fl-temp.bad{color:var(--destructive)}
@@ -2054,16 +2069,52 @@ function testEmbeddingDetails(r){
   const fields=[['Dimensions',e.dimensions],['Embedding count',e.count],['Related similarity',s.related],['Unrelated A similarity',s.unrelated_a],['Unrelated B similarity',s.unrelated_b]];
   return '<div class="test-embedding"><h4>Embedding result</h4><dl>'+fields.filter(([,v])=>Number.isFinite(v)).map(([k,v])=>'<dt>'+esc(k)+'</dt><dd>'+esc(k.includes('similarity')?v.toFixed(4):v)+'</dd>').join('')+'</dl><p class="muted">Similarity scores are reported measurements, not a quality verdict.</p></div>';
 }
-/* What a test asked for vs what answered, and the concrete error; overview counts for the Tests tab. */
+/* Under a test result: only what the Device and GPU columns cannot say (another device or model answered, the error). */
 function testWhereHTML(d,m,r){
   if(!r||r.running||r.queued)return '';
   const a=r.actual||{},sel=r.selected||{},name=id=>{const x=DEV.devices.find(v=>v.id===id);return x?(x.name||x.id):id};
   const selDev=sel.device||d.id,actDev=a.device||null,mismatch=actDev&&actDev!==selDev;
-  const gpu=a.gpu!=null?'GPU '+esc(a.gpu):'GPU not confirmed';
   const modelMismatch=a.model&&a.model!==m.name;
   const err=r.error?(typeof r.error==='string'?r.error:[r.error.code,r.error.message].filter(Boolean).join(': ')):'';
-  const ran=actDev?`Ran on <b class="${mismatch?'warn':''}">${esc(name(actDev))}</b>${a.confirmation&&a.confirmation!=='none'?' <span title="How the answering device was confirmed">('+esc(a.confirmation)+')</span>':''}`:'Answering device <b>not confirmed</b>';
-  return `<div class="t-where"><span>${ran}</span>${mismatch||!actDev?`<span>selected <b>${esc(name(selDev))}</b></span>`:''}<span>${gpu}</span>${modelMismatch?`<span class="warn">answered as ${esc(a.model)}</span>`:''}${err?`<span class="t-err">${esc(err)}</span>`:''}</div>`;
+  const bits=[mismatch?`<span class="warn">answered by <b class="warn">${esc(name(actDev))}</b></span>`:'',modelMismatch?`<span class="warn">answered as ${esc(a.model)}</span>`:'',err?`<span class="t-err">${esc(err)}</span>`:''].filter(Boolean);
+  return bits.length?`<div class="t-where">${bits.join('')}</div>`:'';
+}
+/* Tests tab GPU column: one badge per GPU with a small static GPU board (the Live card look: board, fins, fan),
+   the short name, VRAM, and a colour by class (flagship / high-end / mid-range / entry, AMD, Intel).
+   After a finished test it narrows to the GPU that answered; when that GPU is not confirmed the badge goes muted
+   and dashed with a "?" whose tooltip says why. */
+const TG_TIER={x:'Flagship class',hi:'High-end class',mid:'Mid-range class',lo:'Entry class',amd:'AMD',intel:'Intel',na:'Class unknown'};
+function gpuTier(name,mb){
+  const n=String(name||'');
+  if(/\b(?:AMD|Radeon)\b|\bRX\s?\d{3,4}/i.test(n))return 'amd';
+  if(/\bIntel\b|\bArc\b/i.test(n))return 'intel';
+  if(/\b(?:A100|H100|H200|B200|L40S?|RTX\s*A6000|RTX\s*6000)\b/i.test(n))return 'x';
+  const m=n.match(/\b(GTX|RTX)\s*(\d{3,4})/i);
+  if(m){if(m[1].toUpperCase()==='GTX')return 'lo';const s=+m[2]%100;return s>=90?'x':s>=70?'hi':s>=60?'mid':'lo'}
+  const gb=Number(mb)/1024;return !(gb>0)?'na':gb>=20?'x':gb>=12?'hi':gb>=8?'mid':'lo';
+}
+const TG_GFX=(()=>{let b='';for(let i=0;i<5;i++)b+='<path transform="rotate('+(i*72)+')" d="M0-2.2C2.6-3 4.6-6.2 2.9-9.8C.9-9.2-.8-6.6 0-2.2Z"/>';return '<span class="tg-gfx" aria-hidden="true"><span class="tg-fan"><svg viewBox="-11 -11 22 22">'+b+'<circle r="2.4"/></svg></span></span>'})();
+function testGpuBadge(g,o){
+  g=g||{};o=o||{};
+  const mb=g.vram_total_mb??g.memory_total_mb,tier=gpuTier(g.name,mb);
+  const label=g.name?shortGpuName(g.name):g.index!=null?'GPU '+g.index:'GPU';
+  const vram=Number.isFinite(mb)&&mb>0?Math.round(mb/1024)+' GB':'';
+  const tip=[g.name||'GPU name not reported',g.index!=null?'GPU '+g.index:'',vram?vram+' VRAM':'VRAM not reported',TG_TIER[tier],o.why||''].filter(Boolean).join(' · ');
+  return '<span class="tg tg-'+tier+(o.unsure?' tg-unsure':'')+'" title="'+esc(tip)+'">'+TG_GFX
+   +(o.multi&&g.index!=null?'<span class="tg-i" aria-label="GPU '+esc(g.index)+'">'+esc(g.index)+'</span>':'')
+   +'<span class="tg-n">'+esc(label)+'</span>'+(vram?'<span class="tg-v">'+vram+'</span>':'')
+   +(o.unsure?'<span class="tg-q" aria-hidden="true">?</span><span class="tg-sr">, GPU not confirmed</span>':'')+'</span>';
+}
+function testGpuCell(d,r){
+  const gs=(d.gpus||[]).filter(g=>g&&typeof g==='object'),multi=gs.length>1,list=x=>'<span class="tg-list">'+x+'</span>';
+  const a=r&&!r.running&&!r.queued&&!r.pending?(r.actual||{}):null;
+  if(!gs.length&&a?.gpu==null)return list('<span class="tg tg-na tg-none" title="This device did not report a GPU">'+TG_GFX+'<span class="tg-n">not collected</span></span>');
+  if(!a)return list(gs.map(g=>testGpuBadge(g,{multi})).join(''));
+  const other=a.device&&a.device!==((r.selected||{}).device||d.id);
+  if(a.gpu!=null&&!other)return list(testGpuBadge(gs.find(g=>String(g.index)===String(a.gpu))||{index:a.gpu},{multi,why:'Answered on this GPU (reported by the test)'}));
+  if(!other&&gs.length===1&&a.device===d.id)return list(testGpuBadge(gs[0],{why:"The only GPU on this device; the test was answered by this device's endpoint"}));
+  const why=other?'Another device answered this test (see Result), so this GPU did not':!a.device?'The device that answered was not confirmed':'Which of these GPUs answered was not reported';
+  return list(gs.map(g=>testGpuBadge(g,{multi,unsure:true,why})).join(''));
 }
 function renderTestKpis(pairs){
   const rs=pairs.map(({d,m})=>TEST_RESULTS.get(testKey(d.id,m.name))).filter(Boolean);
@@ -2091,7 +2142,7 @@ function renderTests(){
     const finished=r?.finished_at_iso||(Number.isFinite(r?.finished_at)?new Date(r.finished_at*1000).toISOString():null);
     const detail=r?JSON.stringify({selected:{...r.selected,gpu:d.gpus,digest:m.digest},actual:r.actual,operation:r.operation,model:r.model,digest:r.digest,confirmation:r.actual?.confirmation,finished_at_iso:finished,elapsed_ms:r.elapsed_ms,ttft_ms:r.operation==='embed'?undefined:r.ttft_ms,embedding:r.embedding,error:r.error},null,2)+'\n\n'+(r.response||''):'No test has been run for this device and model.';
     return `<tr class="t-row" data-device="${esc(d.id)}" data-model-row="${esc(m.name)}" data-status="${state}" tabindex="0" aria-expanded="false">
-      <td data-label="Device">${statusDot(deviceState(d))} ${deviceLink(d)}</td><td data-label="GPU">${(d.gpus||[]).map(g=>gpuLabel(g.name)).join(' ')||'not collected'}</td><td data-label="Model">${modelBadge(m.name)}</td>
+      <td data-label="Device">${statusDot(deviceState(d))} ${deviceLink(d)}</td><td data-label="GPU">${testGpuCell(d,r)}</td><td data-label="Model">${modelBadge(m.name)}</td>
       <td data-label="Result">${stateCell(state,view.reason+(finished&&!Number.isNaN(Date.parse(finished))?' · Finished: '+new Date(finished).toLocaleString():''),view.label)}${testWhereHTML(d,m,r)}</td>
       <td data-label="Latency">${Number.isFinite(r?.elapsed_ms)?esc(r.elapsed_ms)+' ms':'—'}</td><td data-label="Generation speed">${r?.operation==='embed'?'<span class="muted">Embedding</span>':Number.isFinite(r?.tokens_per_s)?r.tokens_per_s.toFixed(1)+' tok/s':'—'}</td>
       <td>${testAction(d,m)}</td></tr><tr class="t-detail hide"><td colspan="7"><div class="test-result-detail"><h4>${esc(view.label)}</h4><p>${esc(view.reason)}</p>${testEmbeddingDetails(r)}<details><summary>Technical details</summary><pre>${esc(detail)}</pre></details></div></td></tr>`;
