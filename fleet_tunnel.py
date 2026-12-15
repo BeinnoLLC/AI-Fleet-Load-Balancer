@@ -269,6 +269,7 @@ class TunnelClient(threading.Thread):
         self.connected = False
         self.stop = threading.Event()
         self.cancelled: set = set()
+        self.kick = threading.Event()      # set() asks for a state frame now (the site sets it when a PC turns busy / free)
 
     def run(self):
         import fleet_ws
@@ -289,11 +290,16 @@ class TunnelClient(threading.Thread):
 
         def pusher():
             while not alive.is_set() and not ws.closed:
+                self.kick.clear()
                 try:
                     ws.send_text(json.dumps({"t": "state", **self.state_fn()}))
                 except Exception:
                     return
-                alive.wait(self.state_every)
+                # next frame at the usual tick, or about 1 s after kick() (a PC became busy / free), whichever is first
+                if not alive.wait(1.0):
+                    end = time.monotonic() + max(0.0, self.state_every - 1.0)
+                    while not alive.is_set() and not self.kick.is_set() and time.monotonic() < end:
+                        self.kick.wait(min(1.0, max(0.01, end - time.monotonic())))
         threading.Thread(target=pusher, daemon=True).start()
         try:
             while True:

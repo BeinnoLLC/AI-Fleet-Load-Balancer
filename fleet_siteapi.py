@@ -53,7 +53,7 @@ def _tcp(ip, port, t=0.6):
         return False
 
 
-SETTING_KEYS = {"require_gizmo": bool, "settle_s": (0, 3600), "gpu_check": bool, "require_locked": bool, "minutes": (1, 240), "ctx": (512, 131072), "gizmo_stale_s": (5, 600)}
+SETTING_KEYS = {"require_gizmo": bool, "settle_s": (0, 3600), "gpu_check": bool, "require_locked": bool, "minutes": (1, 240), "ctx": (512, 131072), "gizmo_stale_s": (5, 600), "legacy_nas_agent": bool}
 
 
 def _check_settings(body: dict):
@@ -241,6 +241,59 @@ class Api:
             res.append({"error": str(e)})
         return {"ok": True, "results": res}
 
+    def gpu_test(self, name, body=None):
+        """Manual exact-PC diagnostic. Authenticated by the API handler (X-Fleet-Api).
+        Targets ONLY the named enrolled PC: no fallback, ever. Bypasses activity/yield
+        gating for this manual test; normal scheduling is unchanged."""
+        import http.client as _hc
+        body = body if isinstance(body, dict) else {}
+        s = self.site
+        node = s.fst._read().get("nodes", {}).get(name)
+        if not node:
+            raise fn.FleetError("unknown enrolled PC (exact-PC test only, no fallback)", 404)
+        p = s.pcs.get(name)
+        if not p or not s.online(p):
+            raise fn.FleetError("PC offline - exact-PC test not run (no fallback)", 503)
+        tok = node.get("token") or ""
+        if not tok:
+            raise fn.FleetError("PC has no node token on file - exact-PC test not run (no fallback)", 503)
+        model = body.get("model")
+        if model is not None and (not isinstance(model, str) or len(model) > 80 or any(c in model for c in "/\\ \t\r\n")):
+            raise fn.FleetError("invalid model name", 400)
+        fwd = {}
+        for _k in ("model", "operation", "test_type", "prompt", "input", "timeout_s"):
+            if body.get(_k) is not None:
+                fwd[_k] = body.get(_k)
+        payload = json.dumps(fwd).encode()
+        ip = p.get("ip")
+        if not ip:
+            view = {x["name"]: x for x in self.pcs()}
+            ip = (view.get(name) or {}).get("ip")
+        if not ip:
+            raise fn.FleetError("PC ip unknown in site registry - exact-PC test not run (no fallback)", 503)
+        conn = None
+        try:
+            conn = _hc.HTTPConnection(ip, int(p.get("port") or 11434), timeout=300)
+            conn.request("POST", "/gpu/test", body=payload, headers={"Content-Type": "application/json", "X-Fleet-Token": tok})
+            r = conn.getresponse()
+            raw = r.read(1048576)
+            status = r.status
+        except Exception as e:
+            raise fn.FleetError(f"exact-PC test unreachable ({type(e).__name__}) - no fallback attempted", 502)
+        finally:
+            if conn is not None:
+                conn.close()
+        if status != 200:
+            raise fn.FleetError(f"PC returned HTTP {status} for gpu-test - no fallback attempted", 502)
+        try:
+            res = json.loads(raw or b"{}")
+        except ValueError:
+            raise fn.FleetError("PC returned invalid test result", 502)
+        if not isinstance(res, dict):
+            raise fn.FleetError("PC returned invalid test result", 502)
+        res.pop("token", None)
+        return {"pc": name, "targeting": "exact", "no_fallback": True, "manual_bypass_activity": True, **res}
+
     def preflight(self, name):
         pcs = {p["name"]: p for p in self.pcs()}
         p = pcs.get(name)
@@ -413,6 +466,8 @@ def make_handler(api: Api, edge: Edge | None = None, lan=False):
                     n, act = p[2], p[3]
                     if act == "preflight":
                         return self._send(200, api.preflight(n))
+                    if act == "gpu-test":
+                        return self._send(200, api.gpu_test(n, body))
                     if act == "install":
                         return self._send(200, api.install(n))
                     if act == "remove":

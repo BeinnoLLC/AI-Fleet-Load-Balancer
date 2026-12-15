@@ -126,6 +126,8 @@ def cmd_site(a) -> int:
     site = fleet_site.Site()
     import fleet_site_pcmodels
     fleet_site_pcmodels.start(site)   # per-PC model lists from each PC's own Ollama (heartbeat nodes)
+    import fleet_site_pcactivity
+    fleet_site_pcactivity.start(site)  # per-PC loaded models (/api/ps) and running jobs (heartbeat nodes)
     fleet_site.serve_lan(site, int(cfg.get("FLEET_SITE_PORT", "8097")))
     api = fleet_siteapi.Api(site, fleet_gizmo.Creds(), (cfg.get("FLEET_PC_FROM", "192.168.1.101"), cfg.get("FLEET_PC_TO", "192.168.1.111")))
     fleet_siteapi.serve_api(api, int(cfg.get("FLEET_API_PORT", "8098")), cfg.get("FLEET_API_BIND") or None, fleet_siteapi.edge_from_conf(cfg))
@@ -133,7 +135,9 @@ def cmd_site(a) -> int:
     if node.get("token") and fc.hub_url(cfg, node):
         url = fc.hub_url(cfg, node).replace("https://", "wss://").replace("http://", "ws://") + "/fleet/tunnel"
         import ssl
-        fleet_tunnel.TunnelClient(url, {"Authorization": f"Bearer {node['token']}", **fc.cf_headers(cfg)}, site.handle, site.state_frame).start()
+        tunnel = fleet_tunnel.TunnelClient(url, {"Authorization": f"Bearer {node['token']}", **fc.cf_headers(cfg)}, site.handle, site.state_frame)
+        site.on_busy_change = tunnel.kick.set   # a PC turned busy / free: the hub hears it within about a second
+        tunnel.start()
     api.start_discovery(600)   # TCP sweep of the PC range at start and every 10 min
     def loop():
         tick = 0
