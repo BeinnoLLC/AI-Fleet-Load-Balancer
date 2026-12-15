@@ -129,9 +129,11 @@ def test_zed_shed_body_is_one_line(monkeypatch, tmp_path):
            "FLEET_KEEPALIVE_INTERACTIVE": "0"}
     (_, zed), db = _run(monkeypatch, tmp_path, SlowHost(delay=2.5), [(0.0, HERMES, NONSTREAM), (0.3, ZED, NONSTREAM)], env)
     assert zed[0] == 503
-    assert json.loads(zed[1]) == {"error": f"All GPUs that can run {M} are busy or reserved; retry in "
-                                           f"{json.loads(zed[1])['error'].split('retry in ')[1].split(' ')[0]} s"}
-    assert len(zed[1]) < 120
+    err = json.loads(zed[1])["error"]  # OpenAI error object on /v1 (client_errors.normalize)
+    msg = err["message"]
+    assert msg == f"All GPUs that can run {M} are busy or reserved; retry in {msg.split('retry in ')[1].split(' ')[0]} s"
+    assert err["code"] == "503" and err["type"] == "server_error"
+    assert len(msg) < 120 and "\n" not in msg
     assert any("no capable host had a free slot" in (r[4] or "") for r in F.events(db, "routing"))  # details kept
 
 
