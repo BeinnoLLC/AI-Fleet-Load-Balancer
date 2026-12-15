@@ -1069,6 +1069,11 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     </tr></thead><tbody></tbody></table></div>
     <div class="muted" style="font-size:.7rem;margin-top:.5rem" id="mxnote"></div>
   </div>
+  <details class="card" style="margin-top:.9rem" id="hubmodels">
+    <summary>Model hub: wanted vs installed</summary>
+    <div class="muted" style="font-size:.74rem;margin:.6rem 0" id="hubnote">Open to load.</div>
+    <div class="tbl-wrap"><table id="hubt"><thead><tr><th>Model</th><th class="r">Size</th><th>Host</th><th>Installed</th><th>Fit</th><th></th></tr></thead><tbody></tbody></table></div>
+  </details>
   <details class="cat card" style="margin-top:.9rem" id="catalog">
     <summary>Model catalog</summary>
     <div class="toolbar" style="margin-top:.8rem">
@@ -1692,6 +1697,35 @@ function renderModels(){
   $('#msortsel').value=msort.k;
 }
 document.querySelectorAll('#mt th.sortable').forEach(th=>th.onclick=()=>{const k=th.dataset.k;msort=msort.k===k?{k,asc:!msort.asc}:{k,asc:['model','worker','server','site'].includes(k)};renderModels()});
+
+/* ---------- model hub: hub.yaml list vs what each host reports; install = a queued request, never run here ---------- */
+let HUBM=null,HUBTOK='';
+async function loadHubModels(){
+  try{const r=await fetch('/gpu/hub/models',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);HUBM=await r.json()}catch(e){setText($('#hubnote'),'Hub list unavailable: '+e.message);return}
+  renderHubModels();
+}
+function renderHubModels(){
+  const m=HUBM;if(!m)return;
+  if(!m.configured){setText($('#hubnote'),'No hub.yaml configured on the front (FLEET_HUB_CONFIG).');setHTML($('#hubt tbody'),'');return}
+  setText($('#hubnote'),'Installed = the own inventory of the host. Fit uses the host VRAM (RAM offload where the host reserves RAM). '+(m.enabled?'Install queues a request for the hub runner; it needs the admin token.':'Install is off (FLEET_HUB_CONTROL is not 1).'));
+  const rows=[];
+  (m.models||[]).forEach(r=>(m.hosts||[]).forEach(h=>{
+    const c=r.hosts[h]||{},inst=c.has==='present'?'yes':c.has==='missing'?'no':'not reported';
+    const btn=c.can_install?`<button class="chipbtn hub-install" data-model="${esc(r.model)}" data-host="${esc(h)}"${m.enabled?'':' disabled title="Hub control is off"'}>Install on host</button>`:'';
+    rows.push(`<tr><td data-label="Model">${modelBadge(r.model)}</td><td class="r num" data-label="Size">${r.size_gb==null?'—':r.size_gb+' GB'}</td><td data-label="Host">${esc(h)}</td><td data-label="Installed">${inst}</td><td data-label="Fit">${esc(c.fit_label||'unknown')}</td><td>${btn}</td></tr>`)}));
+  setHTML($('#hubt tbody'),rows.join('')||'<tr><td colspan="6" class="empty">No models in hub.yaml.</td></tr>');
+}
+$('#hubmodels').addEventListener('toggle',()=>{if($('#hubmodels').open)loadHubModels()});
+$('#hubt').addEventListener('click',async ev=>{
+  const b=ev.target.closest('.hub-install');if(!b||b.disabled)return;
+  if(!HUBTOK)HUBTOK=window.prompt('Admin token (kept in this page only)')||'';if(!HUBTOK)return;
+  b.disabled=true;
+  try{const r=await fetch('/gpu/hub/install',{method:'POST',headers:{'content-type':'application/json','x-fleet-admin':HUBTOK},body:JSON.stringify({model:b.dataset.model,host:b.dataset.host})});
+    const j=await r.json().catch(()=>({}));if(r.status===401)HUBTOK='';
+    setText($('#hubnote'),r.status===202?(j.queued?'Queued: ':'Already queued: ')+b.dataset.model+' on '+b.dataset.host+'. The hub runner will pick it up.':'Not queued: '+(j.error||'HTTP '+r.status))}
+  catch(e){setText($('#hubnote'),'Not queued: '+e.message)}
+  b.disabled=false;
+});
 
 /* ---------- nodes: servers -> workers ---------- */
 let NODES=null;
@@ -3650,7 +3684,7 @@ async function tick(){
     OV=await r.json();settleOnline(OV.hosts,'o:');lastOk=Date.now();if(pageBuildCheck(OV.page_build))return;
     renderHeader();
     if(tab==='overview'){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);renderGpuPanels()}
-    if(tab==='models'){await loadRouterStats();renderModels()}
+    if(tab==='models'){await loadRouterStats();renderModels();if($('#hubmodels').open)loadHubModels()}
     setClass($('#live'),'live');
   }catch(e){setClass($('#live'),'live err');setText($('#livetxt'),'offline')}
 }

@@ -7,6 +7,9 @@ The hub is a plain Ollama model store (blobs/ + manifests/) on the NAS, reached 
   sync  HOST [--dry-run] [ref...]      hub -> HOST's own OLLAMA_MODELS: missing blobs first, manifests last
   fits HOST ref                        exit 1 when the hub proves ref is too big for HOST
   status [HOST]                        what the hub (and HOST) hold of models.txt
+  collections --config hub.yaml        plain-file sets (ComfyUI checkpoints, voice models...): hub subfolder -> per-host folders
+  discover [--root R] [--host H]       read-only: list likely ComfyUI / voice model folders with sizes
+  requests --config hub.yaml           run the install requests queued by the dashboard (hub-install-requests.json)
 
 Rules (tested): every blob is checked against sha256 of its digest name; data lands in <store>/.model-hub-part/ and is renamed into place only
 after the check; a model's manifest is written only after all its blobs verified; nothing on a host or the hub is ever deleted (bar our own
@@ -20,6 +23,8 @@ Config (environment, usually fleet/fleet.env):
   FLEET_USER, FLEET_SSH_KEY                       ssh user/key for the hosts
 """
 import argparse
+import datetime
+import fnmatch
 import hashlib
 import json
 import os
@@ -123,6 +128,12 @@ class Node:
 
     def __repr__(self):
         return self.spec
+
+    def with_root(self, root: str):
+        """The same machine, another directory."""
+        n = Node.__new__(Node)
+        n.spec, n.host, n.root, n.ssh_opts = (f"{self.host}:{root}" if self.host else root), self.host, root, self.ssh_opts
+        return n
 
     def argv(self, cmd):
         if self.host is None:
@@ -289,6 +300,237 @@ def blob_ok_list(p):
     return manifest_blobs(p["manifest"])
 
 
+
+# ----------------------------------------------------------------------------------------------- collections (plain files)
+def list_files(node: Node, include=None):
+    """{relpath: size} of the regular files under node.root. Read-only. Skips our .part dir, dot-files and symlinks."""
+    r = node.run(["find", node.root, "-type", "f", "-not", "-path", "*/" + PART + "/*", "-printf", "%s\\t%P\\0"])
+    out = {}
+    if r.returncode not in (0, 1) and not r.stdout:
+        return out
+    for item in r.stdout.split("\0"):
+        size, _, rel = item.partition("\t")
+        if not rel or not size.isdigit() or ".." in rel.split("/") or any(p.startswith(".") for p in rel.split("/")):
+            continue
+        if include and not any(fnmatch.fnmatch(rel, g) or fnmatch.fnmatch(os.path.basename(rel), g) for g in include):
+            continue
+        out[rel] = int(size)
+    return out
+
+
+def plan_collection(src: Node, dst: Node, include=None, overwrite=False):
+    """Read-only plan. Entries {rel, size, state, reason, src_sha}: state is missing | present | changed | conflict.
+    'changed' (sha differs) is acted on only with overwrite; otherwise it is reported as 'conflict' and left untouched."""
+    have_dst = list_files(dst)
+    plan = []
+    for rel, size in sorted(list_files(src, include).items()):
+        if rel not in have_dst:
+            plan.append({"rel": rel, "size": size, "state": "missing", "reason": ""})
+            continue
+        if have_dst[rel] == size:
+            a, b = src.sha256(rel), dst.sha256(rel)
+            if a and a == b:
+                plan.append({"rel": rel, "size": size, "state": "present", "reason": ""})
+                continue
+        plan.append({"rel": rel, "size": size, "state": "changed" if overwrite else "conflict",
+                     "reason": "differs from the hub copy" + ("" if overwrite else "; kept (overwrite is off)")})
+    return plan
+
+
+def copy_file(src: Node, dst: Node, rel: str, size: int, want_sha: str):
+    """Stream src/rel -> dst/.model-hub-part/<flat name> (resuming), verify sha256 at dst, rename into place. Returns bytes moved."""
+    part = f"{PART}/" + hashlib.sha1(rel.encode()).hexdigest()[:16] + "-" + os.path.basename(rel)[:80]
+    dst.mkdir(PART)
+    have = dst.size(part) or 0
+    if have > size:
+        dst.remove_part(part)
+        have = 0
+    moved = 0
+    if have < size:
+        rd, wr = src.reader(rel, have), dst.writer(part, append=have > 0)
+        while True:
+            chunk = rd.stdout.read(CHUNK)
+            if not chunk:
+                break
+            wr.stdin.write(chunk)
+            moved += len(chunk)
+        wr.stdin.close()
+        rd.stdout.close()
+        if rd.wait() or wr.wait():
+            raise RuntimeError(f"transfer of {rel} failed after {moved} bytes (kept as .part, will resume)")
+    got = dst.sha256(part)
+    if got != want_sha:
+        dst.remove_part(part)
+        raise RuntimeError(f"sha256 mismatch for {rel}: got {got}, want {want_sha}; part removed")
+    dst.move(part, rel)
+    return moved
+
+
+def sync_collection(src: Node, dst: Node, include=None, overwrite=False, dry=False, log=print, today=None):
+    """Copy missing/changed files hub -> host. Never deletes. A differing file is replaced only with overwrite=True, and the old
+    one is first MOVED to <name>.bak-<date> (kept). Returns {copied, bytes, backed_up, conflicts, failed, present}."""
+    today = today or datetime.date.today().isoformat()
+    res = {"copied": [], "bytes": 0, "backed_up": [], "conflicts": [], "failed": [], "present": 0}
+    for p in plan_collection(src, dst, include, overwrite):
+        rel = p["rel"]
+        if p["state"] == "present":
+            res["present"] += 1
+            continue
+        if p["state"] == "conflict":
+            res["conflicts"].append(rel)
+            log(f"  conflict {rel}: {p['reason']}")
+            continue
+        if dry:
+            log(f"  would {'replace' if p['state'] == 'changed' else 'copy'} {rel} ({p['size'] / GB:.3f} GB)")
+            continue
+        try:
+            want = src.sha256(rel)
+            if not want:
+                raise RuntimeError(f"cannot read {rel} on the hub")
+            if p["state"] == "changed":
+                bak = f"{rel}.bak-{today}"
+                n = 1
+                while dst.size(bak) is not None:               # never clobber an older backup either
+                    n += 1
+                    bak = f"{rel}.bak-{today}-{n}"
+                dst.move(rel, bak)
+                res["backed_up"].append(bak)
+                log(f"  kept old file as {bak}")
+            res["bytes"] += copy_file(src, dst, rel, p["size"], want)
+            res["copied"].append(rel)
+            log(f"  copied {rel} ({p['size'] / GB:.3f} GB)")
+        except Exception as e:  # noqa: BLE001
+            res["failed"].append((rel, str(e)))
+            log(f"  FAILED {rel}: {e}")
+    return res
+
+
+# ----------------------------------------------------------------------------------------------- discover (read-only)
+# Folders worth syncing, relative to a root (also tried one level down, e.g. root=/home -> /home/<user>/ComfyUI).
+DISCOVER_DIRS = {
+    "comfyui": ["ComfyUI/models", "comfyui/models"],
+    "voice": ["piper/voices", "piper", "piper-voices", "xtts", "XTTS", "tts", "coqui", "TTS", "kokoro", "bark", "whisper", "voices",
+              ".local/share/tts", ".local/share/piper"],
+}
+DISCOVER_MAX_FILES = 200000
+
+
+def _dir_size(path: str, cap=DISCOVER_MAX_FILES):
+    """(bytes, files, truncated): read-only walk, symlinks not followed, capped."""
+    total = files = 0
+    for dp, dn, fn in os.walk(path, followlinks=False):
+        for f in fn:
+            try:
+                st = os.lstat(os.path.join(dp, f))
+            except OSError:
+                continue
+            if os.path.islink(os.path.join(dp, f)):
+                continue
+            total += st.st_size
+            files += 1
+            if files >= cap:
+                return total, files, True
+    return total, files, False
+
+
+def discover(root: str):
+    """Likely ComfyUI / voice model folders under `root`. Only reads (listdir/lstat). Returns [{kind, path, size_bytes, files, truncated}].
+    ComfyUI/models is expanded to its subfolders (checkpoints, loras, vae...), each listed with its own size."""
+    root = os.path.abspath(root)
+    bases = [root]
+    try:
+        for e in sorted(os.scandir(root), key=lambda e: e.name):
+            if e.is_dir(follow_symlinks=False) and not e.name.startswith("."):
+                bases.append(e.path)
+    except OSError:
+        pass
+    found, seen = [], set()
+    for base in bases:
+        for kind, rels in DISCOVER_DIRS.items():
+            for rel in rels:
+                path = os.path.normpath(os.path.join(base, rel))
+                if path in seen or not os.path.isdir(path):
+                    continue
+                seen.add(path)
+                subs = []
+                if kind == "comfyui":
+                    try:
+                        subs = sorted(e.path for e in os.scandir(path) if e.is_dir(follow_symlinks=False))
+                    except OSError:
+                        subs = []
+                for p in (subs or [path]):
+                    if p in seen and p != path:
+                        continue
+                    seen.add(p)
+                    size, files, trunc = _dir_size(p)
+                    found.append({"kind": kind, "path": p, "size_bytes": size, "files": files, "truncated": trunc})
+    return found
+
+
+def format_discovery(rows) -> str:
+    if not rows:
+        return "nothing found"
+    return "\n".join(f"{r['kind']:8} {r['size_bytes'] / GB:8.2f} GB {r['files']:6} files{'+' if r['truncated'] else ' '} {r['path']}" for r in rows)
+
+
+# ----------------------------------------------------------------------------------------------- install requests (dashboard -> runner)
+REQUEST_STATES = ("queued", "running", "done", "failed")
+
+
+def _requests_lock(path):
+    import fcntl
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    fh = open(str(path) + ".lock", "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
+def read_requests(path):
+    try:
+        doc = json.loads(Path(path).read_text())
+        return doc if isinstance(doc, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _write_requests(path, rows):
+    tmp = f"{path}.tmp{os.getpid()}"
+    Path(tmp).write_text(json.dumps(rows, indent=1))
+    os.replace(tmp, path)
+
+
+def queue_request(path, ref: str, host: str, by: str = "admin"):
+    """Append an install request (state=queued) unless the same ref+host is already queued/running. Returns (request, created)."""
+    parse_ref(ref)
+    path = str(path)
+    fh = _requests_lock(path)
+    try:
+        rows = read_requests(path)
+        for r in rows:
+            if r.get("model") == ref and r.get("host") == host and r.get("state") in ("queued", "running"):
+                return r, False
+        req = {"id": hashlib.sha1(f"{ref}|{host}|{time.time()}".encode()).hexdigest()[:12], "model": ref, "host": host,
+               "state": "queued", "by": by, "queued_at": time.time()}
+        rows.append(req)
+        _write_requests(path, rows[-500:])
+        return req, True
+    finally:
+        fh.close()
+
+
+def update_request(path, rid: str, **fields):
+    path = str(path)
+    fh = _requests_lock(path)
+    try:
+        rows = read_requests(path)
+        for r in rows:
+            if r.get("id") == rid:
+                r.update(fields)
+        _write_requests(path, rows)
+    finally:
+        fh.close()
+
+
 # ----------------------------------------------------------------------------------------------- config helpers
 def kv_map(raw: str, sep=None):
     out = {}
@@ -429,7 +671,25 @@ def load_config(path):
     for name, h in (raw.get("hosts") or {}).items():
         hosts.setdefault(name, None)
     return {"models": list(raw.get("models") or []), "hosts": hosts, "hub": (raw.get("hub") or {}).get("store"),
-            "logs": (raw.get("hub") or {}).get("logs")}
+            "logs": (raw.get("hub") or {}).get("logs"), "root": (raw.get("hub") or {}).get("root"),
+            "collections": load_collections(raw, hosts)}
+
+
+def load_collections(raw, hosts):
+    """collections: {name: {hub, include, overwrite, hosts: {host: path|None}}}. Hosts without a path or ssh are kept as None (skipped)."""
+    out = {}
+    ssh = {n: (h or {}).get("ssh") for n, h in (raw.get("hosts") or {}).items()}
+    for name, c in (raw.get("collections") or {}).items():
+        c = c or {}
+        if not c.get("hub"):
+            raise SystemExit(f"collection {name}: 'hub' (subfolder) is required")
+        if c.get("delete"):
+            raise SystemExit(f"collection {name}: delete must be false")
+        paths = {}
+        for h, path in (c.get("hosts") or {}).items():
+            paths[h] = f"{ssh[h]}:{path}" if path and ssh.get(h) else None
+        out[name] = {"hub": str(c["hub"]), "include": list(c.get("include") or []), "overwrite": bool(c.get("overwrite")), "hosts": paths}
+    return out
 
 
 def host_busy_models(host_ip, ports):
@@ -470,7 +730,92 @@ def cmd_run(a, log=print):
             log(f"[{name}] {p['ref']}: {p['state']}" + (f" - {p['reason']}" if p.get("reason") else ""))
         res = apply_plan(hub, host, [p for p in plan if p["state"] != "deferred"], dry=a.dry_run, log=lambda s, n=name: log(f"[{n}]{s}"))
         rc |= 1 if res["failed"] else 0
+    if cfg.get("collections"):
+        rc |= cmd_collections(argparse.Namespace(config=a.config, dry_run=a.dry_run, host=None, name=None), log)
     return rc
+
+
+def collection_hub_node(cfg, hub: Node, sub: str) -> Node:
+    """Hub-side folder of a collection: absolute path as given, else under hub.root (default: the folder above the Ollama store)."""
+    if sub.startswith("/"):
+        return hub.with_root(sub)
+    base = cfg.get("root") or os.path.dirname(hub.root.rstrip("/"))
+    return hub.with_root(base.rstrip("/") + "/" + sub.strip("/"))
+
+
+def cmd_collections(a, log=print):
+    cfg = load_config(a.config)
+    hub = _config_hub(cfg)
+    rc = 0
+    for name, c in cfg["collections"].items():
+        if a.name and name != a.name:
+            continue
+        src = collection_hub_node(cfg, hub, c["hub"])
+        for host, spec in c["hosts"].items():
+            if a.host and host != a.host:
+                continue
+            if not spec:
+                log(f"[{name}/{host}] skipped: no path (or no ssh) for this host")
+                continue
+            res = sync_collection(src, Node(spec, ssh_opts()), c["include"], c["overwrite"], dry=a.dry_run, log=lambda s, n=name, h=host: log(f"[{n}/{h}]{s}"))
+            log(f"[{name}/{host}] copied={len(res['copied'])} gb={res['bytes'] / GB:.2f} backed_up={len(res['backed_up'])} "
+                f"conflicts={len(res['conflicts'])} failed={len(res['failed'])} present={res['present']}")
+            rc |= 1 if res["failed"] else 0
+    return rc
+
+
+def cmd_discover(a, log=print):
+    if a.host:                                      # read-only: this very file is piped to the host's python3, which only lists
+        cmd = ["ssh", *ssh_opts(), a.host, "python3", "-", "discover", *sum((["--root", r] for r in (a.root or ["~"])), [])]
+        with open(os.path.abspath(__file__), "rb") as fh:
+            return subprocess.run(cmd, stdin=fh).returncode
+    for root in a.root or [os.path.expanduser("~")]:
+        log(f"# {os.path.expanduser(root)}")
+        log(format_discovery(discover(os.path.expanduser(root))))
+    return 0
+
+
+def cmd_requests(a, log=print):
+    """Pick up install requests queued by the dashboard (state=queued) and sync that one model to that host. Only models listed in hub.yaml."""
+    cfg = load_config(a.config)
+    hub = _config_hub(cfg)
+    path = a.file or os.environ.get("FLEET_HUB_REQUESTS_FILE")
+    if not path:
+        raise SystemExit("--file or FLEET_HUB_REQUESTS_FILE is required")
+    rc = 0
+    for r in [r for r in read_requests(path) if r.get("state") == "queued"]:
+        ref, name = r.get("model"), r.get("host")
+        h = cfg["hosts"].get(name)
+        if ref not in cfg["models"] or not h:
+            update_request(path, r["id"], state="failed", finished_at=time.time(), result="model or host not in hub.yaml")
+            continue
+        if a.dry_run:
+            log(f"[{name}] would install {ref}")
+            continue
+        update_request(path, r["id"], state="running", started_at=time.time())
+        try:
+            host = Node(h["spec"], ssh_opts())
+            plan = plan_models(hub, host, [ref], float(h["vram_gb"]) if h.get("vram_gb") else None)
+            if plan[0]["state"] == "copy" or plan[0]["state"] == "manifest-only":
+                busy = host_busy_models(h["spec"].split("@")[-1].split(":")[0], h["ports"])
+                if any(ref == b or ref.split("/")[-1] == b for b in busy):
+                    update_request(path, r["id"], state="queued", result="deferred: loaded on the host right now")
+                    continue
+            res = apply_plan(hub, host, plan, log=lambda s, n=name: log(f"[{n}]{s}"))
+            ok = not res["failed"] and plan[0]["state"] in ("copy", "manifest-only", "present")
+            update_request(path, r["id"], state="done" if ok else "failed", finished_at=time.time(),
+                           result=plan[0]["state"] if ok else (res["failed"][0][1] if res["failed"] else f"{plan[0]['state']}: {plan[0]['reason']}"))
+            rc |= 0 if ok else 1
+        except Exception as e:  # noqa: BLE001
+            update_request(path, r["id"], state="failed", finished_at=time.time(), result=str(e)[:300])
+            rc = 1
+    return rc
+
+
+def _config_hub(cfg) -> Node:
+    if os.environ.get("FLEET_MODEL_HUB"):
+        return hub_node()
+    return Node(cfg["hub"], ssh_opts())
 
 
 def main(argv=None):
@@ -495,6 +840,18 @@ def main(argv=None):
     rn.add_argument("--dry-run", action="store_true")
     rn.add_argument("--no-download", action="store_true")
     rn.add_argument("--staging", default="~/.cache/model-hub-staging")
+    co = sub.add_parser("collections", help="sync the plain-file collections of hub.yaml to the hosts")
+    co.add_argument("--config", required=True)
+    co.add_argument("--dry-run", action="store_true")
+    co.add_argument("--host")
+    co.add_argument("name", nargs="?")
+    dc = sub.add_parser("discover", help="read-only: likely ComfyUI / voice model folders")
+    dc.add_argument("--root", action="append")
+    dc.add_argument("--host", help="user@host: run the same read-only listing there over ssh")
+    rq = sub.add_parser("requests", help="run install requests queued from the dashboard")
+    rq.add_argument("--config", required=True)
+    rq.add_argument("--file")
+    rq.add_argument("--dry-run", action="store_true")
     st = sub.add_parser("status")
     st.add_argument("host", nargs="?")
     a, rest = ap.parse_known_args(argv)
@@ -502,7 +859,8 @@ def main(argv=None):
         if not hasattr(a, "refs") or any(r.startswith("-") for r in rest):
             ap.error("unrecognized arguments: " + " ".join(rest))
         a.refs = list(a.refs) + rest
-    return {"seed": cmd_seed, "pull": cmd_pull, "sync": cmd_sync, "status": cmd_status, "fits": cmd_fits, "run": cmd_run}[a.cmd](a)
+    return {"seed": cmd_seed, "pull": cmd_pull, "sync": cmd_sync, "status": cmd_status, "fits": cmd_fits, "run": cmd_run,
+            "collections": cmd_collections, "discover": cmd_discover, "requests": cmd_requests}[a.cmd](a)
 
 
 if __name__ == "__main__":

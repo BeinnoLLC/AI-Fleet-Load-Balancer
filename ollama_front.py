@@ -4097,6 +4097,13 @@ def _build_app() -> FastAPI:
             return JSONResponse({"ok": False, "error": "lease is local-only"}, status_code=403)
         return await _relay(request, f"{base}/gpu/lease")
 
+    # Models control page: hub.yaml models vs hosts, and a queued (never executed here) install request. Admin-only, off by default.
+    try:
+        import fleet_hubcontrol
+        fleet_hubcontrol.register(app, events, device_inventory)
+    except Exception as e:  # optional; never stop the front
+        print(f"fleet_hubcontrol: NOT mounted: {e}", flush=True)
+
     # Fleet control channel (join / heartbeat / signed releases / admin): only when FLEET_ROLE=hub|site-hub.
     # Must be registered before the catch-all proxy route below.
     try:

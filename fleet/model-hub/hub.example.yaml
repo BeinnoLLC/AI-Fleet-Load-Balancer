@@ -14,3 +14,15 @@ hosts:
   raider: {ssh: "hazemhagrass@192.168.1.11", models_path: "/media/hazemhagrass/New Volume/llm-models", vram_gb: 16, models: all-that-fit, ports: [11435]}
   vulcan: {ssh: "hazemhagrass@192.168.1.12", models_path: "/media/hazemhagrass/Master/llm-models", vram_gb: 24, models: all-that-fit, ports: [11436, 11437]}
   sonic:  {ssh: "eslam@192.168.1.68", vram_gb: 24, models: []}   # models_path unknown: set it here, else defaults.models_path
+collections:                                # plain files, same rules as models: copy missing/changed, .part + sha256, never delete
+  comfyui:
+    hub: comfyui                            # subfolder of the hub share (hub.root, default: the folder above hub.store), or an absolute path
+    overwrite: false                        # true = a differing file is moved to <name>.bak-<date> first, then replaced
+    include: []                             # optional globs, e.g. ["*.safetensors"]
+    hosts:                                  # destination root per host (files keep their subfolders: checkpoints/, loras/, vae/ ...)
+      raider: "/home/hazemhagrass/ComfyUI/models"
+      vulcan: null                          # no path = skipped
+      sonic: null
+  voice:
+    hub: voice
+    hosts: {raider: null, vulcan: null, sonic: null}   # fill in after `model-hub.sh discover`
