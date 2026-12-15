@@ -2521,7 +2521,7 @@ function flGpusHTML(u){
     tot='<div class="fl-vtot" title="'+esc(gs.length+' GPUs'+(part?' · some GPUs do not report VRAM, the total covers the ones that do':''))+'"><span title="Machine VRAM, '+gs.length+' GPUs">Σ</span><b>'+flGB(su)+'/'+flGBt(st)+' GB'+(part?'*':'')+'</b>'
      +'<span class="fl-vram'+(pct==null?' na':'')+'" data-vl="'+flLoadLevel(pct)+'"><i style="width:'+(pct==null?0:pct.toFixed(1))+'%"></i></span></div>';
   }
-  return '<div class="fl-gpus n'+Math.min(gs.length,4)+'">'+gs.map(g=>flGpuHTML(g,u)).join('')+tot+'</div>';
+  return '<div class="fl-gpus n'+Math.min(gs.length,4)+'">'+gs.map((g,i)=>flGpuHTML(g.index==null?Object.assign({},g,{index:i}):g,u)).join('')+tot+'</div>';
 }
 /* Fan speed: each rotor's CSS spin runs at 1 turn/s; its playbackRate eases toward data-rate (about 1 s), which keeps
    the current angle, so new data never makes a fan jump. Reduced motion: no spin (CSS), the ring shows the load. */
