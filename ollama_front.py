@@ -957,6 +957,20 @@ def _build_app() -> FastAPI:
     if staging and os.path.realpath(staging_db) == os.path.realpath(DB_PATH):
         raise ValueError("Staging event database must differ from production")
     events = EventLog(staging_db) if staging else EventLog()
+    # Prompt/answer quality rows (fleet_quality.py, ~/.local/state/openjev-fleet/quality.db): X-Fleet-Request-Id on
+    # every inference response, POST /fleet/feedback, GET /fleet/quality/summary. Writes run in its own thread.
+    import fleet_quality
+    if os.environ.get("JEV_EVENT_DB") is None and os.path.realpath(events.db_path) == os.path.realpath(DB_PATH):
+        _qdb = None                       # production: fleet_quality.default_db_path(), outside the synced repo
+    elif events.db_path == ":memory:":
+        import tempfile
+        _qdb = os.path.join(tempfile.mkdtemp(prefix="fleet-quality-"), "quality.db")
+    else:                                 # staging / tests / custom JEV_EVENT_DB: next to that events DB
+        _qdb = os.path.join(os.path.dirname(os.path.abspath(events.db_path)), "quality.db")
+    quality = fleet_quality.QualityTracker(os.environ.get("FLEET_QUALITY_DB") or _qdb)
+    state["quality"] = quality
+    fleet_quality.register_routes(app, quality)
+    app.add_middleware(fleet_quality.QualityMiddleware, tracker=quality)
     from fleet_store import FleetStore
     from staging_source import StagingSource
     store = FleetStore(events.db_path)
@@ -1094,6 +1108,7 @@ def _build_app() -> FastAPI:
             await asyncio.gather(state['inventory_recorder'], return_exceptions=True)
         store.close()
         events.close()
+        quality.stop()
 
     # ------------------------------------------------------------ yield to the human user
     def _self_yield_cfg() -> dict | None:
@@ -3481,6 +3496,7 @@ def _build_app() -> FastAPI:
                 route_done = True
             if phase == 'started' and not keep_start:
                 route_start = time.time()
+            request.state.route_device, request.state.route_pc = route_device, route_pc  # quality rows (fleet_quality)
             if routed:
                 route_event(events, route_id, model, phase, device=route_device,
                             gpu_index=route_cfg.get('gpu_index'), queued_at=route_queued,

@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 import httpx
+import fleet_vramfit as vramfit
 from gpu_monitor import SERVER_INVENTORY_MAX_AGE_S
 from fleet_diagnostic import result, timeout_s, error_code
 
@@ -203,6 +204,8 @@ def inventory(hosts, nodes, sessions):
             gs = [{"index": None, "name": p["gpu"],
                    "memory_total_mb": p["vram_gb"] * 1024 if p.get("vram_gb") is not None else None}]
         gz = p.get("gizmo") or {}
+        limit_bytes, limit_why = vramfit.max_model_bytes(vramfit.largest_vram_mb(
+            [{"memory_total_mb": g.get("memory_total_mb")} for g in gs if isinstance(g, dict)]), pc=kind == "pc")
         inventory_status = pc_inventory_status(p, p.get("online")) if kind == "pc" else \
             server_inventory_status(p) if kind == "server" else None
         offline = kind in ("pc", "server") and p.get("online") is False
@@ -220,6 +223,7 @@ def inventory(hosts, nodes, sessions):
             inventory_rows = []
         return {"id": identity, "name": p.get("name"), "kind": kind, "controller": controller,
                 "site": controller["name"] if controller else "home", "host_label": p.get("name"), "machine_id": physical_host(p, controller),
+                "model_limit_bytes": limit_bytes, "model_limit_reason": limit_why,
                 "last_error": p.get("last_error"), "tokens_per_s": p.get("tokens_per_s"),
                 "last_job": _last_job_view(p.get("pc_last_job")) if kind == "pc" else None,
                 "inflight": p.get("inflight"), "cpu_pct": p.get("cpu_pct"),

@@ -21,7 +21,7 @@ import device_select  # noqa: E402
 import fleet_admission as fa  # noqa: E402
 import fleet_lb  # noqa: E402
 
-NOW = time.time()
+NOW = time.time()  # inventory timestamps use time.time() at fixture build: a module-level stamp went stale (>180 s) in a long full-suite run
 gap = lambda why: pytest.mark.xfail(reason=why, strict=False)
 
 
@@ -33,7 +33,7 @@ def inv(*names, size=1_400_000_000):
 def host(name, url, gpu, mb, models=("qwen3:1.7b",), cap=2, used=0, **kw):
     return dict(name=name, url=url, online=True, cap=cap, gpu_name=gpu, vram_total_mb=mb, temp=50,
                 gpus=[{"name": gpu, "memory_total_mb": mb, "memory_used_mb": used, "temperature_c": 50}],
-                models=inv(*models), model_inventory_status="verified", model_inventory_at=NOW,
+                models=inv(*models), model_inventory_status="verified", model_inventory_at=time.time(),
                 model_inventory_source="own_ollama", **kw)
 
 
@@ -46,7 +46,7 @@ def pc(name, mb=4096, models=("qwen3:1.7b",), temp=45, **kw):
 
 def controller(pcs, models=("qwen3:1.7b",)):
     return dict(name="medianet-vm", url="http://medianet-vm.tunnel.fleet:11434", online=True, cap=len(pcs),
-                members=pcs, models=inv(*models), model_inventory_status="verified", model_inventory_at=NOW)
+                members=pcs, models=inv(*models), model_inventory_status="verified", model_inventory_at=time.time())
 
 
 def plan(rows, model="qwen3:1.7b", size=1.4, tier="light", primary=None, counts=None, loaded=(), excluded=None,
