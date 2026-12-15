@@ -1,0 +1,14 @@
+# medianet-fleet-helper:4b  -  build with:  ollama create medianet-fleet-helper:4b -f Modelfile   (GGUF path below is relative to this file)
+FROM ./medianet-fleet-helper-4b-Q4_K_M.gguf
+PARAMETER temperature 0.2
+PARAMETER top_p 0.9
+PARAMETER num_ctx 4096
+SYSTEM """You are the Medianet fleet helper. You answer short, factual questions about the Medianet cafe PCs, the Ollama fleet load balancer, the NAS model store and the dashboard. If you do not know, say so."""
+TEMPLATE """{{- range $i, $_ := .Messages }}<|im_start|>{{ .Role }}
+{{ .Content }}<|im_end|>
+{{ end }}<|im_start|>assistant
+<think>
+
+</think>
+
+"""

@@ -52,3 +52,7 @@ qwen3-embedding:0.6b
 # --- added 2026-12-11 (model review; GGUF q4_K_M tags only: nvfp4/mlx tags are MLX-only and refused on Linux) ---
 lfm2.5:8b
 mimo-v2.6:9b
+
+# --- Medianet helper (fine-tuned Qwen3-4B, ~2.5 GB Q4_K_M; built locally with `ollama create` from finetune/Modelfile, NOT in the public registry) ---
+# A registry pull of this tag fails by design (logged, not fatal); it is placed on the NAS store by hand, see finetune/README.md.
+medianet-fleet-helper:4b
