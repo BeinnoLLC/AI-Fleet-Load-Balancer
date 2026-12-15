@@ -20,7 +20,9 @@ import fleet_platform as fp
 import fleet_sign as fs
 
 ENV_KEYS = ("FLEET_CACHE_DIR", "FLEET_CACHE_MOUNT", "FLEET_API_TOKEN_READERS", "FLEET_API_BIND", "FLEET_API_ALLOW_IPS", "FLEET_API_HOSTS",
-            "FLEET_ACCESS_TEAM", "FLEET_ACCESS_AUD", "FLEET_PC_FROM", "FLEET_PC_TO")
+            "FLEET_ACCESS_TEAM", "FLEET_ACCESS_AUD", "FLEET_PC_FROM", "FLEET_PC_TO",
+            # where signed releases come from (hub | github | github,hub); GitHub is transport only, the pinned key decides
+            "FLEET_UPDATE_SOURCE", "FLEET_GITHUB_REPO")
 SETTING_KEYS = ("require_gizmo", "require_locked", "settle_s", "gizmo_stale_s", "gpu_check", "minutes", "ctx", "legacy_nas_agent")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9_.:/,@+=-]{0,200}$")
 OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token", "gizmo_probe")
