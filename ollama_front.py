@@ -1872,7 +1872,7 @@ def _build_app() -> FastAPI:
     @app.get("/gpu/dashboard")
     async def gpu_dashboard():
         """Live HTML page: every fleet host, online/offline, GPUs, utilization."""
-        return HTMLResponse(DASHBOARD_HTML)
+        return HTMLResponse(DASHBOARD_HTML, headers={"Cache-Control": "no-store"})  # a restart must never leave a stale page open
 
     # ------------------------------------------------------------ dashboard data (read-only)
     from dashboard_api import DashboardData, perf_summary
@@ -1880,7 +1880,7 @@ def _build_app() -> FastAPI:
 
     @app.get("/gpu", include_in_schema=False)
     async def gpu_page():
-        return HTMLResponse(DASHBOARD_HTML)
+        return HTMLResponse(DASHBOARD_HTML, headers={"Cache-Control": "no-store"})  # a restart must never leave a stale page open
 
     @app.get("/gpu/design", include_in_schema=False)
     async def gpu_design():
