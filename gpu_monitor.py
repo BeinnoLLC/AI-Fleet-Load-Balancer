@@ -873,6 +873,7 @@ class FleetMonitor:
                        yielded=h.get("yielded"), leased=h.get("leased"), circuit=circuit,
                        active_user=h.get("active_user", cfg.get("active_user", False)),
                        secondary=cfg.get("secondary", cfg.get("cafe", False)),
+                       ram_offload_mb=cfg.get("ram_offload_mb"), backend=cfg.get("backend"),
                        reserved_heavy=cfg.get("reserved_heavy", "raider" in h["name"].lower()), **metrics)
             # Successful model observations are also real health samples.
             row["health"] = "KNOWN" if metrics.get("samples") else status

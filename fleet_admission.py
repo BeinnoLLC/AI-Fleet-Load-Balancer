@@ -107,6 +107,8 @@ REQUEST_CTX: contextvars.ContextVar = contextvars.ContextVar("fleet_request_ctx"
 # host (e.g. "glm-4.7-flash:latest-ctx64k" for /v1), "site": name for a site controller (served
 # natively, never a pinned variant)} or None. Only that exact variant being resident makes a host
 # warm; another variant of the same model means a second load.
+# The request path (e.g. /v1/chat/completions) so a llama-server backend is only offered /v1/* calls.
+REQUEST_PATH: contextvars.ContextVar = contextvars.ContextVar("fleet_request_path", default=None)
 REQUEST_VARIANT: contextvars.ContextVar = contextvars.ContextVar("fleet_request_variant", default=None)
 
 
@@ -370,7 +372,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
          primary_cap: Optional[int] = None, depth: Optional[dict] = None,
          hold: Optional[dict] = None, oldest: Optional[dict] = None, k: Optional[dict] = None,
          ctx: Optional[dict] = None, waited_s: Optional[float] = None, other_variant: Optional[set] = None,
-         resident: Optional[dict] = None) -> Plan:
+         resident: Optional[dict] = None, path: Optional[str] = None) -> Plan:
     """Which hosts may take this request right now. rows: snapshot rows + registry fields + 'cap'.
 
     primary (the scheduler's pick) is preferred only while it is itself eligible;
@@ -384,6 +386,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
     fit next to it in free memory.
     """
     k = k or knobs()
+    path = path or REQUEST_PATH.get()
     depth, hold, oldest = depth or {}, hold or {}, oldest or {}
     members_of = {}
     rows = [dict(r) for r in rows]
@@ -419,6 +422,13 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             h = hold.get(url, k["default_hold_s"])
             est = max(1.0, h - oldest.get(url, 0.0)) + depth.get(url, 0) / max(1, eff or 1) * h
         why = None
+        offload = False
+        if size_gb and url not in members_of:
+            # RAM offload (fleet_vramfit.fit_class): too big for the largest card but inside VRAM + the reserved RAM
+            # budget. Still eligible, just slower: sorted after every host that fits fully in VRAM.
+            ram = r.get("ram_offload_mb")
+            ram = vf.ram_offload_mb(r.get("name") or url) if ram is None else ram
+            offload = vf.fit_class(size_gb * 1e9, vf.largest_vram_mb(r.get("gpus")) or r.get("vram_total_mb"), ram) == "offload"
         # A broken circuit (down / half_open) is held apart: such a host is never
         # waited on while any other capable host exists, but it is the last-resort
         # trial when nothing else can run the request (that trial is how it recovers).
@@ -439,6 +449,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             why = "offline"
         elif r.get("leased"):
             why = "GPU leased for a render"
+        elif r.get("backend") == "llama_server" and path and not str(path).startswith("/v1/"):
+            why = "llama-server backend serves only the OpenAI API (/v1/...)"
         elif r.get("yielded") or r.get("active_user"):
             why = "yielded to its user"
         elif url in excluded and not circuit_block:
@@ -472,7 +484,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         row = {"name": r.get("name") or url, "url": url, "inflight": inflight, "cap": cap, "eff_cap": eff,
                "est_wait_s": round(est, 1), "band": band,
                "warm": (url == primary or url in loaded) and url not in other_variant,
-               "reserved": reserved, "reason": why, "trial": trial}
+               "reserved": reserved, "reason": why, "trial": trial, "offload": offload}
         if url in members_of:
             row["pcs"] = {"eligible": [g["name"] + _LABEL.get(g["routing"], "") for g in members_of[url][1]],
                           "skipped": members_of[url][2]}
@@ -502,7 +514,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
 
     def key(e):
         # band first; inside a band warm (exact variant resident / the scheduler's pick) before cold
-        return (e["band"], not e["warm"], e["url"] != primary, e["inflight"] / max(1, e["eff_cap"] or 1), e["name"])
+        return (e.get("offload", False), e["band"], not e["warm"], e["url"] != primary, e["inflight"] / max(1, e["eff_cap"] or 1), e["name"])
     order, band_warm = [], {}
     for b in sorted({e["band"] for e in normal}):
         inb = [e for e in normal if e["band"] == b]
@@ -512,6 +524,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         order += sorted([e for e in inb if e["warm"]], key=key)
         if best is None or best > out.cold_load_s or best > max(0.0, remaining_s):
             order += sorted([e for e in inb if not e["warm"]], key=key)
+    order.sort(key=lambda e: e.get("offload", False))   # stable: fully-in-VRAM hosts first, RAM-offload hosts after
     def is_full(e):
         return e["cap"] > 0 and e["inflight"] >= e["eff_cap"]
     reserved_rows = sorted([e for e in eligible if e["reserved"]], key=key)
@@ -570,4 +583,5 @@ def scores(p: Plan) -> dict:
     """Compact per-host numbers for the events table."""
     return {r["name"]: {"inflight": r["inflight"], "cap": r["eff_cap"], "est_wait_s": r["est_wait_s"],
                         "band": r["band"], "warm": r["warm"], "reason": r["reason"],
+                        **({"offload": True} if r.get("offload") else {}),
                         **({"pcs": r["pcs"]} if r.get("pcs") else {})} for r in p.report.values()}

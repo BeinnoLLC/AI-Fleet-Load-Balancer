@@ -3240,6 +3240,7 @@ def _build_app() -> FastAPI:
                 headers.pop("content-length", None)
         fleet_admission.REQUEST_CTX.set(_site_ctx(path, with_suppress) if routed else None)
         fleet_admission.REQUEST_VARIANT.set(_send_variants(path, with_suppress) if routed else None)
+        fleet_admission.REQUEST_PATH.set(path if routed else None)
         hint = {}
         hermes_req = False
         if routed and isinstance(with_suppress, dict):

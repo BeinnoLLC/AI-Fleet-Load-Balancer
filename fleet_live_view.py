@@ -259,7 +259,7 @@ def _decorate_route(item: dict, device_names: dict, now: float) -> dict:
     return {"request_id": item["request_id"], "short_id": _short(item["request_id"]), "model": item.get("model"),
             "state": state, "outcome": outcome, "stale": stale,
             "device": _device_id(item.get("device")), "device_name": device_names.get(item.get("device")),
-            "gpu_index": item.get("gpu_index"), "pc": item.get("pc"),
+            "gpu_index": item.get("gpu_index"), "pc": item.get("pc"), "offload": bool(item.get("offload")),
             "from_device": _device_id(item.get("fallback_from")),
             "from_device_name": device_names.get(item.get("fallback_from")),
             "ts": item["ts"], "queued_at": item.get("queued_at"), "started_at": item.get("started_at"),
@@ -551,7 +551,8 @@ def _chip(r: dict, now: float) -> dict:
     return {"request_id": r["request_id"], "short_id": r["short_id"], "model": r["model"], "state": r["state"],
             "gpu_index": r["gpu_index"], "started_at": r["started_at"] or r["ts"],
             "elapsed_s": round(max(0.0, now - (r["started_at"] or r["ts"])), 1),
-            "tokens_per_s": None, "outcome": r["outcome"], "rerouted_from": r["from_device_name"]}
+            "tokens_per_s": None, "outcome": r["outcome"], "rerouted_from": r["from_device_name"],
+            **({"offload": True} if r.get("offload") else {})}
 
 
 def _pc_chip(r: dict, now: float) -> dict:
