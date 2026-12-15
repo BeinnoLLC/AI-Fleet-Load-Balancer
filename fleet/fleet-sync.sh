@@ -127,37 +127,53 @@ _memo_clear() { # host model — installed, forget any past failure
   awk -F'\t' -v h="$1" -v m="$2" '!($2==h && $3==m)' "$FAIL_MEMO" > "$FAIL_MEMO.tmp" && mv "$FAIL_MEMO.tmp" "$FAIL_MEMO"
 }
 
+# Daemon ports to try for a host, first answering one wins. A host with one daemon uses
+# :11435; Vulcan runs one per GPU (g0 :11436, g1 :11437) sharing one OLLAMA_MODELS store, so
+# either port sees and fills the same models. Configure in fleet.env / the environment:
+#   FLEET_DAEMON_PORTS="192.168.1.12=11436,11437"      (space-separated host=port,port entries)
+daemon_ports() { # host -> space-separated candidate ports
+  local h="$1" e
+  for e in ${FLEET_DAEMON_PORTS:-}; do
+    if [ "${e%%=*}" = "$h" ]; then printf '%s\n' "${e#*=}" | tr ',' ' '; return 0; fi
+  done
+  printf '11435\n'
+}
+
 converge_models() {
-  local h="$1" want have line skipped=0 pull_rc
+  local h="$1" want have line skipped=0 pull_rc DPORT
   _sh() { # run a shell snippet either locally or over ssh
     if is_local "$h"; then bash -c "$1"; else ssh "${SSH_OPTS[@]}" "$FLEET_USER@$h" "$1"; fi
   }
-  # Pulls must talk to the host's OWN daemon (:11435), never the :11434 balancer:
+  # Pulls must talk to the host's OWN daemon (:11435 unless FLEET_DAEMON_PORTS says otherwise), never the :11434 balancer:
   # the balancer routes a pull to whichever twin it likes and its request timeout
   # kills long downloads, which is how big models used to restart from zero forever.
   # Each pull also gets a bounded slice so one slow model cannot eat the whole
   # cron budget; a killed pull keeps its partial blob and the next run resumes it.
   _pull() { # model slice-seconds
     if is_local "$h"; then
-      OLLAMA_HOST=127.0.0.1:11435 timeout --signal=TERM "$2" ollama pull "$1"
+      OLLAMA_HOST=127.0.0.1:$DPORT timeout --signal=TERM "$2" ollama pull "$1"
     else
       ssh "${SSH_OPTS[@]}" "$FLEET_USER@$h" \
-        "OLLAMA_HOST=127.0.0.1:11435 timeout --signal=TERM $2 ollama pull '$1'"
+        "OLLAMA_HOST=127.0.0.1:$DPORT timeout --signal=TERM $2 ollama pull '$1'"
     fi
   }
   _partial_mb() { # best-effort downloaded size of the model's biggest blob
     _sh "du -sm /media/hazemhagrass/*/llm-models/blobs/*-partial 2>/dev/null | awk '{s+=\$1}END{print s+0}'" 2>/dev/null | tr -d '[:space:]'
   }
   _tags() { # tag list as the host itself sees it
-    _sh 'curl -s --max-time 10 http://127.0.0.1:11435/api/tags | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"'
+    _sh "curl -s --max-time 10 http://127.0.0.1:$DPORT/api/tags"' | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"'
   }
   # Preflight: a daemon that is down or wedged answers nothing, which made every
   # model look "missing" — the run then burned its whole budget on pulls that hang
   # at "pulling manifest" with 0 MB, and memoized healthy tags as dead. Probe first
   # (generous timeout: NTFS-backed /api/tags is slow under load) and skip cleanly.
-  have="$( _sh 'curl -sf --max-time 60 http://127.0.0.1:11435/api/tags | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"' 2>/dev/null )"
+  have=""
+  for DPORT in $(daemon_ports "$h"); do
+    have="$( _sh "curl -sf --max-time 60 http://127.0.0.1:$DPORT/api/tags"' | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"' 2>/dev/null )"
+    [ -n "$have" ] && break
+  done
   if [ -z "$have" ]; then
-    log "[$h] WARN: ollama daemon on :11435 is down or not answering /api/tags — skipping model sync for this host (needs a daemon restart)"
+    log "[$h] WARN: ollama daemon on :$(daemon_ports "$h" | tr ' ' '/') is down or not answering /api/tags — skipping model sync for this host (needs a daemon restart)"
     DAEMON_DOWN="$DAEMON_DOWN $h"
     return 0
   fi
