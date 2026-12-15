@@ -167,6 +167,17 @@ converge_models() {
   # model look "missing" — the run then burned its whole budget on pulls that hang
   # at "pulling manifest" with 0 MB, and memoized healthy tags as dead. Probe first
   # (generous timeout: NTFS-backed /api/tags is slow under load) and skip cleanly.
+  # Model hub: when FLEET_MODEL_HUB is set, copy what the hub holds (blobs first, manifests last, sha256 checked, nothing deleted) before any
+  # internet pull. The pull loop below stays as the fallback for models the hub does not have yet; the tag probe afterwards sees the new manifests.
+  if [ -n "${FLEET_MODEL_HUB:-}" ] && [ -f "$HERE/model_hub.py" ]; then
+    log "[$h] model hub: copying from $FLEET_MODEL_HUB"
+    if [ "$DRY" = "1" ]; then
+      python3 "$HERE/model_hub.py" sync "$h" --dry-run 2>&1 | sed 's/^/  /' | tee -a "$LOG" >&2
+    else
+      python3 "$HERE/model_hub.py" sync "$h" 2>&1 | sed 's/^/  /' | tee -a "$LOG" >&2 \
+        || log "[$h] WARN: model hub sync reported problems; the internet pull covers what is still missing"
+    fi
+  fi
   have=""
   for DPORT in $(daemon_ports "$h"); do
     have="$( _sh "curl -sf --max-time 60 http://127.0.0.1:$DPORT/api/tags"' | grep -oE "\"name\"[[:space:]]*:[[:space:]]*\"[^\"]+\"" | sed "s/.*\"\([^\"]*\)\"$/\1/"' 2>/dev/null )"
@@ -186,6 +197,10 @@ converge_models() {
     fi
     if _memo_skip "$h" "$line"; then
       skipped=$((skipped + 1))
+      continue
+    fi
+    if [ -n "${FLEET_MODEL_HUB:-}" ] && ! python3 "$HERE/model_hub.py" fits "$h" "$line" 2>/dev/null; then
+      log "[$h] skipping $line: too big for this host's VRAM (hub manifest, file*1.2+1.5 GB rule)"
       continue
     fi
     local rem slice

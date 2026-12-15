@@ -52,3 +52,8 @@ qwen3-embedding:0.6b
 # --- added 2026-12-11 (model review; GGUF q4_K_M tags only: nvfp4/mlx tags are MLX-only and refused on Linux) ---
 lfm2.5:8b
 mimo-v2.6:9b
+
+# --- Unsloth trial picks (2026-12-15, outputs/unsloth-model-plan.md; sizes from the Hugging Face API; fit rule file*1.2+1.5 GB <= VRAM) ---
+# Not yet verified on a host: load, template and tool calling need one `ollama run` each. Copied to hosts by the model hub (24 GB hosts only for the first).
+hf.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q4_K_XL
+hf.co/unsloth/gpt-oss-20b-GGUF:UD-Q4_K_XL
