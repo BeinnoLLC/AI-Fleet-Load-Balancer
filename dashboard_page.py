@@ -824,8 +824,9 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .ach-card.ach-empty{padding:10px 14px;gap:4px;opacity:.72;background:var(--card)}.ach-card.ach-empty .ach-ico{width:30px;height:30px;color:var(--muted-foreground);background:transparent;border-color:var(--border)}.ach-card.ach-empty .ach-ico svg{width:17px;height:17px}.ach-card.ach-empty .ach-top h3{font-size:14px}.ach-card.ach-empty .ach-none{padding-top:4px}
 .ach-bar{height:5px;border-radius:3px;background:var(--muted);overflow:hidden}.ach-bar i{display:block;height:100%;background:var(--c)}
 .fl-bdgs{display:flex;flex-wrap:wrap;align-items:center;gap:3px;min-height:20px}
-.fl-bdg{--tc:#b87333;display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 3px;border-radius:10px;font-size:11px;line-height:1;border:1px solid var(--tc);background:color-mix(in srgb,var(--tc) 14%,transparent);cursor:help}
-.fl-bdg.t-silver{--tc:#8c98a6}.fl-bdg.t-gold{--tc:#d4a017}.fl-bdg.t-platinum{--tc:#3fa7c4}.fl-bdg.t-legendary{--tc:#a45be8}
+.fl-bdg{--tc:#b87333;display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 3px;border-radius:10px;font-size:11px;line-height:1;border:1.5px solid var(--tc);color:var(--tc);background:color-mix(in srgb,var(--tc) 16%,transparent);cursor:help}.fl-bdg svg{width:13px;height:13px}.fl-bdg:focus-visible{outline:2px solid var(--primary);outline-offset:1px}
+.fl-bdg.t-silver{--tc:#7d8a99}.fl-bdg.t-gold{--tc:#c8920a}.fl-bdg.t-platinum{--tc:#2b9ab8}.fl-bdg.t-legendary{--tc:#9a4fe0}
+.fb-prog{display:block;margin-top:4px}.fb-tile[tabindex]:focus-visible,.fb-ibadge:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 .fl-bdg.more{font-size:10px;font-weight:700;color:var(--muted-foreground);border-color:var(--border);background:transparent}
 .fl-card.fl-idle .fl-bdgs{min-height:0}
 .ach-foot{margin-top:14px;font-size:12px;color:var(--muted-foreground)}
@@ -880,8 +881,10 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fb-brick .fb-bf{inset:auto;left:0;top:var(--d);width:var(--s);height:var(--s);display:grid;place-items:center;font-size:calc(var(--s)*.52);line-height:1;border-radius:2px;background:linear-gradient(170deg,hsl(var(--h) var(--sat) 56%),hsl(var(--h) var(--sat) 46%));box-shadow:inset 0 0 0 1px hsl(var(--h) var(--sat) 38%)}
 .fb-brick.lg{--s:clamp(84px,26vw,124px)}
 .fb-brick.sm{--s:clamp(24px,6vw,30px)}
+.fb-brick .fb-bf svg{width:60%;height:60%;color:hsl(var(--h) 60% 12%);filter:drop-shadow(0 1px 0 hsl(var(--h) var(--sat) 72% / .55))}
+.fb-brick.t-legendary .fb-bf svg{color:#fff;filter:drop-shadow(0 1px 1px rgba(40,0,70,.6))}
 .fb-brick.locked{filter:grayscale(1);opacity:.5}
-.fb-brick.locked .fb-bf{font-size:calc(var(--s)*.42);color:var(--foreground)}
+.fb-brick.locked .fb-bf svg{color:var(--foreground);filter:none}
 .t-bronze{--h:28;--sat:58%}.t-silver{--h:212;--sat:12%}.t-gold{--h:45;--sat:88%}.t-platinum{--h:186;--sat:48%}.t-legendary{--h:285;--sat:68%}
 .fb-chip{display:inline-flex;align-items:center;gap:3px;font-size:11px;font-variant-numeric:tabular-nums;color:var(--muted-foreground);white-space:nowrap}
 /* reveal */
@@ -2692,9 +2695,10 @@ function flBadgeChips(name){
   if(!all.length)return '';
   const order=['legendary','platinum','gold','silver','bronze'];all.sort((a,b)=>order.indexOf(a.tier)-order.indexOf(b.tier));
   const top=all.slice(0,5),rest=all.slice(5);
-  return '<div class="fl-bdgs" aria-label="'+esc(all.length+' badges earned: '+all.map(b=>b.name).join(', '))+'">'
-    +top.map(b=>'<span class="fl-bdg t-'+esc(b.tier)+'" title="'+esc(b.name+' ('+b.tier+') — '+b.desc)+'">'+esc(b.icon)+'</span>').join('')
-    +(rest.length?'<span class="fl-bdg more" title="'+esc(rest.map(b=>b.name+' ('+b.tier+')').join(', '))+'">+'+rest.length+'</span>':'')+'</div>';
+  const tip=b=>b.name+' ('+b.tier+') — '+b.desc+(b.since?' Earned '+(b.backfill?'(found in history) ':'')+fbWhen(b.since)+'.':'')+(b.next?' Next: '+b.next.name+' ('+b.next.tier+'), '+Math.round(b.next.progress*100)+'% there ('+b.next.label+').':'');
+  return '<div class="fl-bdgs" role="list" aria-label="'+esc(all.length+' badges earned: '+all.map(b=>b.name).join(', '))+'">'
+    +top.map(b=>'<span class="fl-bdg t-'+esc(b.tier)+'" role="listitem" tabindex="0" title="'+esc(tip(b))+'" aria-label="'+esc(tip(b))+'">'+bdgSvg(b)+'</span>').join('')
+    +(rest.length?'<span class="fl-bdg more" role="listitem" tabindex="0" title="'+esc(rest.map(tip).join('\n'))+'" aria-label="'+esc('and '+rest.length+' more badges: '+rest.map(b=>b.name).join(', '))+'">+'+rest.length+'</span>':'')+'</div>';
 }
 const flCardHTML=(c,epoch)=>flUnitHTML(flHostUnit(c),epoch);
 const flPcCardHTML=(p,epoch,site,taken)=>flUnitHTML(flPcUnit(p,site,taken),epoch);
@@ -3409,11 +3413,20 @@ setInterval(()=>{if(tab==='achievements'&&!document.hidden)loadAchievements()},6
 const FB={win:'7d',lb:null,cat:null,goals:null,recent:null,err:null,loading:false,shelvesAll:false,seenKey:'fleetBadgeSeen'};
 const FB_HT={model:'model',gpu:'GPU',device:'machine',fleet:'fleet'};
 const FB_TIERS=['legendary','platinum','gold','silver','bronze'];
+/* Inline SVG glyph of a badge (markup comes from the server catalogue: no emoji, no external asset). */
+const bdgSvg=b=>'<svg viewBox="0 0 24 24" aria-hidden="true" focusable="false">'+(b&&b.svg||'')+'</svg>';
+const fbWhen=t=>new Date(t*1000).toLocaleDateString([],{year:'numeric',month:'short',day:'numeric'});
+/* Plain-words tooltip: what it means, how it is earned, who holds it since when, what comes next. */
+function fbTip(b,held,next){
+  const r=b.rule,how=r?'Earned when '+(r.op==='>='?'at least ':'at most ')+fbNum(r.target)+' '+r.unit+(r.min?' (needs '+fbNum(r.min)+' '+r.min_unit+' first)':'')+'.':'';
+  return [b.name+' · '+b.tier+' badge · '+b.points+' points',b.desc,how,
+    held&&held.length?'Held by '+held.slice(0,4).map(h=>h.holder+' since '+fbWhen(h.earned_at||h.since)).join(', ')+(held.length>4?' and '+(held.length-4)+' more':'')+'.':'Nobody holds it yet.',
+    next?'Next: '+next.name+' ('+next.tier+') — '+next.label+'.':''].filter(Boolean).join('\n')}
 function fbSet(el,html){if(el&&el._fb!==html){el._fb=html;el.innerHTML=html}}
 function fbAgo(t){const s=Math.max(0,Date.now()/1000-t);return s<90?'just now':s<5400?Math.round(s/60)+' min ago':s<129600?Math.round(s/3600)+' h ago':Math.round(s/86400)+' d ago'}
 function fbNum(v){if(v==null)return '—';if(typeof v!=='number')return esc(v);return Math.abs(v)>=1000?Math.round(v).toLocaleString():(Math.round(v*10)/10).toString()}
-function fbBrick(b,cls,locked){const t=b?b.tier:'bronze';const ic=locked?(b&&b.hidden&&b.name==='???'?'?':(b?b.icon:'?')):(b?b.icon:'?');
-  return '<span class="fb-brick t-'+esc(t)+(cls?' '+cls:'')+(locked?' locked':'')+'" aria-hidden="true"><i class="fb-bt"></i><i class="fb-bs"></i><i class="fb-bf">'+esc(ic)+'</i></span>'}
+function fbBrick(b,cls,locked){const t=b?b.tier:'bronze';
+  return '<span class="fb-brick t-'+esc(t)+(cls?' '+cls:'')+(locked?' locked':'')+'" aria-hidden="true"><i class="fb-bt"></i><i class="fb-bs"></i><i class="fb-bf">'+(b?bdgSvg(b):'')+'</i></span>'}
 function fbMove(r){if(r.new)return '<span class="fb-mv fb-new" title="Not on this board 24 hours ago">NEW</span>';if(!r.move)return '<span class="fb-mv fb-eq" title="Same rank as 24 hours ago">•</span>';
   return r.move>0?'<span class="fb-mv fb-up" title="Up '+r.move+' since 24 hours ago">▲'+r.move+'</span>':'<span class="fb-mv fb-dn" title="Down '+(-r.move)+' since 24 hours ago">▼'+(-r.move)+'</span>'}
 const fbName=n=>/^\w+:\/\/|^\d{1,3}(\.\d{1,3}){3}/.test(String(n||''))?'retired host':String(n==null?'':n);
@@ -3437,7 +3450,7 @@ function fbRender(){
   const c=FB.cat;if(!c)return;
   const sh=c.shelves||[],show=FB.shelvesAll?sh:sh.slice(0,8);
   fbSet($('#fb-shelves'),show.length?show.map(s=>'<article class="fb-shelf" data-k="'+esc(s.htype+':'+s.holder)+'"><header><b title="'+esc(s.holder)+'">'+esc(s.holder)+'</b><small>'+esc(FB_HT[s.htype]||s.htype)+' · '+s.badges.length+' badges · '+fmtN(s.points)+' pts</small></header><div class="fb-bricks">'
-    +s.badges.map(fbBadge).filter(Boolean).sort((a,b)=>FB_TIERS.indexOf(a.tier)-FB_TIERS.indexOf(b.tier)).map(b=>'<span title="'+esc(b.name+' ('+b.tier+') — '+b.desc)+'">'+fbBrick(b,'sm')+'</span>').join('')+'</div></article>').join(''):'<div class="fb-empty">No trophies yet.</div>');
+    +s.badges.map(fbBadge).filter(Boolean).sort((a,b)=>FB_TIERS.indexOf(a.tier)-FB_TIERS.indexOf(b.tier)).map(b=>{const e=b.earned_by.find(x=>x.holder===s.holder&&x.htype===s.htype),t=fbTip(b,e?[e]:[],e&&e.next);return '<span class="fb-ibadge" tabindex="0" role="img" title="'+esc(t)+'" aria-label="'+esc(t.replace(/\n/g,' '))+'">'+fbBrick(b,'sm')+'</span>'}).join('')+'</div></article>').join(''):'<div class="fb-empty">No trophies yet.</div>');
   const more=$('#fb-shelves-more');more.classList.toggle('hide',sh.length<=8);more.textContent=FB.shelvesAll?'Show top 8':'Show all '+sh.length+' shelves';
   const fc=$('#fb-fcat');if(fc.options.length<2){Object.entries(c.categories).forEach(([k,v])=>fc.add(new Option(v+' ('+(c.count_by_category[k]||0)+')',k)));Object.keys(c.tiers).forEach(t=>$('#fb-ftier').add(new Option(t+' · '+c.tiers[t]+' pts ('+(c.count_by_tier[t]||0)+')',t)))}
   const fcv=fc.value,ft=$('#fb-ftier').value,fs=$('#fb-fstate').value;
@@ -3445,7 +3458,10 @@ function fbRender(){
   const earned=c.badges.filter(b=>b.earned_by.length).length;
   setText($('#fb-cat-title'),'All badges · '+earned+' of '+c.count+' earned');
   fbSet($('#fb-cat'),list.map(b=>{const n=b.earned_by.length,lock=!n;const who=n?b.earned_by.slice(0,3).map(e=>e.holder).join(', ')+(n>3?' +'+(n-3):''):'';
-    return '<div class="fb-tile t-'+esc(b.tier)+(lock?' fb-locked':'')+'" title="'+esc(b.name+' — '+b.desc+(b.rule?' ('+(b.rule.min?'min '+b.rule.min+' '+b.rule.min_unit:'no minimum')+')':''))+'">'+fbBrick(b,'',lock)+'<div><b>'+esc(b.name)+'</b><span class="fb-tier">'+esc(b.tier)+' · '+b.points+' pts</span><p>'+esc(b.desc)+'</p><span class="fb-sub" title="'+esc(who)+'">'+(n?'Held by '+esc(who):b.hidden?'Hidden':'Not earned yet')+'</span></div></div>'}).join('')||'<div class="fb-empty">No badge matches.</div>');
+    const nx=n?b.earned_by.map(e=>e.next).filter(Boolean).sort((x,y)=>y.progress-x.progress)[0]:null,bo=!n&&b.best_open?{name:b.name,tier:b.tier,label:b.best_open.holder+': '+b.best_open.label,progress:b.best_open.progress}:null;
+    const pr=nx||bo,tip=fbTip(b,b.earned_by,nx)+(bo?'\nClosest: '+bo.label+' ('+Math.round(bo.progress*100)+'%).':'');
+    return '<div class="fb-tile t-'+esc(b.tier)+(lock?' fb-locked':'')+'" tabindex="0" role="group" title="'+esc(tip)+'" aria-label="'+esc(tip.replace(/\n/g,' '))+'">'+fbBrick(b,'',lock)+'<div><b>'+esc(b.name)+'</b><span class="fb-tier">'+esc(b.tier)+' · '+b.points+' pts</span><p>'+esc(b.desc)+'</p><span class="fb-sub">'+(n?'Held by '+esc(who):b.hidden?'Hidden':'Not earned yet')+'</span>'
+      +(pr?'<span class="fb-prog"><span class="fb-sub">'+(nx?'Next: '+esc(nx.name):'Closest')+' · '+Math.round(pr.progress*100)+'%</span><div class="fb-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+Math.round(pr.progress*100)+'"><i style="width:'+Math.round(pr.progress*100)+'%"></i></div></span>':'')+'</div></div>'}).join('')||'<div class="fb-empty">No badge matches.</div>');
   const lr=c.last_run||{};
   setText($('#fb-foot'),c.count+' badges · '+c.awarded+' awarded · engine '+(lr.error?'error: '+lr.error:lr.at?'ran '+fbAgo(lr.at)+' in '+lr.took_s+' s':'has not run yet')+(FB.err?' · last refresh failed: '+FB.err:''));
 }
@@ -3535,7 +3551,7 @@ function fbReveal(a,more){
   const conf=reduce?'':'<div class="fb-confetti">'+Array.from({length:70},()=>'<i style="--x:'+(Math.random()*100).toFixed(1)+'%;--dx:'+(Math.random()*160-80).toFixed(0)+'px;--r:'+(Math.random()*900-450).toFixed(0)+'deg;--c:'+Math.floor(Math.random()*360)+';--t:'+(2.2+Math.random()*2).toFixed(2)+'s;--dl:'+(Math.random()*.6).toFixed(2)+'s"></i>').join('')+'</div>';
   const ev=a.evidence||{};
   ov.innerHTML=conf+'<div class="fb-rcard"><div class="fb-eyebrow">Badge unlocked'+(a.badge.hidden?' · surprise!':'')+'</div><div class="fb-stage"><div class="'+(reduce?'':'fb-flip')+'">'+fbBrick(a.badge,'lg')+'</div></div>'
-    +'<h2 id="fb-reveal-title">'+esc(a.badge.icon+' '+a.badge.name)+'</h2><p><b>'+esc(a.holder)+'</b> ('+esc(FB_HT[a.htype]||a.htype)+') · <span class="fb-tier t-'+esc(a.badge.tier)+'">'+esc(a.badge.tier)+'</span> · '+a.badge.points+' pts</p><p>'+esc(a.badge.desc)+'</p>'
+    +'<h2 id="fb-reveal-title">'+esc(a.badge.name)+'</h2><p><b>'+esc(a.holder)+'</b> ('+esc(FB_HT[a.htype]||a.htype)+') · <span class="fb-tier t-'+esc(a.badge.tier)+'">'+esc(a.badge.tier)+'</span> · '+a.badge.points+' pts</p><p>'+esc(a.badge.desc)+'</p>'
     +'<p>Measured: <b>'+esc(fbNum(ev.value))+'</b> '+esc(ev.unit||'')+(ev.samples!=null?' · n='+esc(fbNum(ev.samples)):'')+(ev.backfill?' · found in history':' · '+fbAgo(a.earned_at))+'</p>'
     +(more?'<p>+'+more+' more in Recently earned</p>':'')+'<button class="btn" type="button" data-fb-close>Nice!</button></div>';
   ov.classList.remove('hide');ov.querySelector('[data-fb-close]').focus();

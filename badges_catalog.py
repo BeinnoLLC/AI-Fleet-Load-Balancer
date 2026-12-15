@@ -287,5 +287,73 @@ _b("night-and-day", "Night and Day", "☯️", "silver", "surprise", W, "night_d
 # Added after the first release: databases that never recorded a catalogue snapshot treat these as backfill.
 ADDED_LATER = frozenset(("ten-up", "first-hour", "ten-hours", "hundred-hours", "century-days", "ironclad",
                          "first-night-job", "first-weekend-job", "on-the-grid"))
+# ---------------------------------------------------------------- icons
+# Every badge has a real inline SVG glyph (24x24, stroke = currentColor, no emoji, no external asset). The glyph is
+# chosen by what the badge measures (GLYPH_BY_FACT) and otherwise by its category. The tier colours the medal around
+# it in the dashboard, so one glyph reads the same in light and dark themes.
+_G = 'fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"'
+GLYPHS = {
+    "medal": f'<g {_G}><circle cx="12" cy="14" r="5.5"/><path d="M8.5 9.5 6 3h4l2 4 2-4h4l-2.5 6.5"/></g>',
+    "target": f'<g {_G}><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.2" fill="currentColor"/></g>',
+    "flame": f'<path {_G} d="M12 3c1 4 5 5 5 10a5 5 0 0 1-10 0c0-2 1-3 2-4 0 2 1 3 2 3 0-3-1-5 1-9z"/>',
+    "shield": f'<g {_G}><path d="M12 3 4.5 6v5.5c0 4.5 3 8 7.5 9.5 4.5-1.5 7.5-5 7.5-9.5V6z"/><path d="m8.5 12 2.5 2.5 4.5-5"/></g>',
+    "bolt": f'<path {_G} d="M13 2 4.5 14H11l-1 8 8.5-12H12z"/>',
+    "gauge": f'<g {_G}><path d="M4 18a8.5 8.5 0 1 1 16 0"/><path d="m12 18 4-6"/></g>',
+    "wrench": f'<path {_G} d="M14.5 6.5a4 4 0 0 0 4.8 4.8L20 12l-8 8-4-4 8-8zM6 18l-2 2"/>',
+    "people": f'<g {_G}><circle cx="9" cy="8" r="3"/><circle cx="17" cy="9" r="2.5"/><path d="M3 20c0-3.5 2.7-6 6-6s6 2.5 6 6M15 14.3c3 .1 5.5 2 6 5.2"/></g>',
+    "moon": f'<path {_G} d="M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"/>',
+    "sun": f'<g {_G}><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19"/></g>',
+    "snow": f'<path {_G} d="M12 2v20M4 7l16 10M20 7 4 17M9 4l3 2 3-2M9 20l3-2 3 2"/>',
+    "leaf": f'<path {_G} d="M5 19C5 10 10 5 20 4c0 10-5 15-14 15zM5 19c3-5 6-8 10-10"/>',
+    "flask": f'<path {_G} d="M9 3h6M10 3v6l-5.5 9.5A2 2 0 0 0 6.2 21h11.6a2 2 0 0 0 1.7-2.5L14 9V3M7.5 15h9"/>',
+    "star": f'<path {_G} d="m12 3 2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1-4.4-4.3 6.1-.9z"/>',
+    "clock": f'<g {_G}><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></g>',
+    "calendar": f'<g {_G}><rect x="3.5" y="5" width="17" height="15" rx="2"/><path d="M8 3v4M16 3v4M3.5 10h17"/></g>',
+    "chain": f'<path {_G} d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+    "globe": f'<g {_G}><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18"/></g>',
+    "heart": f'<path {_G} d="M12 20S4 15 4 9.5A4.5 4.5 0 0 1 12 7a4.5 4.5 0 0 1 8 2.5C20 15 12 20 12 20z"/>',
+    "unknown": f'<g {_G}><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.4-1 .9-1 1.7M12 17h.01"/></g>',
+}
+GLYPH_BY_CATEGORY = {
+    "milestone": "medal", "accuracy": "target", "streak": "flame", "availability": "shield", "speed": "bolt",
+    "endurance": "gauge", "reliability": "wrench", "teamwork": "people", "time": "clock", "thermal": "snow",
+    "green": "leaf", "tests": "flask", "surprise": "star",
+}
+GLYPH_BY_FACT = {
+    "busy_h_all": "clock", "loaded_h": "clock", "days_active": "calendar", "day_streak": "calendar",
+    "full_days": "calendar", "full_day": "calendar", "weekend_ok": "calendar", "night_ok": "moon", "dawn_ok": "sun",
+    "night_dawn_min": "moon", "best_streak": "chain", "comebacks": "heart", "max_comeback_fail": "heart",
+    "home_share_7d": "leaf", "medianet_ready_hour": "people", "models_served": "globe", "gpus_served": "globe",
+}
+GLYPH_BY_ID = {"fleet-10k": "globe", "fleet-50k": "globe", "fleet-100k": "globe", "fleet-250k": "globe",
+               "early-bird": "sun", "rooster": "sun", "phoenix": "heart", "full-moon": "moon"}
+
+
+def glyph_for(b: dict) -> str:
+    return GLYPH_BY_ID.get(b["id"]) or GLYPH_BY_FACT.get(b["rule"]["fact"]) or GLYPH_BY_CATEGORY[b["category"]]
+
+
+for _bd in BADGES:
+    _bd["icon"] = glyph_for(_bd)          # an ASCII glyph key, never an emoji; SVG markup lives in GLYPHS
+TIER_NAMES = ("bronze", "silver", "gold", "platinum")   # the four classic tiers; "legendary" is the rare fifth
+
+
+def _chains() -> dict:
+    """Next tier of the same measurement: badges sharing (fact, op), ordered by target. id -> next badge id."""
+    groups: dict = {}
+    for _bd in BADGES:
+        r = _bd["rule"]
+        groups.setdefault((r["fact"], r["op"]), []).append(_bd)
+    nxt: dict = {}
+    for (_f, op), v in groups.items():
+        v.sort(key=lambda x: (x["rule"]["target"] if op == ">=" else -x["rule"]["target"], TIERS[x["tier"]]))
+        for a, b2 in zip(v, v[1:]):
+            if b2["rule"]["target"] != a["rule"]["target"] and set(a["holders"]) & set(b2["holders"]):
+                nxt[a["id"]] = b2["id"]
+    return nxt
+
+
 BY_ID = {b["id"]: b for b in BADGES}
+NEXT_TIER = _chains()
+
 assert len(BY_ID) == len(BADGES), "duplicate badge id"

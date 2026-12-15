@@ -29,6 +29,9 @@ from typing import Callable, Optional
 from model_stats import classify
 
 WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
+AWARD_IDS = ["zeus", "hammer", "aegis", "falcon", "atlas", "hermes", "titan", "lazarus", "kraken", "leviathan",
+             "odysseus", "chronos", "nyx", "eos", "heracles", "sisyphus", "proteus", "pantheon", "halcyon", "daedalus",
+             "argus", "hestia", "boreas", "themis", "mercury"]
 MIN_REQUESTS = 20          # Zeus, Hammer, Atlas: counted requests (ok + fail) a candidate needs
 MIN_SPEED_SAMPLES = 5      # Falcon: tok/s measurements per (model, worker)
 MIN_HEALTH_SAMPLES = 360   # Aegis: about one hour of 10 s inventory samples

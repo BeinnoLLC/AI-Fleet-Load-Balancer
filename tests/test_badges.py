@@ -305,3 +305,60 @@ class Dashboard(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class IconsAndTiers(Base):
+    """Real inline SVG icons (no emoji), four classic tiers plus legendary, next-tier chains, holder tooltips data."""
+
+    def test_every_badge_has_svg_icon_description_and_tier(self):
+        self.assertTrue({"bronze", "silver", "gold", "platinum"} <= set(cat.TIERS))
+        for b in cat.BADGES:
+            self.assertIn(b["icon"], cat.GLYPHS, b["id"])
+            self.assertTrue(b["icon"].isascii() and b["icon"].isalpha(), b["id"])      # a glyph key, never an emoji
+            self.assertIn(b["tier"], cat.TIERS, b["id"])
+            self.assertGreater(len(b["desc"]), 15, b["id"])
+        for k, svg in cat.GLYPHS.items():
+            self.assertTrue(svg.isascii(), k)                 # no emoji
+            self.assertNotIn("http", svg, k)                  # no external asset or network
+            self.assertIn("currentColor", svg, k)             # tier colour comes from CSS, readable in light and dark
+
+    def test_public_badge_carries_svg_and_next_tier(self):
+        eng = self.engine()
+        pb = eng.public_badge(cat.BY_ID["centurion"], True)
+        self.assertIn("<", pb["svg"])
+        self.assertEqual(pb["next_tier"]["id"], "kilo")
+        hidden = eng.public_badge(next(b for b in cat.BADGES if b["hidden"]), False)
+        self.assertEqual(hidden["icon"], "unknown")
+        self.assertIsNone(hidden["next_tier"])
+
+    def test_holders_report_since_and_progress_to_next_tier(self):
+        self.req("m", A, n=150)
+        eng = self.engine()
+        eng.run(self.now)
+        mine = eng.holders()["holders"]["model:m"]
+        cent = next(x for x in mine if x["id"] == "centurion")
+        self.assertIn("<", cent["svg"])
+        self.assertAlmostEqual(cent["since"], self.now, delta=5)
+        self.assertEqual(cent["next"]["id"], "kilo")
+        self.assertAlmostEqual(cent["next"]["progress"], 0.15)
+        self.assertEqual(cent["next"]["label"], "150/1,000 completed requests")
+
+    def test_catalogue_shows_closest_holder_for_open_badges_and_is_idempotent(self):
+        self.req("m", A, n=150)
+        eng = self.engine()
+        eng.run(self.now)
+        n1 = len(eng.awards())
+        eng.run(self.now + 5)
+        self.assertEqual(len(eng.awards()), n1)
+        kilo = next(b for b in eng.catalogue()["badges"] if b["id"] == "kilo")
+        self.assertEqual(kilo["earned_by"], [])
+        self.assertAlmostEqual(kilo["best_open"]["progress"], 0.15)
+        centurion = next(b for b in eng.catalogue()["badges"] if b["id"] == "centurion")
+        self.assertTrue(all(e["next"]["id"] == "kilo" for e in centurion["earned_by"]))
+
+    def test_page_uses_svg_icons_and_accessible_tooltips(self):
+        from dashboard_page import DASHBOARD_HTML as h
+        for needle in ("const bdgSvg", "function fbTip", "fl-bdg", 'tabindex="0"'):
+            self.assertIn(needle, h)
+        self.assertNotIn("esc(b.icon)", h)
+        self.assertNotIn("a.badge.icon+", h)

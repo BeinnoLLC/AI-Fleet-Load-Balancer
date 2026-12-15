@@ -34,11 +34,11 @@ class Achievements(unittest.TestCase):
     def test_empty_database_has_no_winners(self):
         d = achievements.compute(self.db, "7d", now=self.now)
         self.assertTrue(d["available"])
-        self.assertEqual([a["id"] for a in d["awards"]], ["zeus", "hammer", "aegis", "falcon", "atlas"])
+        self.assertEqual([a["id"] for a in d["awards"]], achievements.AWARD_IDS)
         for a in d["awards"]:
             self.assertIsNone(a["winner"])
             self.assertEqual(a["samples"], 0)
-            self.assertGreaterEqual(a["min_samples"], 5)
+            self.assertGreaterEqual(a["min_samples"], 2)
 
     def test_minimum_samples_beat_a_one_request_fluke(self):
         for _ in range(25):
@@ -88,6 +88,34 @@ class Achievements(unittest.TestCase):
         self.assertIn("/gpu/achievements", block)
         self.assertIn("No winner in this window", block)
 
+    # ---- the 25-award catalogue: each explained, none invented when the data is missing
+
+    def test_twenty_five_distinct_awards_each_with_a_definition(self):
+        d = achievements.compute(self.db, "7d", now=self.now)
+        ids = [a["id"] for a in d["awards"]]
+        self.assertEqual(len(ids), 25)
+        self.assertEqual(len(set(ids)), 25)
+        for a in d["awards"]:
+            self.assertTrue(a["title"] and a["metric"] and a["unit"], a["id"])
+            self.assertGreater(len(a["definition"]), 20, a["id"])     # plain-words "how it is earned"
+            self.assertIsNone(a["winner"], a["id"])                    # empty database: not yet earned, nothing invented
+            self.assertEqual(a["runners_up"], [], a["id"])
+
+    def test_every_award_has_an_svg_icon_and_a_tooltip_in_the_page(self):
+        for aid in achievements.AWARD_IDS:
+            self.assertRegex(DASHBOARD_HTML, r"(?m)^\s*%s:" % aid, aid)   # ACH_ICON entry
+        for needle in ("function achTip", 'tabindex="0" title="', "aria-label"):
+            self.assertIn(needle, DASHBOARD_HTML)
+
+    def test_a_real_winner_is_computed_from_events(self):
+        for _ in range(30):
+            self.add("request", "big:latest", A, 200)
+        self.add("request", "big:latest", A, 200, age=3 * 86400)
+        self.conn.commit()
+        d = achievements.compute(self.db, "7d", name_of=lambda u: {A: "alpha"}.get(u, u), now=self.now)
+        aw = {a["id"]: a for a in d["awards"]}
+        self.assertIsNotNone(aw["zeus"]["winner"])
+        self.assertEqual(aw["zeus"]["winner"]["value"], 100.0)
 
 if __name__ == "__main__":
     unittest.main()

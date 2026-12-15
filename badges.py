@@ -579,9 +579,23 @@ class BadgeEngine:
         out = {k: b[k] for k in ("id", "name", "icon", "tier", "category", "holders", "hidden", "desc")}
         out["points"] = cat.TIERS[b["tier"]]
         out["rule"] = dict(b["rule"])
+        out["svg"] = cat.GLYPHS[b["icon"]]
+        nx = cat.BY_ID.get(cat.NEXT_TIER.get(b["id"], ""))
+        out["next_tier"] = {"id": nx["id"], "name": nx["name"], "tier": nx["tier"], "target": nx["rule"]["target"],
+                            "unit": nx["rule"]["unit"]} if nx and not (nx["hidden"] and not earned) else None
         if b["hidden"] and not earned:
-            out.update(name="???", icon="❓", desc="A hidden badge: revealed when somebody earns it.", rule=None)
+            out.update(name="???", icon="unknown", svg=cat.GLYPHS["unknown"], next_tier=None,
+                       desc="A hidden badge: revealed when somebody earns it.", rule=None)
         return out
+
+    def next_progress(self, b: dict, htype: str, holder: str) -> Optional[dict]:
+        """How far a holder is towards the next tier of the same measurement (None when b is the top tier)."""
+        nx = cat.BY_ID.get(cat.NEXT_TIER.get(b["id"], ""))
+        x = (getattr(self, "_facts", None) or {}).get(htype, {}).get(holder)
+        if not nx or nx["hidden"] or x is None or htype not in nx["holders"]:
+            return None
+        _ok, prog, v, _n, label = self.check(nx, x)
+        return {"id": nx["id"], "name": nx["name"], "tier": nx["tier"], "progress": round(prog, 3), "label": label}
 
     def catalogue(self) -> dict:
         aw = self.awards()
@@ -600,7 +614,9 @@ class BadgeEngine:
         for b in cat.BADGES:
             holders = by_badge.get(b["id"], [])
             pb = self.public_badge(b, bool(holders))
-            pb["earned_by"] = [{k: a[k] for k in ("htype", "holder", "earned_at", "evidence")} for a in holders]
+            pb["earned_by"] = [{**{k: a[k] for k in ("htype", "holder", "earned_at", "evidence")},
+                                "next": self.next_progress(b, a["htype"], a["holder"])} for a in holders]
+            pb["best_open"] = None if b["hidden"] and not holders else self._best_open(b, {a["holder"] for a in holders})
             badges.append(pb)
         tiers: dict = {}
         cats: dict = {}
@@ -611,6 +627,19 @@ class BadgeEngine:
                 "count_by_tier": tiers, "count_by_category": cats, "awarded": len(aw),
                 "shelves": sorted(shelves.values(), key=lambda s: (-s["points"], s["htype"], s["holder"])),
                 "last_run": self.last_run}
+
+    def _best_open(self, b: dict, have: set) -> Optional[dict]:
+        """The holder closest to earning b (progress 0..1), for the "not earned yet" tile."""
+        best = None
+        facts = getattr(self, "_facts", None) or {}
+        for h in b["holders"]:
+            for n, x in facts.get(h, {}).items():
+                if n in have:
+                    continue
+                _ok, prog, _v, _s, label = self.check(b, x)
+                if prog > 0 and (best is None or prog > best["progress"]):
+                    best = {"htype": h, "holder": n, "progress": round(prog, 3), "label": label}
+        return best
 
     def recent(self, limit: int = 20) -> dict:
         out = []
@@ -628,8 +657,11 @@ class BadgeEngine:
             b = cat.BY_ID.get(a["badge"])
             if b and a["htype"] != "fleet":
                 out.setdefault(f'{a["htype"]}:{a["holder"]}', []).append(
-                    ((rank[b["tier"]], -a["earned_at"]), {"id": b["id"], "name": b["name"], "icon": b["icon"],
-                                                          "tier": b["tier"], "desc": b["desc"]}))
+                    ((rank[b["tier"]], -a["earned_at"]),
+                     {"id": b["id"], "name": b["name"], "icon": b["icon"], "svg": cat.GLYPHS[b["icon"]],
+                      "tier": b["tier"], "desc": b["desc"], "since": a["earned_at"],
+                      "backfill": bool((a.get("evidence") or {}).get("backfill")),
+                      "next": self.next_progress(b, a["htype"], a["holder"])}))
         out = {k: [x for _, x in sorted(v, key=lambda t: t[0])] for k, v in out.items()}
         return {"holders": out, "last_run": self.last_run}
 
