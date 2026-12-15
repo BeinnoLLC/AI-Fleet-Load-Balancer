@@ -2024,7 +2024,8 @@ function mergeTestResult(key,result,meta={}){
   if(!testResultCanReplace(TEST_RESULTS.get(key),candidate,next))return false;
   TEST_RESULTS.set(key,candidate);return true;
 }
-function testPairs(){return DEV.devices.filter(d=>d.kind!=='controller'&&inventoryVerified(d)&&($('#t-controller-filter').value==='*'||(d.controller?.id||'')===$('#t-controller-filter').value)).flatMap(d=>(d.models||[]).map(m=>({d,m})))}
+function testModelAllowed(d,m){return !(Number.isFinite(d?.model_limit_bytes)&&Number.isFinite(m?.size)&&m.size>d.model_limit_bytes)}
+function testPairs(){return DEV.devices.filter(d=>d.kind!=='controller'&&inventoryVerified(d)&&($('#t-controller-filter').value==='*'||(d.controller?.id||'')===$('#t-controller-filter').value)).flatMap(d=>(d.models||[]).filter(m=>testModelAllowed(d,m)).map(m=>({d,m})))}
 function testAction(d,m){const r=TEST_RESULTS.get(testKey(d.id,m.name));return `<button role="menuitem" class="btn t-test" ${TEST_PENDING.has(testKey(d.id,m.name))||r?.running||r?.queued?'disabled':''}>Test</button>`}
 function testPresentation(r){
   if(!r)return {state:'idle',label:'Not tested',reason:'Run a test to check this model on this device.'};
@@ -2079,7 +2080,7 @@ function renderTests(){
     const finished=r?.finished_at_iso||(Number.isFinite(r?.finished_at)?new Date(r.finished_at*1000).toISOString():null);
     const detail=r?JSON.stringify({selected:{...r.selected,gpu:d.gpus,digest:m.digest},actual:r.actual,operation:r.operation,model:r.model,digest:r.digest,confirmation:r.actual?.confirmation,finished_at_iso:finished,elapsed_ms:r.elapsed_ms,ttft_ms:r.operation==='embed'?undefined:r.ttft_ms,embedding:r.embedding,error:r.error},null,2)+'\n\n'+(r.response||''):'No test has been run for this device and model.';
     return `<tr class="t-row" data-device="${esc(d.id)}" data-model-row="${esc(m.name)}" data-status="${state}" tabindex="0" aria-expanded="false">
-      <td data-label="Device">${statusDot(deviceState(d))} ${deviceLink(d)}</td><td data-label="GPU">${(d.gpus||[]).map(g=>gpuLabel(g.name)).join(' ')||'not collected'}</td><td data-label="Model">${modelBadge(m.name)}</td>
+      <td data-label="Device" title="${esc(d.model_limit_reason||'')}">${statusDot(deviceState(d))} ${deviceLink(d)}</td><td data-label="GPU">${(d.gpus||[]).map(g=>gpuLabel(g.name)).join(' ')||'not collected'}</td><td data-label="Model">${modelBadge(m.name)}</td>
       <td data-label="Result">${stateCell(state,view.reason+(finished&&!Number.isNaN(Date.parse(finished))?' · Finished: '+new Date(finished).toLocaleString():''),view.label)}${testWhereHTML(d,m,r)}</td>
       <td data-label="Latency">${Number.isFinite(r?.elapsed_ms)?esc(r.elapsed_ms)+' ms':'—'}</td><td data-label="Generation speed">${r?.operation==='embed'?'<span class="muted">Embedding</span>':Number.isFinite(r?.tokens_per_s)?r.tokens_per_s.toFixed(1)+' tok/s':'—'}</td>
       <td>${testAction(d,m)}</td></tr><tr class="t-detail hide"><td colspan="7"><div class="test-result-detail"><h4>${esc(view.label)}</h4><p>${esc(view.reason)}</p>${testEmbeddingDetails(r)}<details><summary>Technical details</summary><pre>${esc(detail)}</pre></details></div></td></tr>`;

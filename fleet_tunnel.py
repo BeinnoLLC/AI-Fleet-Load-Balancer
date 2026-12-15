@@ -131,6 +131,16 @@ def make_transport(reg: Registry):
     return WSTransport()
 
 
+def _site_max_model_gb(cfg: dict, frame: dict) -> float:
+    """Largest model (GB) the site (a group of cafe PCs) may be sent: min(PC ceiling, largest PC card's VRAM fit),
+    by the shared rule in fleet_vramfit. site_max_model_gb, when configured, is a further hard ceiling."""
+    import fleet_vramfit as vf
+    limit, _ = vf.max_model_bytes(vf.largest_vram_mb((frame or {}).get("gpus")), pc=True)
+    if cfg.get("site_max_model_gb"):
+        limit = min(limit, int(float(cfg["site_max_model_gb"]) * 1e9))
+    return limit / 1e9
+
+
 def mount_tunnel(app, fst, state: dict | None):
     from fastapi import WebSocket
     from starlette.websockets import WebSocketDisconnect
@@ -147,7 +157,7 @@ def mount_tunnel(app, fst, state: dict | None):
                 continue
             out.append({"name": n, "url": f"http://{n}{SUFFIX}:11434", "mode": "push", "token": v["token"], "route": True,
                         "slots": max(1, int(sess.state.get("slots") or 1)), "secondary": True, "dynamic": True, "tunnel": True,
-                        "max_model_gb": float(cfg.get("site_max_model_gb", 6))})
+                        "max_model_gb": _site_max_model_gb(cfg, sess.state)})
         return out
 
     @app.on_event("startup")

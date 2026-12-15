@@ -181,7 +181,7 @@ def test_free_verified_medianet_pc_is_picked_for_light_model_before_sonic():
     assert granted == mv
     # glm does not fit an 8 GB PC: the controller is not a candidate for it.
     big = [medianet(pc("medianet1", models=(SMALL, GLM)))] + fleet()
-    assert "medianet1: does not fit 19.0 GB" in plan(big, GLM, "sonic", {}, 19.0).report[mv]["reason"]
+    assert "medianet1: 19.0 GB model over the 6 GB cafe PC limit" in plan(big, GLM, "sonic", {}, 19.0).report[mv]["reason"]
 
 
 def test_blocked_medianet_pc_is_skipped_and_never_counted():

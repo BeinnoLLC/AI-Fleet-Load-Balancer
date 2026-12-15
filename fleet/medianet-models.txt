@@ -1,0 +1,26 @@
+# Model set for the Medianet cafe NAS store (Z:\ollama on the PCs), same format as models.txt:
+# one model per line, '#' comments and blank lines ignored.
+# Each group is the smallest card class it fits: min(6 GB cafe PC ceiling, shared VRAM fit in fleet_vramfit.py:
+# size x 1.2 + 1.5 GB must fit ONE card's total VRAM). A bigger card also runs every smaller group. tests/test_vramfit.py checks every tag.
+
+# --- all PCs (fits a 4 GB card: GTX 1650, PCs 1-4) ---
+qwen3:1.7b
+qwen3:0.6b
+gemma3:1b
+llama3.2:3b
+qwen2.5-coder:3b
+# Unsloth quants (Hugging Face repos checked to exist 2026-12-15; sizes from the HF API)
+hf.co/unsloth/Qwen3-4B-Instruct-2507-GGUF:UD-Q2_K_XL
+hf.co/unsloth/Llama-3.2-3B-Instruct-GGUF:UD-Q3_K_XL
+
+# --- RTX 3070 8 GB and up (PCs 6-11) ---
+qwen3:8b
+qwen2.5-coder:7b
+llama3.1:8b
+gemma3:4b
+qwen3:4b
+hf.co/unsloth/Qwen3-8B-GGUF:UD-Q4_K_XL
+hf.co/unsloth/Llama-3.1-8B-Instruct-GGUF:UD-Q4_K_XL
+
+# Not listed: gemma3:12b (8.1 GB) and qwen3:14b (9.3 GB). Cafe PCs are capped at 6 GB (MEDIANET_PC_MODEL_MAX_BYTES in
+# fleet_vramfit.py), so even the RTX 3060 12 GB (PC5) does not take them.

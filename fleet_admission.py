@@ -49,6 +49,8 @@ from typing import Optional
 
 import device_select
 from fleet_lb import model_key, variant_key
+import fleet_vramfit as vf
+from fleet_vramfit import need_mb as _need_mb
 from gpu_monitor import usable_models
 
 
@@ -174,7 +176,7 @@ def _fits(gpus: list, size_gb: Optional[float], hot_c: float, resident: bool = F
     cards = sorted([g for g in gpus or [] if isinstance(g, dict)], key=lambda g: g.get("memory_total_mb") or 0, reverse=True)
     if not cards:
         return None, "no GPU reported"
-    need_mb = (size_gb * 1.2 + 1.5) * 1024 if size_gb else 0.0
+    need_mb = _need_mb(size_gb)  # fleet_vramfit: the one fit rule
     why = "hot"
     for g in cards:
         if isinstance(g.get("temperature_c"), (int, float)) and g["temperature_c"] >= hot_c:
@@ -288,6 +290,8 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = "Ollama not ready"
         elif why is None and want and want not in _names(rows):
             why = "model not on this PC"
+        if why is None and size_gb and size_gb * 1e9 > vf.pc_ceiling():   # cafe PC ceiling (the card fit is _fits below)
+            why = f"{size_gb:.1f} GB model over the {vf.pc_ceiling() / 1e9:g} GB cafe PC limit"
         card, win = None, None
         sent = sent_variant(model, site=True)
         resident = bool(sent and sent in {variant_key(x.get("name") if isinstance(x, dict) else x) for x in m.get("loaded") or []})

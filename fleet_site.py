@@ -27,6 +27,7 @@ import fleet_client as fc
 import fleet_models as fm
 import fleet_node as fn
 import fleet_platform as fp
+import fleet_vramfit as vf
 import fleet_site_pcactivity
 import fleet_site_pcmodels
 
@@ -54,10 +55,10 @@ def _resident(p: dict, model) -> bool:
 DEFAULT_PROFILES = [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192},
                     {"min_vram_gb": 0, "models": ["qwen2.5:3b", "llama3.2:3b"], "ctx": 8192}]
 FORBIDDEN = re.compile(r"^(glm|clef)", re.I)   # never on these 6-8 GB cards
-NODE_FILES = ["fleet_idle.py", "fleet_nodeagent.py", "fleet_diagnostic.py", "fleet_models.py", "fleet_platform.py", "user_gpu.py", "fleet_client.py", "fleet_sign.py", "VERSION"]
+NODE_FILES = ["fleet_idle.py", "fleet_nodeagent.py", "fleet_vramfit.py", "fleet_diagnostic.py", "fleet_models.py", "fleet_platform.py", "user_gpu.py", "fleet_client.py", "fleet_sign.py", "VERSION"]
 ONLINE_S = 40.0
-# Cards under 7 GB (the cafe's 6 GB PCs): these profile models are left out and the tiny one is added (cafe tuning).
-SMALL_CARD_OVERSIZE = ("qwen3:4b", "gemma3:4b", "qwen2.5:7b", "qwen3:8b", "deepseek-r1:latest", "deepseek-r1:8b", "qwen2.5-coder:7b")
+# Cards under 7 GB (the cafe's 6 GB PCs): the tiny model is added (cafe tuning). Which profile models a card gets
+# is the shared VRAM-fit rule (fleet_vramfit), by the model's size in the store: no flat name list.
 SMALL_CARD_EXTRA = "qwen3:0.6b"
 # Routing policy for model inventory (what Hermes/Open WebUI traffic may rely on):
 #   verified    own-Ollama list received within ONLINE_S            -> routable, listed
@@ -342,8 +343,10 @@ class Site:
         for p in self.profiles():
             if vram_gb >= p["min_vram_gb"]:
                 models = [m for m in p["models"] if not FORBIDDEN.match(m)]
+                vram_mb = vram_gb * 1024 if vram_gb else None
+                # models whose size is known and does not fit this card are left out (unknown size: kept, fits again on resize)
+                models = [m for m in models if self._model_size(m) >= 10 ** 18 or vf.model_fits(self._model_size(m), vram_mb, pc=True)[0]]
                 if vram_gb < 7:
-                    models = [m for m in models if m not in SMALL_CARD_OVERSIZE]
                     if SMALL_CARD_EXTRA not in models and self._have(SMALL_CARD_EXTRA):   # only when the site's store holds it
                         models.append(SMALL_CARD_EXTRA)
                 models.sort(key=self._model_size)   # smallest first: the node is useful as early as possible

@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import fleet_models as fm
 import fleet_platform as fp
+import fleet_vramfit as vf
 
 BLOCKED = ("/api/pull", "/api/push", "/api/create", "/api/delete", "/api/copy", "/api/blobs")
 VERSION = "node-2"
@@ -372,9 +373,13 @@ class Agent:
                 out["model_size_bytes"] = int(_mj.get("config", {}).get("size", 0)) + sum(int(x.get("size", 0)) for x in (_mj.get("layers") or []))
         except Exception:
             pass
-        if out["model_size_bytes"] is not None and out["model_size_bytes"] >= 5000000000:
-            out["inference"] = {"ok": False, "model": model, "error": "model_over_5gb_limit", "size_bytes": out["model_size_bytes"]}
-            return out
+        if out["model_size_bytes"] is not None:
+            _vram_mb = vf.largest_vram_mb(out.get("gpu"))
+            _ok, _why = vf.model_fits(out["model_size_bytes"], _vram_mb, pc=True)
+            if not _ok:   # same rule as the hub (fleet_vramfit), with this PC's own largest GPU
+                out["inference"] = {"ok": False, "model": model, "error": "model_over_vram_limit", "size_bytes": out["model_size_bytes"],
+                                    "vram_mb": _vram_mb, "limit_bytes": vf.max_model_bytes(_vram_mb, pc=True)[0], "reason": _why}
+                return out
         try:
             timeout_s = int(req.get("timeout_s") or 180)
         except (TypeError, ValueError):
@@ -510,6 +515,22 @@ class Agent:
         self.node_version = {"local": mine[:12], "site": str(v.get("node", ""))[:12], "enroll_at_start": base, "checked": time.time()}
         return bool(v.get("node")) and (mine != v.get("node") or (v.get("enroll") and v.get("enroll") != base))
 
+    def flag_update_when_idle(self, poll: float = 10.0) -> bool:
+        """Write update.flag (the supervisor then restarts the agent) only when no request is in flight AND no
+        customer is on the PC (busy_for_customer fails closed). Polls every `poll` s; logs the wait once."""
+        logged = False
+        while not self.stop.is_set():
+            with self.inflight_lock:
+                idle = not self.inflight
+            if idle and not self.busy_for_customer():
+                open(os.path.join(self.work, "update.flag"), "w").write("1")
+                return True
+            if idle and not logged:
+                log("update waiting: customer on PC")
+                logged = True
+            self.stop.wait(poll)
+        return False
+
     def version_loop(self):
         import random
         every = float(self.cfg.get("FLEET_VERSION_CHECK_S", "21600"))
@@ -519,13 +540,8 @@ class Agent:
             if self.check_version():
                 self.update_pending = True
                 log("node bundle changed on the site VM: refreshing when idle")
-                while not self.stop.is_set():
-                    with self.inflight_lock:
-                        idle = not self.inflight
-                    if idle:
-                        open(os.path.join(self.work, "update.flag"), "w").write("1")
-                        return
-                    self.stop.wait(10)
+                if self.flag_update_when_idle():
+                    return
             self.stop.wait(30 if first and not self.node_version.get("site") else every + random.uniform(0, jitter))
             first = False
 
