@@ -45,10 +45,13 @@ let h=flCardHTML({key:'vulcan-g1',name:'vulcan-g1',host,live:{...g1,inflight:[{.
 assert(h.includes('data-model="qwen3:14b"')&&h.includes('data-model="glm-4.7-flash:latest-ctx64k"'),h);
 h=flCardHTML({key:'vulcan-g1',name:'vulcan-g1',host,live:g1},epoch,null,new Map());
 assert.equal((h.match(/data-model="glm-4\.7-flash/g)||[]).length,1,h);
-// per-GPU truth on the machine pill: g0 user, g1 serving (never "USER ACTIVE" for the whole box)
+// per-GPU truth: the machine pill counts the whole box while it serves, each GPU section keeps its own state,
+// and the hover text names every GPU (never one GPU's state for the whole box)
 const vul={key:'vulcan',name:'vulcan',members:[{key:'vulcan-g0',name:'vulcan-g0',host:{name:'vulcan-g0',yielded:true,inflight:0,slots:2,gpus:[],loaded:[],perf:{}},live:live.hosts.find(x=>x.name==='vulcan-g0')},
   {key:'vulcan-g1',name:'vulcan-g1',host:{...host,inflight:1},live:g1}]};
-h=flCardHTML(vul,epoch,null,new Map());assert(h.includes('>g0 user · g1 serving<'),h);
+h=flCardHTML(vul,epoch,null,new Map());assert(h.includes('title="g0 user · g1 serving">Serving 1/4<')&&h.includes('>USER ACTIVE<')&&h.includes('>SERVING<'),h);
+const vulIdle={...vul,members:[vul.members[0],{...vul.members[1],host:{...host,inflight:0},live:{...g1,inflight:[],inflight_count:0}}]};
+h=flCardHTML(vulIdle,epoch,null,new Map());assert(h.includes('>g0 user · g1 ready<'),h);
 
 // (c) one source for waiting: a card never prints its own waiting count; queued requests are queue bricks
 const withQ=clone(live);withQ.queue.entries=[{position:1,request_id:'q1',model:'gemma3:1b',client:'hermes-root',priority:'normal',wait_s:4,queued_at:live.ts-4,targets:['sonic'],any_capable:false}];

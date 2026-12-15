@@ -262,7 +262,7 @@ assert(flCardHTML(hostCard,epoch,null,[]).includes('data-model="qwen3:8b"'));
 // in-flight: task bricks keyed by request id on the PC shelf; provenance only in the hover text; unmatched remainder as one grey brick
 const chip=(id,basis)=>({request_id:id,short_id:id,model:'qwen3:4b',state:'started',gpu_index:null,elapsed_s:7,outcome:'routed',rerouted_from:null,attribution_basis:basis});
 h=flPcCardHTML(pc({state:'in_use',inflight_count:3,inflight_source:'controller per-PC busy state',inflight_unmatched:2,inflight:[chip('h1','x-served-by header')]}),epoch);
-assert(h.includes('data-k="h1"')&&h.includes('bk fb bk-run')&&h.includes('PC match: x-served-by header')&&h.includes('+2 running')&&h.includes('data-k="ghost"'));noBad(h);
+assert(h.includes('data-k="h1"')&&h.includes('bk fb bk-run')&&h.includes('PC match: x-served-by header')&&h.includes('bk-pad')&&h.includes('×2')&&h.includes('data-k="pad"')&&!h.includes('+2 running'));noBad(h);
 assert(!h.includes('>PC: ')&&!h.includes('3 in flight'));
 h=flPcCardHTML(pc({inflight_count:0,inflight_source:'controller per-PC busy state',inflight_unmatched:0}),epoch);
 assert(!/in flight|No request|busy state/.test(h.replace(/title="[^"]*"/g,'')),h);
@@ -274,7 +274,7 @@ h=flPcCardHTML(pc({state:'user_active'}),epoch);assert(h.includes('fl-shelf dim'
 const row=(n,chips,online)=>({name:'medianet-vm',online:online!==false,pcs_total:11,pcs_online:10,pcs_reported:11,inflight_count:n,last_route:null,inflight:chips});
 h=flPcHeadHTML([pc({})],[row(2,[{request_id:'v1',model:'gemma3:4b',elapsed_s:8},{request_id:'v2',model:'qwen3:1.7b',elapsed_s:3}])],epoch);
 assert(h.startsWith('<h4>Medianet PCs')&&h.includes('data-slot="s:medianet-vm"')&&(h.match(/class="bk fb /g)||[]).length===2&&!h.includes('Device not reported'));
-assert(!flPcHeadHTML([pc({})],[row(0,[])],epoch).includes('fl-pcnote'));
+assert(flPcHeadHTML([pc({})],[row(0,[])],epoch).includes('fl-pcnote'));   // the site row never pops out
 // requests with no logged end: grey bricks, details on hover
 h=flUnrepHTML([],[{request_id:'o',model:'m6',last_state:'started',site:'medianet-vm',device_reported:false,device:'medianet-vm',age_s:900}],epoch);
 assert(h.includes('via the medianet-vm controller')&&!h.includes(' on medianet-vm')&&h.includes('outcome not reported')&&h.includes('bk-gone'));

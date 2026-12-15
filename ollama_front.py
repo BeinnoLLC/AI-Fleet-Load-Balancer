@@ -3304,6 +3304,17 @@ def _build_app() -> FastAPI:
                             fallback_from=getattr(request.state, 'route_previous_device', None))
                 if phase == 'error':
                     request.state.route_previous_device = route_device
+        def on_site_pick(pc):
+            """The site controller named the PC it picked (tunnel "pick" frame), before that PC answered:
+            the running route row names the PC now, so the Live tab shows the request on that PC at once."""
+            nonlocal route_pc
+            pc = re.sub(r'[^A-Za-z0-9._-]', '', str(pc or ''))[:64]
+            if (not pc or route_done or route_start is None or pc == route_pc
+                    or pc == str(route_device).split(':', 1)[-1]):
+                return
+            route_pc = pc
+            emit_route('started', keep_start=True)
+        pick_ext = {"fleet_on_pick": on_site_pick}   # read only by the tunnel transport (fleet_tunnel.PICK_EXTENSION)
         upstream_path = _native_path(v1_native) if v1_native is not None else path
         url = f"{target}{upstream_path}"
         # Per-request timeout belongs on build_request(): httpx >=0.20 stores
@@ -3313,6 +3324,7 @@ def _build_app() -> FastAPI:
             request.method, url, headers=headers, content=body,
             params=dict(request.query_params),
             timeout=httpx.Timeout(_read_limit(), connect=5.0),
+            extensions=pick_ext,
         )
         if routed and gpu is not None:
             # ---- admission control ------------------------------------------
@@ -3447,6 +3459,7 @@ def _build_app() -> FastAPI:
                         request.method, url, headers=headers, content=body,
                         params=dict(request.query_params),
                         timeout=httpx.Timeout(_read_limit(), connect=5.0),
+                        extensions=pick_ext,
                     )
                 except BaseException:
                     gpu.end_request(granted_url, slot_token)
@@ -3539,7 +3552,7 @@ def _build_app() -> FastAPI:
                 gpu.note_upstream_fail(queue_target)
             if routed and (route_cfg.get('tunnel') or str(route_device).startswith('controller:')):
                 served = re.sub(r'[^A-Za-z0-9._-]', '', resp.headers.get('x-served-by') or resp.headers.get('x-fleet-pc') or '')[:64]
-                if served and served != str(route_device).split(':', 1)[-1]:
+                if served and served != str(route_device).split(':', 1)[-1] and served != route_pc:
                     route_pc = served  # the controller named the PC that serves this request
                     if not route_done:
                         emit_route('started', keep_start=True)  # same request, same start: the running row now names its PC

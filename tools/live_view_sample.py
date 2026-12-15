@@ -159,6 +159,7 @@ def pc_routes(at, now):
             at(finished, "route", model=model, why=json.dumps({**base, "state": st, "started_at": started, "finished_at": finished,
                                                               "latency_ms": round((finished - started) * 1000)}))
     life("pcrun-0003", "qwen3:4b", ctrl, "medianet3", now - 20, now - 18)                   # x-served-by header named medianet3
+    life("pcrun-0001", "qwen3:1.7b", ctrl, "medianet1", now - 7, now - 6)                   # the site's pick notice named medianet1 at once
     life("pcrun-0007", "llama3.2:3b", ctrl, None, now - 12, now - 11)                       # no PC named; medianet7 is the only other busy PC
     life("pcrun-lab01", "gemma3:4b", lab, None, now - 9, now - 8)                           # two requests, two busy PCs: not guessed
     life("pcrun-lab02", "qwen3:1.7b", lab, None, now - 5, now - 4)
@@ -175,8 +176,8 @@ def _ps(*names):
 def sample_pcs(now):
     """Eleven PCs shaped like the controller's node rows; device_tests.inventory turns them into the real device rows."""
     rtx, gtx = "NVIDIA GeForce RTX 3070", "NVIDIA GeForce GTX 1650"
-    serving = {3: "qwen3:4b", 7: "llama3.2:3b"}              # the PCs that hold the model they are serving
-    idle = {1: "qwen3:1.7b", 4: "gemma3:1b", 8: "phi4-mini"}
+    serving = {1: "qwen3:1.7b", 3: "qwen3:4b", 7: "llama3.2:3b"}              # the PCs that hold the model they are serving
+    idle = {4: "gemma3:1b", 8: "phi4-mini"}
     rows = []
     for n in range(1, 12):
         online = n != 11
@@ -243,7 +244,10 @@ def sample_payloads(db_path):
         inflight = {u: [mono - (now - r["start"]) for r in running[k]] for k, u in enumerate(urls)}
     view = {"hosts": [{"name": h[0], "url": "http://sample-%d:11434" % k, "state": "up", "inflight": len(running[k]),
                        "slots": h[1], "queued": sum(1 for w in waiters if w.url.endswith("sample-%d:11434" % k)), "route": True}
-                      for k, h in enumerate(HOSTS)]}
+                      for k, h in enumerate(HOSTS)]
+            # the two site controllers as the front books them: their requests and slot limits count in the fleet totals
+            + [{"name": SITE, "url": "http://%s.tunnel.fleet:11434" % SITE, "state": "up", "inflight": 3, "slots": 11, "queued": 0, "route": True},
+               {"name": LAB, "url": "http://%s.tunnel.fleet:11434" % LAB, "state": "up", "inflight": 2, "slots": 2, "queued": 0, "route": True}]}
     devices = device_tests.inventory([], {"sites": [{"name": SITE, "online": True, "tunnel": True, "pcs": sample_pcs(now)},
                                                     {"name": LAB, "online": True, "tunnel": True, "pcs": sample_lab_pcs(now)}]}, {})
     collected = fleet_live_view.collect(G(), Q(), view, name_of, devices)

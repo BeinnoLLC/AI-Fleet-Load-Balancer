@@ -613,8 +613,11 @@ class Site:
                 best = (key, n)
         return best[1] if best else None
 
-    def handle(self, method: str, path: str, headers: dict, body: bytes):
-        """Tunnel/router entry: -> (status, headers, iterator)."""
+    def handle(self, method: str, path: str, headers: dict, body: bytes, notify=None):
+        """Tunnel/router entry: -> (status, headers, iterator).
+
+        notify, when given, is called with {"pc": name} the moment a PC is picked, before that PC has answered:
+        the hub then shows the running request on that PC at once instead of only when the reply head arrives."""
         pth = path.split("?")[0]
         if method == "POST" and pth == "/gpu/test":
             return self.diagnostic(json.loads(body or b"{}"))
@@ -652,6 +655,11 @@ class Site:
             tok = self.fst._read()["nodes"][n]["token"]
             with self.lock:
                 p["inflight"] += 1
+            if notify is not None:
+                try:
+                    notify({"pc": _safe_pc(n)})
+                except Exception:      # a lost notice only delays the hub's picture; the request goes on
+                    log.debug("pick notice for %s not sent", n)
             owner = _SiteResponse(self, n, p)
             try:
                 conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=_request_max_s())
