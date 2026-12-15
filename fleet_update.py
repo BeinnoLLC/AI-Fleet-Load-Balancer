@@ -8,6 +8,15 @@ Layout on a controller/node:
 A release is accepted only if: the manifest's Ed25519 signature verifies against the root key
 pinned at join time, the downloaded bundle's size and sha256 match the signed manifest, and the
 zip contains no path escaping the release directory.
+
+Where the release comes from (site.env FLEET_UPDATE_SOURCE, comma list tried in order, default "hub"):
+  hub     GET <hub>/fleet/release/latest?channel=<ch> (join token; the VM reaches the hub through Cloudflare)
+  github  the public GitHub releases of FLEET_GITHUB_REPO (default BeinnoLLC/AI-Fleet-Load-Balancer): tag
+          fleet-<channel>-<version>, assets <channel>-<version>.zip + <channel>-<version>.manifest.json
+          (uploaded by fleet_github_release.py). GitHub is only a transport: the manifest must verify against the
+          same pinned root key, the tag must match the signed version, the bundle must match the signed sha256/size.
+          Drafts and pre-releases are skipped, so marking a release pre-release withdraws it.
+Checks run from openjev-fleet-update.timer every 6 h (user rule 2026-12-14: never more often).
 """
 from __future__ import annotations
 
@@ -42,6 +51,104 @@ CHANNELS = {
 }
 HOME_PREFIX = "home-"
 KEEP_RELEASES = 3
+GITHUB_API = "https://api.github.com"
+DEFAULT_GITHUB_REPO = "BeinnoLLC/AI-Fleet-Load-Balancer"
+UPDATE_SOURCES = ("hub", "github")
+
+
+def github_tag(channel: str, version: str) -> str:
+    return f"fleet-{channel}-{version}"
+
+
+def github_asset_names(channel: str, version: str) -> tuple[str, str]:
+    """(bundle zip, signed manifest) asset names of one GitHub release."""
+    return f"{channel}-{version}.zip", f"{channel}-{version}.manifest.json"
+
+
+def update_sources(cfg: dict) -> list:
+    """FLEET_UPDATE_SOURCE as an ordered list of known sources; unknown names are ignored, empty -> ['hub']."""
+    raw = str(cfg.get("FLEET_UPDATE_SOURCE") or "hub")
+    out = []
+    for s in (x.strip().lower() for x in raw.split(",")):
+        if s in UPDATE_SOURCES and s not in out:
+            out.append(s)
+    return out or ["hub"]
+
+
+class GithubReleases:
+    """Find a channel's newest signed release among a public repo's GitHub releases. No token and no CF Access
+    headers are ever sent to GitHub (cfg is not passed to the HTTP helpers). One API call per check."""
+
+    def __init__(self, repo: str | None = None, api: str = GITHUB_API, http_json=None, http_download=None):
+        self.repo = (repo or DEFAULT_GITHUB_REPO).strip().strip("/")
+        if not self.repo or self.repo.count("/") != 1:
+            raise ValueError(f"bad GitHub repo {self.repo!r} (want owner/name)")
+        self.api = api.rstrip("/")
+        self._json = http_json or fc.http_json
+        self._download = http_download or fc.http_download
+
+    def releases(self) -> list:
+        code, data = self._json("GET", f"{self.api}/repos/{self.repo}/releases?per_page=100", timeout=30)
+        if code != 200 or not isinstance(data, list):
+            raise RuntimeError(f"GitHub returned {code} for {self.repo} releases")
+        return data
+
+    @staticmethod
+    def _assets(rel: dict) -> dict:
+        return {a.get("name"): a.get("browser_download_url") for a in rel.get("assets") or [] if isinstance(a, dict)}
+
+    def candidates(self, channel: str, version: str | None = None) -> list:
+        """[(version, release)] newest first by the version's build stamp; the signed manifest decides later."""
+        prefix = f"fleet-{channel}-"
+        out = []
+        for rel in self.releases():
+            tag = str(rel.get("tag_name") or "")
+            if not tag.startswith(prefix) or rel.get("draft") or rel.get("prerelease"):
+                continue
+            v = tag[len(prefix):]
+            if version and v != version:
+                continue
+            out.append((v, rel))
+        return sorted(out, key=lambda vr: vr[0].rsplit("-", 1)[-1], reverse=True)
+
+    def latest(self, channel: str, pubkey: str, version: str | None = None, workdir: str | None = None) -> tuple[dict, str]:
+        """-> (verified manifest, bundle download URL). Raises RuntimeError when nothing valid is published."""
+        errors = []
+        for v, rel in self.candidates(channel, version)[:5]:
+            zname, mname = github_asset_names(channel, v)
+            assets = self._assets(rel)
+            if not assets.get(zname) or not assets.get(mname):
+                errors.append(f"{v}: assets missing")
+                continue
+            m = self._fetch_manifest(assets[mname], workdir)
+            if m is None:
+                errors.append(f"{v}: manifest unreadable")
+                continue
+            if not verify_manifest(m, pubkey, channel) or m.get("version") != v:
+                errors.append(f"{v}: manifest signature INVALID or version mismatch - refusing")
+                continue
+            return m, assets[zname]
+        raise RuntimeError("no valid GitHub release for " + channel + (f" {version}" if version else "") + (": " + "; ".join(errors) if errors else ""))
+
+    def _fetch_manifest(self, url: str, workdir: str | None):
+        """Release assets redirect to a CDN with a binary content type: download to a file, cap 64 KiB, parse."""
+        import tempfile
+        fd, path = tempfile.mkstemp(prefix="manifest-", suffix=".json", dir=workdir)
+        os.close(fd)
+        try:
+            _, size = self._download(url, path, None)
+            if size > 65536:
+                return None
+            with open(path, encoding="utf-8") as fh:
+                m = json.load(fh)
+            return m if isinstance(m, dict) else None
+        except Exception:
+            return None
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
 
 
 def base_version(src_dir: str) -> str:
@@ -275,19 +382,31 @@ def update(cfg: dict, force: bool = False, version: str | None = None, restart=d
 def _update(cfg: dict, force: bool = False, version: str | None = None, restart=default_restart, health=default_health,
             dry_run: bool = False) -> dict:
     """One update pass. Returns {'result': 'up-to-date'|'updated'|'rolled_back'|'error'|'available', ...}."""
+    sources = update_sources(cfg)
     node = fc.load_node()
-    if not node.get("token"):
-        node = fc.ensure_joined(cfg)
-    hub, tok, pub = fc.hub_url(cfg, node), node["token"], cfg.get("FLEET_ROOT_PUBKEY") or node.get("root_pubkey", "")
+    if not node.get("token") and ("hub" in sources or not (cfg.get("FLEET_ROOT_PUBKEY") or node.get("root_pubkey"))):
+        if sources == ["hub"]:
+            node = fc.ensure_joined(cfg)        # unchanged hub-only behaviour: a join failure is raised
+        else:
+            try:
+                node = fc.ensure_joined(cfg)
+            except Exception as e:              # GitHub can still serve when the hub join fails
+                fc.log(f"hub join skipped: {e}")
+    pub = cfg.get("FLEET_ROOT_PUBKEY") or node.get("root_pubkey", "")
     if not pub:
         return {"result": "error", "error": "no pinned root public key"}
     channel = fc.current_release().get("channel") or cfg.get("FLEET_CHANNEL", "site-controller")
-    path = f"/fleet/release/{channel}/{version}" if version else f"/fleet/release/latest?channel={channel}"
-    code, m = fc.http_json("GET", hub + path, token=tok, cfg=cfg)
-    if code != 200:
-        return {"result": "error", "error": f"hub returned {code} for {path}"}
-    if not verify_manifest(m, pub, channel):
-        return {"result": "error", "error": "manifest signature INVALID - refusing"}
+    found, errors = None, []
+    for src in sources:
+        r = _find_release(src, cfg, node, channel, pub, version)
+        if "error" in r:
+            errors.append(f"{src}: {r['error']}")
+            continue
+        found = r
+        break
+    if not found:
+        return {"result": "error", "error": "; ".join(errors)}
+    m, bundle_url, dl_token, dl_cfg, source = found["manifest"], found["url"], found["token"], found["cfg"], found["source"]
     st = fc.load_state()
     cur = fc.current_release()
     if m["version"] in st.get("bad_versions", []) and not force:
@@ -295,13 +414,13 @@ def _update(cfg: dict, force: bool = False, version: str | None = None, restart=
     if not force and not version and int(m["build"]) <= int(cur.get("build") or 0):
         return {"result": "up-to-date", "version": cur.get("version")}
     if dry_run:
-        return {"result": "available", "version": m["version"], "current": cur.get("version")}
+        return {"result": "available", "version": m["version"], "current": cur.get("version"), "source": source}
     rel, curlink, prevlink = _paths()
     stage = os.path.join(fp.DATA_DIR, "staging")
     os.makedirs(stage, exist_ok=True)
     zpath = os.path.join(stage, f"{m['version']}.zip")
     try:
-        sha, size = fc.http_download(f"{hub}/fleet/release/{channel}/{m['version']}/bundle", zpath, tok, cfg=cfg)
+        sha, size = fc.http_download(bundle_url, zpath, dl_token, cfg=dl_cfg)
         if sha != m["sha256"] or size != int(m["size"]):
             return {"result": "error", "error": f"bundle checksum mismatch (got {sha[:12]} size {size})"}
         newdir = install_bundle(zpath, m)
@@ -322,11 +441,11 @@ def _update(cfg: dict, force: bool = False, version: str | None = None, restart=
     restart()
     if health(t0):
         st = fc.load_state()
-        st["last_update"] = {"ts": time.time(), "result": "updated", "from": old, "to": m["version"]}
+        st["last_update"] = {"ts": time.time(), "result": "updated", "from": old, "to": m["version"], "source": source}
         fc.save_state(st)
         prune()
-        fc.log(f"updated {old} -> {m['version']}")
-        return {"result": "updated", "from": old, "to": m["version"]}
+        fc.log(f"updated {old} -> {m['version']} (from {source})")
+        return {"result": "updated", "from": old, "to": m["version"], "source": source}
     # failed: restore the old release, remember the bad version so we don't loop on it
     if old:
         swap_link(curlink, os.path.join("releases", old))
@@ -339,6 +458,32 @@ def _update(cfg: dict, force: bool = False, version: str | None = None, restart=
     fc.save_state(st)
     fc.log(f"health check failed after {m['version']}; rolled back to {old}")
     return {"result": "rolled_back", "bad": m["version"], "restored": old}
+
+
+def _find_release(source: str, cfg: dict, node: dict, channel: str, pub: str, version: str | None) -> dict:
+    """-> {manifest, url, token, cfg, source} with a manifest already verified against `pub`, or {error}."""
+    if source == "github":
+        try:
+            gh = GithubReleases(cfg.get("FLEET_GITHUB_REPO") or DEFAULT_GITHUB_REPO, api=cfg.get("FLEET_GITHUB_API") or GITHUB_API)
+            os.makedirs(fp.DATA_DIR, exist_ok=True)
+            m, url = gh.latest(channel, pub, version, workdir=fp.DATA_DIR)
+        except Exception as e:
+            return {"error": str(e)[:300]}
+        # no join token and no CF Access headers to GitHub's CDN
+        return {"manifest": m, "url": url, "token": None, "cfg": None, "source": "github"}
+    if not node.get("token"):
+        return {"error": "not joined to the hub"}
+    hub, tok = fc.hub_url(cfg, node), node["token"]
+    path = f"/fleet/release/{channel}/{version}" if version else f"/fleet/release/latest?channel={channel}"
+    try:
+        code, m = fc.http_json("GET", hub + path, token=tok, cfg=cfg)
+    except Exception as e:
+        return {"error": f"hub unreachable: {e}"[:300]}
+    if code != 200:
+        return {"error": f"hub returned {code} for {path}"}
+    if not verify_manifest(m, pub, channel):
+        return {"error": "manifest signature INVALID - refusing"}
+    return {"manifest": m, "url": f"{hub}/fleet/release/{channel}/{m['version']}/bundle", "token": tok, "cfg": cfg, "source": "hub"}
 
 
 def main() -> int:

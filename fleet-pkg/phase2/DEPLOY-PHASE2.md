@@ -38,6 +38,12 @@ Cloudflare: hostname `nodes.medianetcafe.com` -> `http://192.168.1.211:8098`, be
 ## Update status
 `/fleet/sites` shows per site `last_update` (updated / rolled_back, from, to, ts), `last_check` (last update attempt, incl. up-to-date and errors), `previous` and `bad_versions`.
 
+## Updates from GitHub (FLEET_UPDATE_SOURCE, 2026-12-15)
+- `/etc/openjev/site.env` `FLEET_UPDATE_SOURCE=hub` (default), `github`, or `github,hub` (tried in order). `FLEET_GITHUB_REPO` defaults to `BeinnoLLC/AI-Fleet-Load-Balancer` (public: no token).
+- With `github` the VM's 6 h timer reads `api.github.com/repos/<repo>/releases`, takes the newest non-draft, non-pre-release tag `fleet-<channel>-<version>`, downloads `<channel>-<version>.manifest.json`, verifies it against the root key pinned at join (and that the tag matches the signed version), then downloads `<channel>-<version>.zip` and checks the signed sha256/size. Install, health check, rollback and bad-version memory are the same as for hub releases. No join token or Cloudflare Access header is sent to GitHub.
+- Publish side (raider): `fleet_github_release.py --channel site-controller [--version V]` copies a signed hub release to a GitHub release (`--latest=false`, `--target <commit>`, so the commit must be on GitHub). `fleet_autopublish.py --github-channels site-controller` does it after each publish; a GitHub failure never undoes the hub publish, and a held channel (left out of `--channels`) is never uploaded.
+- Withdraw a release on GitHub: mark it pre-release (or delete it). Switch the VM remotely: `fleetctl hub site-cmd medianet-vm set-env FLEET_UPDATE_SOURCE=github,hub` (needs a VM release that already contains this code).
+
 ## Running it now without a reboot
 - Agent alive on the PC: Update / Re-run now = signed job over our channel (no Gizmo).
 - Agent not there (fresh boot, wiped): the Gizmo task runs at that PC's next startup or customer login (a cafe has logins all day). For immediate effect: Gizmo Manager > Tasks > select PCs > Execute `openjev-node-enroll`. No "execute now on host" endpoint was found in what I could verify; `GET /v1/gizmo/exec-candidates` lists any the real spec has.
