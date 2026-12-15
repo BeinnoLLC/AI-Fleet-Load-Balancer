@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import device_tests
 import fleet_live_view
 from dashboard_api import route_event
-from dashboard_page import DASHBOARD_HTML
+from dashboard_page import DASHBOARD_HTML, PAGE_BUILD
 from event_log import EventLog
 
 HOSTS = [  # name, device url, slots, GPU, loaded models, tok/s median
@@ -140,6 +140,7 @@ def write_db(path, reqs, events, now):
         at(now - 900 + i, "route", model="llama3.2:3b", why=json.dumps({"request_id": "old-" + "ab" * 14, "model": "llama3.2:3b", "state": st, "device": None,
                                                                       "queued_at": now - 900, "started_at": now - 898 if st == "started" else None}))
     pc_routes(at, now)
+    cycle_routes(at, now)
     log.close()
 
 
@@ -168,6 +169,51 @@ def pc_routes(at, now):
         life(f"pcdone-{i:02d}", model, ctrl, f"medianet{n}", now - dt - 12, now - dt - 10, now - dt, error=(n == 8))
 
 
+# Requests that come and go, so cafe PCs move between the idle tiles and the Working zone like any other machine:
+#   (site, PC, model, period s, offset s, named after s, busy after s). "named after" None = the site never names the PC
+#   (an old site build); "busy after" = when the site starts reporting that PC busy.
+CYCLES = [(SITE, "medianet4", "gemma3:1b", 34, 0, 0.0, 0.0),        # named at once: queue -> medianet4
+          (SITE, "medianet6", "qwen3:8b", 46, 11, 0.0, 0.0),
+          (SITE, "medianet8", "phi4-mini", 52, 23, 0.0, 0.0),
+          (LAB, "medianet-lab3", "llama3.2:3b", 40, 5, 5.0, 5.0),   # accepted by the site, PC named 5 s later: waits in the top queue
+          (LAB, "medianet-lab4", "qwen3:4b", 44, 17, None, 4.0),    # never named; lab4 is the only PC busy with that model
+          (LAB, "medianet-lab5", "mistral:7b", 58, 29, None, 3.0),  # never named, two PCs busy with the same model: stays in the queue
+          (LAB, "medianet-lab6", "mistral:7b", 58, 29, None, 3.0)]
+CYCLE_RUN_S = 15.0
+
+
+def cycles(now):
+    """The current or last turn of every cycle: (site, pc, model, request id, queued at, named after, busy after, finished at or None)."""
+    out = []
+    for site, pc, model, period, offset, named, busy in CYCLES:
+        turn = int((now - offset) // period)
+        t0 = turn * period + offset
+        end = t0 + 1 + CYCLE_RUN_S
+        out.append({"site": site, "pc": pc, "model": model, "id": "pccyc-%s-%d" % (pc[8:].strip("-"), turn % 100000), "t0": t0,
+                    "named": named, "busy": busy, "end": end if now >= end else None, "running": now < end})
+    return out
+
+
+def cycle_routes(at, now):
+    for c in cycles(now):
+        base = {"request_id": c["id"], "model": c["model"], "device": "controller:" + c["site"], "gpu_index": None, "queued_at": c["t0"]}
+        named = lambda t: {**base, "pc": c["pc"]} if c["named"] is not None and t - c["t0"] >= c["named"] else base
+        for dt, st in ((0, "queued"), (.2, "routed"), (1, "started")):
+            if now >= c["t0"] + dt:
+                at(c["t0"] + dt, "route", model=c["model"], why=json.dumps({**named(c["t0"] + dt), "state": st,
+                                                                            **({"started_at": c["t0"] + 1} if st == "started" else {})}))
+        if c["named"] and c["running"] and now >= c["t0"] + c["named"] and now >= c["t0"] + 1:   # the site's pick notice, later
+            at(c["t0"] + c["named"], "route", model=c["model"], why=json.dumps({**named(now), "state": "started", "started_at": c["t0"] + 1}))
+        if c["end"]:
+            at(c["end"], "route", model=c["model"], why=json.dumps({**named(c["end"]), "state": "finished", "started_at": c["t0"] + 1,
+                                                                    "finished_at": c["end"], "latency_ms": round(CYCLE_RUN_S * 1000)}))
+
+
+def cycle_busy(now):
+    """PC name -> model for every cycle PC its site reports busy right now."""
+    return {c["pc"]: c["model"] for c in cycles(now) if c["running"] and now - c["t0"] >= max(1.0, c["busy"])}
+
+
 def _ps(*names):
     """What the controller forwards from a PC's Ollama /api/ps."""
     return [{"name": m, "size_vram": 1_800_000_000 + 100_000_000 * i, "expires_at": "2026-12-14T07:00:00Z"} for i, m in enumerate(names)]
@@ -177,6 +223,7 @@ def sample_pcs(now):
     """Eleven PCs shaped like the controller's node rows; device_tests.inventory turns them into the real device rows."""
     rtx, gtx = "NVIDIA GeForce RTX 3070", "NVIDIA GeForce GTX 1650"
     serving = {1: "qwen3:1.7b", 3: "qwen3:4b", 7: "llama3.2:3b"}              # the PCs that hold the model they are serving
+    serving.update({int(pc[8:]): m for pc, m in cycle_busy(now).items() if pc[8:].isdigit()})
     idle = {4: "gemma3:1b", 8: "phi4-mini"}
     rows = []
     for n in range(1, 12):
@@ -203,14 +250,23 @@ def sample_pcs(now):
 
 
 def sample_lab_pcs(now):
-    """A second controller with two busy PCs and two requests through it: nothing can be attributed, so it stays on the site row."""
+    """A second controller that never names the PC (an old site build): the page places a request only on the one PC the site
+    reports busy with its model; otherwise the brick stays in the top queue until it ends."""
+    busy = cycle_busy(now)
     return [{"name": f"medianet-lab{i}", "node_id": f"medianet-lab{i}", "online": True, "inflight": 1, "user_active": False, "ollama_ok": True,
              "heartbeat_at": now - 2, "model_inventory_source": "own_ollama", "model_inventory_status": "verified",
              "model_inventory_at": now - 4, "model_inventory_age_s": 4.0, "pc_models_source": "own_ollama",
              "model_inventory": [{"name": m, "digest": "sample", "size": 1} for m in PC_MODELS[:14]],
              "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 3070", "memory_total_mb": 8192, "memory_used_mb": 3000 + 400 * i,
                        "utilization_pct": 40 + 10 * i, "temperature_c": 58 + i}],
-             "loaded": _ps(m), "loaded_at": now - 4} for i, m in ((1, "gemma3:4b"), (2, "qwen3:1.7b"))]
+             "loaded": _ps(m), "loaded_at": now - 4} for i, m in ((1, "gemma3:4b"), (2, "qwen3:1.7b"))] + [
+            {"name": c[1], "node_id": c[1], "online": True, "inflight": 1 if c[1] in busy else 0, "user_active": False, "ollama_ok": True,
+             "heartbeat_at": now - 2, "model_inventory_source": "own_ollama", "model_inventory_status": "verified",
+             "model_inventory_at": now - 4, "model_inventory_age_s": 4.0, "pc_models_source": "own_ollama",
+             "model_inventory": [{"name": m, "digest": "sample", "size": 1} for m in PC_MODELS[:14]],
+             "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 3060", "memory_total_mb": 8192, "memory_used_mb": 5200 if c[1] in busy else 1400,
+                       "utilization_pct": 70 if c[1] in busy else 2, "temperature_c": 63 if c[1] in busy else 41}],
+             "loaded": _ps(c[2]), "loaded_at": now - 4} for c in CYCLES if c[0] == LAB]
 
 
 def sample_payloads(db_path):
@@ -246,13 +302,15 @@ def sample_payloads(db_path):
                        "slots": h[1], "queued": sum(1 for w in waiters if w.url.endswith("sample-%d:11434" % k)), "route": True}
                       for k, h in enumerate(HOSTS)]
             # the two site controllers as the front books them: their requests and slot limits count in the fleet totals
-            + [{"name": SITE, "url": "http://%s.tunnel.fleet:11434" % SITE, "state": "up", "inflight": 3, "slots": 11, "queued": 0, "route": True},
-               {"name": LAB, "url": "http://%s.tunnel.fleet:11434" % LAB, "state": "up", "inflight": 2, "slots": 2, "queued": 0, "route": True}]}
+            + [{"name": SITE, "url": "http://%s.tunnel.fleet:11434" % SITE, "state": "up", "inflight": 3 + sum(1 for c in cycles(now) if c["running"] and c["site"] == SITE), "slots": 11, "queued": 0, "route": True},
+               {"name": LAB, "url": "http://%s.tunnel.fleet:11434" % LAB, "state": "up",
+                "inflight": 2 + sum(1 for c in cycles(now) if c["running"] and c["site"] == LAB), "slots": 6, "queued": 0, "route": True}]}
     devices = device_tests.inventory([], {"sites": [{"name": SITE, "online": True, "tunnel": True, "pcs": sample_pcs(now)},
                                                     {"name": LAB, "online": True, "tunnel": True, "pcs": sample_lab_pcs(now)}]}, {})
     collected = fleet_live_view.collect(G(), Q(), view, name_of, devices)
     live = fleet_live_view.build(db_path, collected, name_of, limit=100, now=now)
     live["sample"] = True
+    live["page_build"] = PAGE_BUILD
     ov_hosts = []
     for k, (name, slots, gpus, tok) in enumerate(HOSTS):
         warm = sorted({r["model"] for r in running[k]}) or ([MODELS[0]] if gpus else [])
@@ -262,7 +320,7 @@ def sample_payloads(db_path):
                                    "utilization_pct": min(100, 12 + 24 * len(running[k])), "temperature_c": g[2] + 4 * len(running[k])} for g in gpus],
                          "loaded": [{"name": m, "size_gb": 8.1} for m in warm] if gpus else None,
                          "perf": {"tok_s_p50": tok}, "queue": {"depth": 0}})
-    overview = {"ts": now, "sample": True, "status": "ok", "hosts": ov_hosts, "queue": {"depth": len(waiters)}, "stats": {}}
+    overview = {"ts": now, "sample": True, "status": "ok", "page_build": PAGE_BUILD, "hosts": ov_hosts, "queue": {"depth": len(waiters)}, "stats": {}}
     return overview, devices, live
 
 
