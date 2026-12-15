@@ -270,11 +270,6 @@ assert(!/in flight|No request|busy state/.test(h.replace(/title="[^"]*"/g,'')),h
 h=flPcCardHTML(pc({state:'in_use',inflight_count:1,loaded_models:[],inflight:[chip('r2',null)]}),epoch);assert(h.includes('data-model="qwen3:4b"'));
 // customer-active PC: dimmed shelf with a lock brick, no text
 h=flPcCardHTML(pc({state:'user_active'}),epoch);assert(h.includes('fl-shelf dim')&&h.includes('bk-lock'));
-// the site row: a shelf for requests whose PC is not named yet; nothing when there are none
-const row=(n,chips,online)=>({name:'medianet-vm',online:online!==false,pcs_total:11,pcs_online:10,pcs_reported:11,inflight_count:n,last_route:null,inflight:chips});
-h=flPcHeadHTML([pc({})],[row(2,[{request_id:'v1',model:'gemma3:4b',elapsed_s:8},{request_id:'v2',model:'qwen3:1.7b',elapsed_s:3}])],epoch);
-assert(h.startsWith('<h4>Medianet PCs')&&h.includes('data-slot="s:medianet-vm"')&&(h.match(/class="bk fb /g)||[]).length===2&&!h.includes('Device not reported'));
-assert(flPcHeadHTML([pc({})],[row(0,[])],epoch).includes('fl-pcnote'));   // the site row never pops out
 // requests with no logged end: grey bricks, details on hover
 h=flUnrepHTML([],[{request_id:'o',model:'m6',last_state:'started',site:'medianet-vm',device_reported:false,device:'medianet-vm',age_s:900}],epoch);
 assert(h.includes('via the medianet-vm controller')&&!h.includes(' on medianet-vm')&&h.includes('outcome not reported')&&h.includes('bk-gone'));
@@ -298,7 +293,8 @@ def test_page_pc_cards_show_loaded_now_attribution_and_the_site_row():
 def test_page_never_routes_a_site_request_to_the_generic_box():
     script = _script()
     render = script[script.index("function flRender()"):script.index("function flTick()")]
-    assert "flPcHeadHTML(pcs,sites,epoch)" in render and "flUnrepHTML([],nr,epoch)" in render
+    assert "flPcHeadHTML" not in script and "flUnrepHTML([],nr,epoch)" in render
+    assert "run(guess.get(k)||'q',x)" in script          # a site request without a PC waits in the top queue, never in a generic box
     assert "data-slot=\"'+esc(slot)+'\"" in script and "whose PC was not reported" not in script
 
 
@@ -323,8 +319,8 @@ def test_sample_tool_shows_every_attribution_path_and_loaded_state(tmp_path):
     assert pcs["medianet2"]["loaded_models"] == []
     assert pcs["medianet3"]["gpus"][0]["temperature_c"] is None and pcs["medianet8"]["gpus"][0]["utilization_pct"] is None
     lab = next(s for s in live["sites"] if s["name"] == "medianet-lab")
-    assert sorted(c["request_id"] for c in lab["inflight"]) == ["pcrun-lab01", "pcrun-lab02"]
-    assert all(p["inflight"] == [] and p["inflight_unmatched"] == 1 for p in live["pcs"] if p["site"] == "medianet-lab")
+    assert sorted(c["request_id"] for c in lab["inflight"] if c["request_id"].startswith("pcrun-")) == ["pcrun-lab01", "pcrun-lab02"]
+    assert all(p["inflight"] == [] and p["inflight_unmatched"] == 1 for p in live["pcs"] if p["name"] in ("medianet-lab1", "medianet-lab2"))
     assert next(s for s in live["sites"] if s["name"] == SITE)["inflight"] == []
     assert [u["request_id"] for u in live["unattributed_inflight"]] == ["b50e642e38c24697ac2b6b650c94fc00"]
     assert live["sample"] is True

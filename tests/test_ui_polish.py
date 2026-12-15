@@ -355,23 +355,21 @@ assert(h.includes('bk-pad')&&h.includes('<span class="bk-n">running</span>'),h);
 assert.equal(flPadModel(pc({loaded_models:['gemma3:1b']}),{...site,inflight:[]}),'gemma3:1b');
 assert.equal(flPadBrick(0,'x'),'');assert(flPadBrick(3,null).includes('running ×3'));
 
-// the site row is always rendered with its shelf (a brick can fly to it and on to the PC; it never pops in or out)
-h=flPcHeadHTML([pc({})],[site],epoch);
-assert(h.includes('fl-pcnote')&&h.includes('data-slot="s:medianet-vm"')&&h.includes('1 / 11'),h);
-h=flPcHeadHTML([pc({})],[waiting],epoch);
-assert(h.includes('data-k="w1"')&&h.includes('data-k="w2"'),h);
-
-// the brick engine: a request first seen on the site row moves to the PC shelf when the feed names it (same key =
-// the same DOM node, so it flies there), and it never goes back
+// there is no site row: one queue for the whole fleet. A request its site accepted without naming the PC waits in the
+// top queue as a "routing" brick and moves to the PC shelf when the feed names it (same key = the same DOM node, so it
+// flies there), and it never goes back
+assert.equal(typeof flPcHeadHTML,'undefined');
 /*QUEUE*/
 /*BOXES*/
 const feedAt=(where)=>({ts:epoch,hosts:[],machines:[],queue:{entries:[]},routes:[],decisions:[],unattributed_inflight:[],
   pcs:[pc({inflight:where==='pc'?[chip]:[],inflight_unmatched:where==='pc'?0:1})],sites:[{...site,inflight:where==='site'?[chip]:[]}]});
 FQ.items=[];
-let plan=bxPlan(feedAt('site'),epoch,false,1000);
-assert.deepEqual(plan.places.get('s:medianet-vm'),['r1']);
-plan=bxPlan(feedAt('pc'),epoch,true,2500);
-assert.deepEqual(plan.places.get('p:medianet-vm/medianet3'),['r1']);assert(!plan.places.get('s:medianet-vm'));
+const other=pc({id:'medianet5',name:'medianet5',inflight_unmatched:1});       // a second busy PC with the same model: the site's report does not single one out
+const twoBusy=f=>({...f,pcs:[...f.pcs,other]});
+let plan=bxPlan(twoBusy(feedAt('site')),epoch,false,1000);
+assert.deepEqual(plan.places.get('q'),['r1']);assert(!plan.places.get('s:medianet-vm')&&plan.html.get('r1').includes('bk-route'));
+plan=bxPlan(twoBusy(feedAt('pc')),epoch,true,2500);
+assert.deepEqual(plan.places.get('p:medianet-vm/medianet3'),['r1']);assert(!(plan.places.get('q')||[]).length);
 assert(plan.busy.has('p:medianet-vm/medianet3'));
 console.log('pc bricks ok');
 """

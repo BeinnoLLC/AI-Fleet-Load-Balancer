@@ -591,17 +591,10 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-last{font-weight:600}
 .fl-k{font-size:10px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground)}
 .fl-card.ws-online{border-top-color:var(--cyan)}
-.fl-secs{display:grid;gap:12px}
-.fl-sec{display:grid;gap:10px;align-content:start;padding-top:10px;border-top:1px dashed var(--line2);min-width:0}
-.fl-sechead{display:flex;align-items:baseline;justify-content:space-between;gap:8px;min-width:0}.fl-sechead h5{margin:0;font-size:12.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fl-sechead span{font-size:11px;color:var(--muted-foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fl-sum{font-size:12px;color:var(--muted-foreground)}.fl-sum b{color:var(--foreground);font-variant-numeric:tabular-nums}
 .fl-mline{font-size:12px;color:var(--foreground);overflow-wrap:anywhere}
-.fl-pcsec{position:relative;z-index:1;margin-top:34px}
-.fl-pcsec h4{margin:0 0 6px;font-size:14px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.fl-pcsec h4 span{font-size:11px;font-weight:400;color:var(--muted-foreground)}
 .fl-chip .fl-basis{color:var(--foreground)}.fl-models .fl-sub{border:0;padding:1px 2px}
-.fl-pcnote{margin:0 0 4px;font-size:12px;color:var(--muted-foreground);display:flex;flex-wrap:wrap;gap:4px 8px;align-items:center}.fl-pcnote b{color:var(--foreground)}
 .fl-nchip{--h:200;display:inline-flex;gap:6px;align-items:baseline;padding:1px 8px;border-radius:6px;border:1px solid color-mix(in srgb,hsl(var(--h) 70% 60%) 45%,var(--line));background:color-mix(in srgb,hsl(var(--h) 70% 60%) 9%,var(--card));font-size:11px;max-width:100%}.fl-nchip b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#fl-pcs.fl-grid{margin-top:14px}
 .fl-legend{display:flex;flex-wrap:wrap;gap:6px 14px;margin:18px 0 0;font-size:11px;color:var(--muted-foreground);align-items:center}.fl-legend i{display:inline-block;width:18px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle;background:var(--c)}
 .fl-ticker{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}.fl-ticker h3{margin:0 0 8px;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .fl-ticker ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
@@ -613,7 +606,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-oc{--c:var(--muted-foreground);justify-self:start;font-size:11px;font-weight:700;padding:1px 8px;border-radius:5px;color:var(--c);background:color-mix(in srgb,var(--c) 13%,transparent);border:1px solid color-mix(in srgb,var(--c) 35%,transparent);white-space:nowrap}
 .fl-oc.routed{--c:var(--fl-routed)}.fl-oc.rerouted{--c:var(--fl-rerouted)}.fl-oc.cold_load{--c:var(--fl-cold)}.fl-oc.shed{--c:var(--fl-shed)}.fl-oc.error{--c:var(--fl-error)}
 .fl-attr{margin:12px 0 0;font-size:12px;color:var(--muted-foreground)}
-.fl-stale .fl-grid,.fl-stale .fl-queue,.fl-stale .fl-pcsec{opacity:.55}
+.fl-stale .fl-grid,.fl-stale .fl-queue{opacity:.55}
 .fl-classic{margin:0 0 24px}.fl-classic>summary{cursor:pointer;color:var(--muted-foreground);font-size:12px;padding:6px 2px}
 @keyframes fl-in{from{opacity:0;transform:translateX(-26px) scale(.96)}to{opacity:1;transform:none}}
 @keyframes fl-out{to{opacity:0;transform:translateY(34px) scale(.92)}}
@@ -631,7 +624,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-urgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:8px}
 .fl-ur{border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:11px;color:var(--muted-foreground);min-width:0;display:grid;gap:1px}.fl-ur b{font-size:12px;color:var(--foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fl-ur em{color:var(--warning);font-style:normal;font-weight:600}
 .fl-chip{animation:fl-pop .35s ease-out}
-#tab-live .rt-viewport,#tab-live .work-lanes,#tab-live .rt-queue-list,#tab-live .lb-requests,#tab-live .lb-workers,#tab-live .fl-qlane,#tab-live .fl-grid,#tab-live .fl-pcsec,#tab-live .fl-secs,#tab-live .fl-ticker ol{max-height:none!important;overflow:visible!important}
+#tab-live .rt-viewport,#tab-live .work-lanes,#tab-live .rt-queue-list,#tab-live .lb-requests,#tab-live .lb-workers,#tab-live .fl-qlane,#tab-live .fl-grid,#tab-live .fl-ticker ol{max-height:none!important;overflow:visible!important}
 #tab-live,#tab-live .fl-stage,#tab-live .card{min-width:0;max-width:100%}
 @keyframes fl-pop{from{opacity:0;transform:scale(.94)}}
 </style>
@@ -645,7 +638,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fq-detail .fq-back{font-size:12px;padding:3px 10px;border-radius:6px;border:1px solid var(--line);background:none;color:var(--foreground);cursor:pointer}
 .fq-note{color:var(--muted-foreground);font-size:11.5px;margin:6px 0 0}
 .fl-card.fl-idle{gap:6px;padding:9px 11px;opacity:.86}
-.fl-card.fl-idle>.fl-chips,.fl-card.fl-idle>div:has(>.fl-models),.fl-card.fl-idle>div:has(>.fl-mline),.fl-card.fl-idle>.fl-foot,.fl-card.fl-idle .fl-sec>.fl-chips,.fl-card.fl-idle .fl-sec>div:has(>.fl-models),.fl-card.fl-idle .fl-sec>.fl-foot,.fl-card.fl-idle>.fl-sum{display:none}
+.fl-card.fl-idle>.fl-chips,.fl-card.fl-idle>div:has(>.fl-models),.fl-card.fl-idle>div:has(>.fl-mline),.fl-card.fl-idle>.fl-foot,.fl-card.fl-idle>.fl-sum{display:none}
 .fl-card.fl-idle .fl-slots .fl-sub{font-size:10.5px}
 .fl-idletag{font-size:11px;color:var(--muted-foreground)}
 </style>
@@ -687,21 +680,19 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .bk-t{min-width:2.4em;text-align:right}
 .bk.fb.fq-dragging{opacity:.85;z-index:50;cursor:grabbing}
 @media(max-width:760px){.fq-hint{display:none}}
-.bk.fb.sm{min-width:0;max-width:170px}
-/* two zones: machines with fleet work on top (big cards), the rest as compact tiles below */
+/* one fleet, two zones: every machine with fleet work on top (big cards), every other machine as a compact tile below */
 #fleet-live .fl-grid.fl-work,#fleet-live .fl-grid.fl-idlegrid{grid-auto-flow:row;align-items:start;margin-top:18px}
 #fleet-live .fl-grid.fl-work{grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:16px}
 #fleet-live .fl-grid.fl-idlegrid{grid-template-columns:repeat(auto-fill,minmax(min(100%,172px),1fr));gap:10px}
 #fleet-live .fl-grid>.fl-card{grid-column:auto!important;min-width:0}
 #fleet-live .fl-grid:empty{display:none}
-#fleet-live .fl-card h4,#fleet-live .fl-sechead h5{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#fleet-live .fl-card header .pill,#fleet-live .fl-sechead .pill{flex:none;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#fleet-live .fl-card h4{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#fleet-live .fl-card header .pill{flex:none;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #fl-svg{display:none}#fleet-live .fl-stage{padding-left:0}
 .fl-card.fl-idle .fl-gpus,.fl-card.fl-idle .fl-slots,.fl-card.fl-idle .fl-foot{display:none}
-.fl-card.fl-idle .fl-secs{gap:6px}.fl-card.fl-idle .fl-sec{gap:4px;padding-top:6px}
 .fl-traysec{margin-top:20px;padding-top:10px;border-top:1px dashed var(--line2);min-width:0}
 .fl-traysec h3{margin:0 0 2px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground)}
-.fl-tray{display:flex;flex-wrap:wrap;align-items:flex-end;min-height:30px;min-width:0}
+.fl-tray{display:flex;flex-wrap:wrap;gap:8px 6px;padding:8px 2px 4px;align-items:flex-start;min-height:44px;min-width:0}
 .fb-ghost{position:fixed!important;margin:0!important;z-index:450;pointer-events:none;transform-origin:0 0;will-change:transform}
 .fb-hide{visibility:hidden}
 .fl-stale .fl-tray,.fl-stale .fl-idlegrid{opacity:.55}
@@ -723,17 +714,11 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 :root:not(.dark) .bk.bk-pad{color:hsl(var(--h) 70% 24%)}
 .bk-dots{display:inline-block;width:14px;height:4px;border-radius:2px;background:radial-gradient(circle,currentColor 1.5px,transparent 1.8px) 0 0/5px 4px repeat-x;animation:fl-beat 1.2s ease-in-out infinite}
 .bk.bk-pad .bk-t{min-width:0}
-/* the site row: requests rest here until the controller names the PC */
-#fleet-live .fl-pcnote{display:grid;grid-template-columns:auto auto minmax(0,1fr);align-items:center;gap:4px 10px;margin:6px 0 2px;font-size:12px;color:var(--muted-foreground)}
-#fleet-live .fl-pcnote .fl-shelf{min-height:38px}
-#fleet-live .fl-pcnote.off{opacity:.6}
-.fl-pcn{font-variant-numeric:tabular-nums}
 .fl-kpi.run strong{color:hsl(174 60% 42%)}
 /* tiles: the state drops under the name when the two do not fit on one line (nothing is cut) */
 #fleet-live .fl-card.fl-idle header{flex-wrap:wrap;gap:2px 8px}
 #fleet-live .fl-card.fl-idle header .pill{max-width:100%}
-#fleet-live .fl-card header .pill,#fleet-live .fl-sechead .pill{max-width:72%}
-@media(max-width:760px){#fleet-live .fl-pcnote{grid-template-columns:auto minmax(0,1fr)}#fleet-live .fl-pcnote .fl-shelf{grid-column:1/-1}}
+#fleet-live .fl-card header .pill{max-width:72%}
 @media(prefers-reduced-motion:reduce){.bk-dots{animation:none}}
 @media(max-width:760px){.bk.fb{max-width:min(190px,calc(100% - var(--d) - 2px))}}
 @media(prefers-reduced-motion:reduce){.bk{transition:none}}
@@ -925,8 +910,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <div id="fl-stage" class="fl-stage">
       <svg id="fl-svg" class="fl-svg" aria-hidden="true" focusable="false"><g id="fl-static"></g><g id="fl-pulses"></g></svg>
       <section id="fl-queue" class="fl-queue" aria-label="Request queue"><div class="fl-lane-head"><h3 title="Drag a brick, or Alt+←/→, to reorder on this screen only · click a brick for details">Queue<span id="fl-qcount">waiting for feed</span></h3><span id="fl-qnote" class="fl-note"></span></div><div id="fl-qlane" class="fl-qlane" role="list"></div><p id="fl-qempty" class="fl-empty">Waiting for feed</p></section>
-      <div id="fl-grid" class="fl-grid fl-work" aria-label="Machines with fleet work, busiest first"></div><div id="fl-idle" class="fl-grid fl-idlegrid" aria-label="Machines without fleet work"></div>
-      <section id="fl-pcsec" class="fl-pcsec hide" aria-label="Medianet PCs"><div id="fl-pchead"></div><div id="fl-pcs" class="fl-grid fl-work" aria-label="Medianet PCs with fleet work, busiest first"></div><div id="fl-pcidle" class="fl-grid fl-idlegrid" aria-label="Medianet PCs without fleet work"></div></section>
+      <div id="fl-grid" class="fl-grid fl-work" aria-label="Working: every machine with a fleet task, busiest first"></div><div id="fl-idle" class="fl-grid fl-idlegrid" aria-label="Every other machine: ready, in use by its user, offline"></div>
       <section id="fl-unrep" class="fl-unrep hide" aria-label="Device not reported"></section>
       <section id="fl-traysec" class="fl-traysec" aria-label="Completed requests"><h3>Completed</h3><div id="fl-tray" class="fl-tray" role="list"></div></section>
     </div>
@@ -2286,7 +2270,7 @@ setTimeout(pollRouting,0);
 /* FLEET-LIVE-BEGIN */
 const FL_OUT={routed:{g:'→',t:'Routed',v:'--success'},rerouted:{g:'↪',t:'Rerouted',v:'--warning'},cold_load:{g:'❄',t:'Cold-load',v:'--blue'},shed:{g:'✕',t:'Shed · busy',v:'--destructive'},error:{g:'!',t:'Error',v:'--purple'},not_reported:{g:'?',t:'Outcome not reported',v:'--muted-foreground'}};
 const FL_TICKER_MAX=30,FL_TICKER_SHORT=6,FL_STACK_MAX=5;
-const FL={paused:false,live:null,fetchedAt:0,failed:false,primed:false,seen:new Set(),t:new Map(),geo:null,timer:null,busy:false,order:[],pcOrder:[],hostKey:new Map(),reqOf:new Map(),anim:new Map(),compact:false,fetchEpoch:0,lastBusy:new Map(),zoneWake:null};
+const FL={paused:false,live:null,fetchedAt:0,failed:false,primed:false,seen:new Set(),t:new Map(),geo:null,timer:null,busy:false,order:[],hostKey:new Map(),reqOf:new Map(),anim:new Map(),compact:false,fetchEpoch:0,lastBusy:new Map(),zoneWake:null};
 const flReduced=()=>matchMedia('(prefers-reduced-motion: reduce)').matches;
 const flNum=v=>typeof v==='number'&&Number.isFinite(v)?v:null;
 const flOut=o=>FL_OUT[o]||{g:'·',t:o||'not collected',v:'--muted-foreground'};
@@ -2317,7 +2301,7 @@ function flPadBrick(n,model,why){
 }
 const flGhostBrick=n=>flPadBrick(n,null);
 /* The model a busy PC must be running when the controller has not named its request: the one model of the requests
-   still waiting on the site row, else the PC's single loaded model. null = not certain, the pad says "running". */
+   the site accepted that are still in the queue, else the PC's single loaded model. null = not certain, the pad says "running". */
 function flPadModel(p,site){
   const waiting=[...new Set(((site&&site.inflight)||[]).map(x=>flCanon(x.model)).filter(Boolean))],loaded=(p.loaded_models||[]).map(flCanon);
   if(waiting.length===1&&(!loaded.length||loaded.includes(waiting[0])))return ((site.inflight||[]).find(x=>flCanon(x.model)===waiting[0])||{}).model;
@@ -2352,33 +2336,13 @@ function flGpuHTML(g,label){
    +(parts.length?'<span>'+parts.join(' · ')+'</span><span></span>':'')
    +(pct!=null?'<span class="fl-vram"><i style="width:'+pct.toFixed(1)+'%"></i></span>':'')+'</div>';
 }
-const flMembers=c=>c.members||[c];
 const flSum=a=>a.length&&a.every(v=>v!=null)?a.reduce((x,y)=>x+y,0):null;
 function flMemberData(m){
   const h=m.host,l=m.live;
   return {h,l,slots:flNum(l&&l.slots)??flNum(h&&h.slots),used:flNum(l&&l.inflight_count)??flNum(h&&h.inflight),
     q:flNum(l&&l.queue_depth)??flNum(h&&h.queue&&h.queue.depth),perf:h&&h.perf||{}};
 }
-/* Short member name inside its machine ("vulcan-g1" -> "g1"). */
-const flShort=(m,machine)=>{const n=String(m.name||''),b=String(machine||'').toLowerCase();return n.toLowerCase().startsWith(b)&&n.length>b.length?n.slice(b.length).replace(/^[-_ ·]+/,''):n};
-const FL_WORD={available:'ready',busy:'serving',user:'user',offline:'offline',circuit:'not answering',pending:'pending',unknown:'no report'};
-/* One pill per machine. Serving wins and counts the whole box ("Serving 1/5"); otherwise, when the GPUs differ, it
-   names each one ("g0 user · g1 ready"), never one GPU's state for the whole box. Each GPU section has its own pill. */
-function flMachineState(members,machine){
-  const S=members.map(m=>m.host?workerState(m.host):{key:'unknown',cls:'p-dim',txt:'No report'});
-  if(S.length===1)return S[0];
-  if(S.some(s=>s.key==='busy')){const D=members.map(flMemberData),u=D.reduce((a,d)=>a+(d.used||0),0),n=flSum(D.map(d=>d.slots));
-    return {key:'busy',cls:'p-info',txt:'Serving '+u+(n!=null?'/'+n:''),tip:members.map((m,i)=>flShort(m,machine)+' '+(FL_WORD[S[i].key]||S[i].key)).join(' · ')}}
-  if(new Set(S.map(s=>s.txt)).size===1)return S[0];
-  const txt=members.map((m,i)=>flShort(m,machine)+' '+(FL_WORD[S[i].key]||S[i].key)).join(' · ');
-  const key=S.some(s=>s.key==='user')?'user':S.some(s=>s.key==='offline'||s.key==='circuit')?'pending':S[0].key;
-  return {key,cls:key==='user'||key==='pending'?'p-warn':S[0].cls,txt};
-}
 const flPill=s=>'<span class="pill '+s.cls+'"'+(s.tip?' title="'+esc(s.tip)+'"':'')+'>'+esc(s.txt)+'</span>';
-/* The last-route footer is gone from the cards (it was filler); the Routing decisions list keeps that history. */
-function flLastHTML(last){
-  return '';
-}
 /* Loaded models plus every model running here (a running model is resident even before /api/ps catches up). */
 const flCanon=n=>String(n||'').replace(/-ctx\d+k$/,'').replace(/:latest$/,'');
 function flLoadedNames(loaded,running){
@@ -2386,40 +2350,36 @@ function flLoadedNames(loaded,running){
   for(const n of running||[])if(n&&!have.has(flCanon(n))){out.push(n);have.add(flCanon(n))}
   return out;
 }
-function flMemberBody(m,d,epoch,waiting){
-  const l=d.l,h=d.h,inflight=(l&&l.inflight)||[];
-  const chips=inflight.map(x=>flChipHTML(x,epoch)).join('');
-  const ghost=l&&flNum(l.inflight_unmatched)>0?l.inflight_unmatched:(!l&&d.used>0?d.used:0);
-  const gpus=h?(h.gpus||[]):[];
+/* ONE card for every machine. A home GPU host (each GPU host is its own machine: vulcan-g0, vulcan-g1) and a cafe PC
+   are both turned into the same "unit" and drawn by flUnitHTML: name + state, slot bar, shelf (task bricks, landing
+   pad, loaded-model bricks), GPU lines, speed. A value that is not known is left out; nothing depends on the site. */
+function flHostUnit(c){
+  const d=flMemberData(c),l=d.l,h=d.h,inflight=(l&&l.inflight)||[];
+  const pad=l&&flNum(l.inflight_unmatched)>0?l.inflight_unmatched:(!l&&d.used>0?d.used:0);
   const loaded=flLoadedNames(h&&Array.isArray(h.loaded)?h.loaded.map(x=>x.name):[],inflight.map(x=>x.model));
-  return flShelf('h:'+m.name,chips,loaded,{extra:flPadBrick(ghost,ghost===1&&loaded.length===1?loaded[0]:null,'its route event has not reached the feed yet'),compact:FL.compact})
-   +(gpus.length?'<div class="fl-gpus">'+gpus.map(g=>flGpuHTML(g)).join('')+'</div>':'');
+  return {key:c.key,name:c.name,anchor:c.key,slot:'h:'+c.name,S:h?workerState(h):{key:'unknown',cls:'p-dim',txt:'No report'},
+    used:d.used,slots:d.slots,inflight,pad,padModel:pad===1&&loaded.length===1?loaded[0]:null,padWhy:'its route event has not reached the feed yet',
+    loaded,gpus:h?(h.gpus||[]):[],tps:flNum(d.perf.tok_s_p50),tip:'',dim:false,lock:null,note:''};
 }
-function flMemberFoot(d,lastHTML){
-  const t=flNum(d.perf.tok_s_p50);
-  return t!=null||lastHTML?'<div class="fl-foot">'+(t!=null?'<span title="median over the last hour">'+Math.round(t)+' tok/s</span>':'<span></span>')+(lastHTML||'')+'</div>':'';
+function flPcUnit(p,site,taken){
+  const S=flPcStatus(p),up=p.reported&&p.state!=='offline'&&p.state!=='unknown';
+  const age=flNum(p.loaded_age_s),tps=flNum(p.tok_s_p50),ml=flPcModelsLine(p),locked=p.state==='user_active'?'customer active':null;
+  return {key:flPcKey(p),name:p.name,anchor:p.name,slot:'p:'+flPcKey(p),S,used:flNum(p.inflight_count),slots:flNum(p.slots),inflight:p.inflight||[],
+    pad:Math.max(0,(flNum(p.inflight_unmatched)||0)-(taken||0)),padModel:flPadModel(p,site),padWhy:'the '+(p.site||'site')+' controller has not named its request yet; the brick waits in the queue',
+    loaded:flLoadedNames(p.loaded_models||[],(p.inflight||[]).map(x=>x.model)),gpus:p.gpus||[],tps,
+    tip:[p.site,ml==='models not collected'?null:ml,p.inflight_source?'in flight from '+p.inflight_source:null].filter(Boolean).join(' · '),
+    dim:!!locked||!up,lock:locked,note:p.loaded_models!=null&&age!=null&&age>90?'as of '+flPcAge(age):''};
 }
-function flGpuLabel(m,d){
-  const g=d.h&&(d.h.gpus||[])[0],i=m.live&&m.live.gpu_index!=null?m.live.gpu_index:g&&g.index;
-  return g||i!=null?'GPU '+(i!=null?i:'')+(g&&g.name?(i!=null?' · ':'')+shortGpuName(g.name):''):'';
+function flUnitHTML(u,epoch){
+  return '<article class="fl-card fl-anchor ws-'+u.S.key+'" data-k="'+esc(u.key)+'" data-anchor="'+esc(u.anchor)+'">'
+   +'<header><h4 title="'+esc(u.name+(u.tip?' · '+u.tip:''))+'">'+esc(u.name)+'</h4>'+flPill(u.S)+'</header>'
+   +flSlotsHTML(u.used,u.slots)
+   +flShelf(u.slot,u.inflight.map(x=>flChipHTML(x,epoch)).join(''),u.loaded,{extra:flPadBrick(u.pad,u.padModel,u.padWhy),dim:u.dim,lock:u.lock,note:u.note,compact:FL.compact})
+   +(u.gpus.length?'<div class="fl-gpus">'+u.gpus.map(g=>flGpuHTML(g)).join('')+'</div>':'')
+   +(u.tps!=null?'<div class="fl-foot"><span title="median over the last hour">'+Math.round(u.tps)+' tok/s</span></div>':'')+'</article>';
 }
-/* One card per physical machine (c.members = its GPU hosts); a card without members is a single host. */
-function flCardHTML(c,epoch,last,waiting){
-  const members=flMembers(c),multi=members.length>1,D=members.map(flMemberData);
-  const S=flMachineState(members,c.name),lastHTML=flLastHTML(last);
-  const wait=m=>Array.isArray(waiting)?waiting:((waiting&&waiting.get&&waiting.get(m.key))||[]);
-  let body;
-  if(!multi)body=flSlotsHTML(D[0].used,D[0].slots)+flMemberBody(members[0],D[0],epoch,wait(members[0]))+flMemberFoot(D[0],lastHTML);
-  else{
-    body='<div class="fl-secs">'+members.map((m,i)=>{const d=D[i],ms=m.host?workerState(m.host):null;
-       return '<section class="fl-sec" data-k="'+esc(m.key)+'"><div class="fl-sechead"><h5 title="'+esc(m.name+(flGpuLabel(m,d)?' · '+flGpuLabel(m,d):''))+'">'+esc(m.name)+'</h5>'
-        +(ms?flPill(ms):'')+'</div>'
-        +flSlotsHTML(d.used,d.slots)+flMemberBody(m,d,epoch,wait(m))+flMemberFoot(d,'')+'</section>'}).join('')+'</div>'
-     +(lastHTML?'<div class="fl-foot"><span></span>'+lastHTML+'</div>':'');
-  }
-  return '<article class="fl-card fl-anchor ws-'+S.key+'" data-k="'+esc(c.key)+'" data-anchor="'+esc(c.key)+'">'
-   +'<header><h4 title="'+esc(c.name)+'">'+esc(c.name)+'</h4>'+flPill(S)+'</header>'+body+'</article>';
-}
+const flCardHTML=(c,epoch)=>flUnitHTML(flHostUnit(c),epoch);
+const flPcCardHTML=(p,epoch,site,taken)=>flUnitHTML(flPcUnit(p,site,taken),epoch);
 const FL_PC_STATE={online:['Online','p-dim','online'],ready:['Ready','p-ok','available'],in_use:['Serving','p-info','busy'],user_active:['In use by its user','p-warn','user'],
   offline:['Offline','p-dim','offline'],not_reported:['No report','p-dim','unknown'],unknown:['No report','p-dim','unknown']};
 function flPcStatus(p){
@@ -2441,37 +2401,11 @@ function flPcModelsLine(p){
 function flLoadedHTML(names,note){
   return names&&names.length?'<div class="fl-models">'+names.map(n=>modelBadge(n,{title:'loaded now'+(note?' · '+note:'')})).join('')+'</div>':'';
 }
-function flPcCardHTML(p,epoch,site){
-  const S=flPcStatus(p),up=p.reported&&p.state!=='offline'&&p.state!=='unknown';
-  const chips=(p.inflight||[]).map(x=>flChipHTML(x,epoch)).join('');
-  const unmatched=flNum(p.inflight_unmatched)>0?p.inflight_unmatched:0;
-  const gpus=p.gpus||[];
-  const gpuHTML=gpus.length>1?gpus.map((g,i)=>'<section class="fl-sec" data-k="gpu'+i+'">'+flGpuHTML(g)+'</section>').join(''):gpus.length?flGpuHTML(gpus[0]):'';
-  const age=flNum(p.loaded_age_s),lq=p.loaded_models!=null&&age!=null&&age>90?'as of '+flPcAge(age):'';
-  const tps=flNum(p.tok_s_p50),locked=p.state==='user_active'?'customer active':null;
-  const ml=flPcModelsLine(p),tip=[p.site,ml==='models not collected'?null:ml,tps!=null?Math.round(tps)+' tok/s median 1 h':null,p.inflight_source?'in flight from '+p.inflight_source:null].filter(Boolean).join(' · ');
-  return '<article class="fl-card ws-'+S.key+'" data-k="'+esc((p.site||'')+'/'+p.id)+'" data-anchor="'+esc(p.name)+'">'
-   +'<header><h4 title="'+esc(p.name+(tip?' · '+tip:''))+'">'+esc(p.name)+'</h4>'+flPill(S)+'</header>'
-   +flShelf('p:'+flPcKey(p),chips,flLoadedNames(p.loaded_models||[],(p.inflight||[]).map(x=>x.model)),{extra:flPadBrick(unmatched,flPadModel(p,site),'the controller has not named its request yet; the brick waits on the '+(p.site||'site')+' row'),dim:!!locked||!up,lock:locked,note:lq,compact:FL.compact})
-   +(gpuHTML?'<div class="fl-gpus">'+gpuHTML+'</div>':'')
-   +(tps!=null||p.last_route?'<div class="fl-foot">'+(tps!=null?'<span>'+Math.round(tps)+' tok/s</span>':'')+flLastHTML(p.last_route)+'</div>':'')+'</article>';
-}
-/* The site row: one shelf per controller, always there (it never pops in or out). A request that went to the site
-   rests here until the controller names its PC, then flies on to that PC's shelf. */
-function flPcHeadHTML(pcs,sites,epoch){
-  const on=pcs.filter(p=>p.online===true).length,use=pcs.filter(p=>p.state==='in_use').length;
-  const notes=sites.map(s=>{
-    const chips=(s.inflight||[]).map(x=>flChipHTML(x,epoch)).join(''),n=flNum(s.booked_count),m=flNum(s.slots);
-    return '<div class="fl-pcnote'+(s.online===false?' off':'')+'" data-k="'+esc(s.name)+'" title="Requests sent to '+esc(s.name)+' rest here until it names the PC"><b>'+esc(s.name)+'</b>'
-     +'<span class="fl-pcn">'+(s.online===false?'controller offline':n!=null&&m!=null?n+' / '+m:'')+'</span>'+flShelf('s:'+s.name,chips,[])+'</div>';
-  }).join('');
-  return '<h4>Medianet PCs <span>'+on+' of '+pcs.length+' online · '+use+' serving</span></h4>'+notes;
-}
 /* Requests whose end was never logged: small grey bricks; where they ran and when is in the hover text. */
 function flUnrepHTML(un,nr,epoch){
   if(!un.length&&!nr.length)return '';
   const where=x=>x.site&&!x.device_reported?'via the '+x.site+' controller':(x.device_reported&&x.device?'on '+x.device:'device not reported');
-  const b=(x,txt)=>'<span class="bk sm bk-gone" data-k="'+esc(x.request_id||x.short_id||x.model)+'" title="'+esc(txt)+'"><span class="bk-n">'+esc(x.model||'request')+'</span></span>';
+  const b=(x,txt)=>taskBrick({k:x.request_id||x.short_id||x.model,model:x.model,state:'gone',cls:'fb-c',title:txt});
   return '<h4>No outcome reported</h4><div class="fl-tray">'
    +un.map(x=>b(x,'running, '+where(x)+' · started '+dur(flNum(x.elapsed_s)||0)+' ago')).join('')
    +nr.map(x=>b(x,'outcome not reported · last event “'+(x.last_state||'?')+'” '+where(x)+' · '+dur(flNum(x.age_s)||0)+' ago')).join('')+'</div>';
@@ -2484,7 +2418,6 @@ function flTickerHTML(d){
 /* Fleet-wide in flight and slots: every home GPU host plus every site (the cafe controller's bookings and its slot
    limit). The feed's totals win; an older feed without them is completed from the overview's tunnel hosts. */
 function flTotals(live,cards,ov){
-  cards=cards.flatMap(flMembers);
   const T=live&&live.totals;
   if(T&&(flNum(T.inflight)!=null||flNum(T.slots)!=null))return {used:flNum(T.inflight),slots:flNum(T.slots),home:flNum(T.home_inflight),sites:flNum(T.site_inflight),partial:T.slots_complete===false};
   const hu=cards.map(c=>flNum(c.live&&c.live.inflight_count)??flNum(c.host&&c.host.inflight)),hs=cards.map(c=>flNum(c.live&&c.live.slots)??flNum(c.host&&c.host.slots));
@@ -2521,17 +2454,6 @@ function flCards(live,ov){
   const cards=hosts.map(h=>({key:h.name,name:h.name,host:h,live:lh.get(h.name)||null}));
   for(const l of ((live&&live.hosts)||[]))if(!names.has(l.name))cards.push({key:l.name,name:l.name,host:null,live:l});
   return cards;
-}
-/* Group host cards into physical machines (live.machines names the members); a host the feed does not group stays alone. */
-function flMachines(live,hostCards){
-  const byName=new Map(hostCards.map(c=>[c.name,c])),out=[],seen=new Set();
-  for(const m of ((live&&live.machines)||[])){
-    const members=(m.hosts||[]).map(n=>byName.get(n)).filter(Boolean);
-    members.forEach(c=>seen.add(c.name));
-    if(members.length)out.push({key:m.key,name:m.name,members});
-  }
-  for(const c of hostCards)if(!seen.has(c.name))out.push({key:c.key,name:c.name,members:[c]});
-  return out;
 }
 const flPcKey=p=>(p.site||'')+'/'+p.id;
 function flGeometry(){
@@ -2600,11 +2522,9 @@ function flRenderTicker(live){
    loaded models do not count). It stays up for FL_ZONE_HOLD_MS after its last task so short gaps do not bounce it. */
 const FL_ZONE_HOLD_MS=10000,FL_RANK_MS=4000;
 function flUtil(gpus){const u=(gpus||[]).map(g=>flNum(g.utilization_pct)).filter(v=>v!=null);return u.length?Math.max(...u):0}
-function flMachineTasks(c,entries,busySlots){
-  let n=0;
-  for(const m of flMembers(c)){const d=flMemberData(m);n+=Math.max(d.used||0,(m.live&&m.live.inflight||[]).length);if(busySlots.has('h:'+m.name))n=Math.max(n,1)}
-  const names=new Set(flMembers(c).map(m=>m.name));
-  return n+entries.filter(e=>(e.targets||[]).length===1&&names.has(e.targets[0])).length;
+function flHostTasks(c,entries,busySlots){
+  const d=flMemberData(c),n=Math.max(d.used||0,(c.live&&c.live.inflight||[]).length,busySlots.has('h:'+c.name)?1:0);
+  return n+entries.filter(e=>(e.targets||[]).length===1&&e.targets[0]===c.name).length;
 }
 const flPcTasks=(p,busySlots)=>Math.max(flNum(p.inflight_count)||0,(p.inflight||[]).length,busySlots.has('p:'+flPcKey(p))?1:0);
 function flWorking(key,tasks,now){
@@ -2619,7 +2539,8 @@ function flRankWork(list,prev,score){
   return list.slice().sort((a,b)=>{const x=sc.get(a.key),y=sc.get(b.key);
     return y[0]-x[0]||(Math.abs(y[1]-x[1])>15?y[1]-x[1]:0)||(idx.get(a.key)??1e6)-(idx.get(b.key)??1e6)||String(a.name).localeCompare(String(b.name),undefined,{numeric:true})});
 }
-/* Idle tiles: available first, then user-active / locked, then offline and unknown; by name inside each group. */
+/* Idle tiles: ready first, then in use by its user / customer, then offline and unknown; by name inside each group,
+   so a tile only moves when its own state changes. */
 const FL_IDLE_RANK={available:0,online:0,busy:0,pending:1,user:2,circuit:3,offline:4,unknown:5};
 function flRankIdle(list,stateKey){
   return list.slice().sort((a,b)=>(FL_IDLE_RANK[stateKey(a)]??5)-(FL_IDLE_RANK[stateKey(b)]??5)||String(a.name).localeCompare(String(b.name),undefined,{numeric:true}));
@@ -2650,32 +2571,23 @@ function flRender(){
   $('#fl-sample').classList.toggle('hide',!(live&&live.sample===true));
   FQ.items=fqItems(live,epoch);
   const plan=bxPlan(live,epoch,motion,now);
-  // home machines
-  const machines=flMachines(live,flCards(live,ov));
-  FL.hostKey=new Map(machines.flatMap(c=>flMembers(c).map(m=>[m.name,c.key])));
-  const mt=new Map(machines.map(c=>[c.key,flMachineTasks(c,entries,plan.busy)]));
-  const work=machines.filter(c=>flWorking('m:'+c.key,mt.get(c.key),now)),idle=machines.filter(c=>!work.includes(c));
-  const workSorted=fqHoldOrder('m',work,c=>c.key,l=>flRankWork(l,FL.order,c=>[mt.get(c.key),Math.max(...flMembers(c).map(m=>flUtil(m.host&&m.host.gpus)))]),FL_RANK_MS);FL.order=workSorted.map(c=>c.key);
-  const idleSorted=flRankIdle(idle,c=>flMachineState(flMembers(c),c.name).key);
-  setHTML($('#fl-kpis'),flKpis(live,machines,ov));
-  FL.compact=false;setHTML($('#fl-grid'),workSorted.map(c=>flCardHTML(c,epoch,null,new Map())).join(''));
-  FL.compact=true;setHTML($('#fl-idle'),idleSorted.map(c=>fqMarkIdle(flCardHTML(c,epoch,null,new Map()),true)).join(''));FL.compact=false;
-  if(!machines.length)setHTML($('#fl-grid'),'<p class="fl-empty" data-k="empty">'+(ov?'No GPU hosts reported':'Waiting for fleet overview')+'</p>');
-  // Medianet PCs
-  const pcs=(live&&live.pcs)||[],sites=(live&&live.sites)||[];
-  const pt=new Map(pcs.map(p=>[flPcKey(p),flPcTasks(p,plan.busy)]));
-  const pw=pcs.filter(p=>flWorking('p:'+flPcKey(p),pt.get(flPcKey(p)),now)),pi=pcs.filter(p=>!pw.includes(p));
-  const pwS=fqHoldOrder('p',pw,flPcKey,l=>flRankWork(l.map(p=>Object.assign(p,{key:flPcKey(p)})),FL.pcOrder,p=>[pt.get(flPcKey(p)),flUtil(p.gpus)]),FL_RANK_MS);FL.pcOrder=pwS.map(flPcKey);
-  const piS=flRankIdle(pi,p=>flPcStatus(p).key);
-  $('#fl-pcsec').classList.toggle('hide',!pcs.length&&!sites.length);
-  setHTML($('#fl-pchead'),pcs.length||sites.length?flPcHeadHTML(pcs,sites,epoch):'');
-  const siteOf=new Map(sites.map(s=>[s.name,s]));
-  FL.compact=false;setHTML($('#fl-pcs'),pwS.map(p=>flPcCardHTML(p,epoch,siteOf.get(p.site))).join(''));
-  FL.compact=true;setHTML($('#fl-pcidle'),piS.map(p=>fqMarkIdle(flPcCardHTML(p,epoch,siteOf.get(p.site)),true)).join(''));FL.compact=false;
+  // one fleet: every home GPU host and every cafe PC is the same kind of unit
+  const hostCards=flCards(live,ov),pcs=(live&&live.pcs)||[],siteOf=new Map(((live&&live.sites)||[]).map(s=>[s.name,s]));
+  FL.hostKey=new Map(hostCards.map(c=>[c.name,c.key]));
+  const units=hostCards.map(c=>Object.assign(flHostUnit(c),{tasks:flHostTasks(c,entries,plan.busy),util:flUtil(c.host&&c.host.gpus)}))
+    .concat(pcs.map(p=>Object.assign(flPcUnit(p,siteOf.get(p.site),plan.taken.get('p:'+flPcKey(p))),{tasks:flPcTasks(p,plan.busy),util:flUtil(p.gpus)})));
+  const work=units.filter(u=>flWorking('u:'+u.key,u.tasks,now)),idle=units.filter(u=>!work.includes(u));
+  const workSorted=fqHoldOrder('u',work,u=>u.key,l=>flRankWork(l,FL.order,u=>[u.tasks,u.util]),FL_RANK_MS);FL.order=workSorted.map(u=>u.key);
+  const idleSorted=flRankIdle(idle,u=>u.S.key);
+  setHTML($('#fl-kpis'),flKpis(live,hostCards,ov));
+  FL.compact=false;setHTML($('#fl-grid'),workSorted.map(u=>flUnitHTML(u,epoch)).join(''));
+  FL.compact=true;setHTML($('#fl-idle'),idleSorted.map(u=>fqMarkIdle(flUnitHTML(u,epoch),true)).join(''));FL.compact=false;
+  if(!units.length)setHTML($('#fl-grid'),'<p class="fl-empty" data-k="empty">'+(ov?'No machines reported':'Waiting for fleet overview')+'</p>');
   // bricks into their containers, then motion
   bxApply(plan,motion,beforeBricks);
   const qdiag=FQ.items.filter(q=>q.kind==='diagnostic').length,collected=live&&live.collected&&live.collected.queue;
-  $('#fl-qcount').textContent=!live?'waiting for feed':entries.length+' waiting'+(qdiag?' · '+qdiag+' diagnostic':'')+(FQ.diagErr?' · diagnostic feed unavailable':'');
+  const routing=(plan.places.get('q')||[]).filter(k=>(BX.recs.get(k)||{}).state==='route').length;
+  $('#fl-qcount').textContent=!live?'waiting for feed':entries.length+' waiting'+(routing?' · '+routing+' routing':'')+(qdiag?' · '+qdiag+' diagnostic':'')+(FQ.diagErr?' · diagnostic feed unavailable':'');
   $('#fl-qnote').textContent='';$('#fl-qnote').title=live&&live.queue&&live.queue.source?'source: '+live.queue.source+(collected?'':' (route events)'):'';
   const empty=$('#fl-qempty');empty.hidden=$('#fl-qlane').children.length>0;
   empty.textContent=!live?'Waiting for feed':'Queue empty';
@@ -2713,6 +2625,7 @@ async function flPoll(){
     const r=await fetch('/fleet/live?limit=100',{cache:'no-store',signal:AbortSignal.timeout(8000)});
     if(!r.ok)throw Error('HTTP '+r.status);
     const d=await r.json();if(!d||!Array.isArray(d.hosts)||!d.queue)throw Error('Invalid live feed');
+    if(pageBuildCheck(d.page_build))return;
     FL.live=d;FL.failed=false;FL.fetchedAt=performance.now();FL.fetchEpoch=Date.now()/1000;
   }catch(_){FL.failed=true}
   finally{FL.busy=false}
@@ -2878,23 +2791,13 @@ function fqHoldOrder(id,list,key,sort,ms){
   const out=list.slice().sort((a,b)=>(idx.has(key(a))?idx.get(key(a)):1e6)-(idx.has(key(b))?idx.get(key(b)):1e6));
   h.order=out.map(key);return out;
 }
-/* Idle = nothing in flight and nothing waiting for it: the card collapses to a compact box. */
-function fqIdleHost(c,entries){
-  const D=flMembers(c).map(flMemberData),names=new Set(flMembers(c).map(m=>m.name));
-  return D.every(d=>d.used===0&&!(d.q>0))&&!entries.some(e=>(e.targets||[]).length===1&&names.has(e.targets[0]));
-}
-const fqIdlePc=p=>flNum(p.inflight_count)===0&&!(p.inflight||[]).length&&!(flNum(p.queue_depth)>0);
 function fqMarkIdle(html,idle,key){return idle?html.replace('<article class="fl-card ','<article class="fl-card fl-idle '):html}
-function fqWoke(){
-  const now=new Set();document.querySelectorAll('#fl-grid>.fl-card,#fl-pcs>.fl-card').forEach(el=>{if(el.classList.contains('fl-idle'))now.add(el.dataset.k);else if(FQ.idle.has(el.dataset.k)&&!flReduced()){el.classList.add('fq-woke');el.addEventListener('animationend',()=>el.classList.remove('fq-woke'),{once:true})}});
-  FQ.idle=now;
-}
 /* FLEET-QUEUE-END */
 /* FLEET-BOXES-BEGIN: every request is one brick for its whole life, keyed by request id and kept as the same DOM
-   node: it arrives in the top queue (shown there for at least BX_HOLD_MS even when routed at once), flies to the
-   exact GPU / PC shelf that runs it, turns green or red when it really ends, then flies to the Completed tray.
+   node: it arrives in the top queue (the only queue: shown there for at least BX_HOLD_MS even when routed at once,
+   and for as long as a site has it without naming the PC), flies to the exact GPU / PC shelf that runs it, turns green or red when it really ends, then flies to the Completed tray.
    Motion only follows the feed: a brick moves when its request changes state, nothing is simulated. */
-const BX={els:new Map(),recs:new Map(),retired:new Map(),air:0,stagger:0,ghosts:new Set()};
+const BX={els:new Map(),recs:new Map(),retired:new Map(),air:0,stagger:0,ghosts:new Set(),guess:new Map()};
 const BX_HOLD_MS=1200,BX_END_MS=900,BX_FAIL_MS=1800,BX_SHED_MS=3000,BX_TRAY=14,BX_MAX_AIR=40,BX_FRESH_S=20,BX_EASE='cubic-bezier(.2,.8,.2,1)';
 const bxLat=ms=>ms==null?null:ms<10000?(ms/1000).toFixed(1)+'s':dur(ms/1000);
 /* Feed -> one entry per request id: running on a card shelf, waiting in the queue, or ended. */
@@ -2905,13 +2808,36 @@ function bxFeed(live,epoch){
     feed.set(k,{slot,model:x.model,since:epoch-(flNum(x.elapsed_s)||0),state:x.state==='routed'?'route':'run',chip:x,route:routes.get(k)||null})};
   for(const h of live.hosts||[])for(const x of h.inflight||[])run('h:'+h.name,x);
   for(const p of live.pcs||[])for(const x of p.inflight||[])run('p:'+flPcKey(p),x);
-  for(const s of live.sites||[])for(const x of s.inflight||[])run('s:'+s.name,x);
+  // a request its site accepted, PC not named: it stays in the top queue ("routing") unless the site's own busy report leaves one PC
+  const guess=bxSiteGuess(live);
+  for(const s of live.sites||[])for(const x of s.inflight||[]){const k=String(x.request_id||x.short_id||'');run(guess.get(k)||'q',x);const f=feed.get(k);if(f&&f.chip===x){f.site=s.name;f.guessed=guess.has(k)}}
   for(const x of live.unattributed_inflight||[])run('q',x);
   for(const it of FQ.items)if(!feed.has(it.key))feed.set(it.key,{slot:'q',wait:true,item:it,model:it.model,since:it.since,
     state:it.kind==='diagnostic'?(it.status==='running'?'run':'wait'):'wait',route:routes.get(it.key)||null});
   for(const [k,r] of routes)if(!feed.has(k)&&(r.state==='finished'||r.state==='error'))
     feed.set(k,{ended:true,route:r,model:r.model,outcome:r.state==='finished'?'ok':r.outcome==='shed'?'shed':'fail',endTs:r.finished_at||r.ts});
   return {feed,routes};
+}
+/* Old site builds never tell the hub which PC took a request. The site still reports each PC busy and what it has
+   loaded, so a request goes to the one PC of its site that is busy with an unnamed task and holds that model; when
+   that is not exactly one PC it stays in the queue until it ends. A guess is kept while that PC stays busy. */
+function bxSiteGuess(live){
+  const out=new Map(),left=new Map(),all=new Set();
+  for(const s of live.sites||[]){
+    const R=s.inflight||[],P=(live.pcs||[]).filter(p=>p.site===s.name&&flNum(p.inflight_unmatched)>0),key=x=>String(x.request_id||x.short_id||'');
+    for(const p of P)left.set('p:'+flPcKey(p),p.inflight_unmatched);
+    for(const x of R){all.add(key(x));const g=BX.guess.get(key(x));if(g&&left.get(g)>0){out.set(key(x),g);left.set(g,left.get(g)-1)}}
+    for(const x of R){
+      if(!key(x)||out.has(key(x)))continue;
+      const m=flCanon(x.model),same=R.filter(y=>!out.has(key(y))&&flCanon(y.model)===m).length;
+      const c=P.filter(p=>left.get('p:'+flPcKey(p))>0&&(p.loaded_models==null?P.length===1:p.loaded_models.map(flCanon).includes(m)));
+      if(c.length!==1||same>left.get('p:'+flPcKey(c[0])))continue;
+      const g='p:'+flPcKey(c[0]);out.set(key(x),g);left.set(g,left.get(g)-1);
+    }
+  }
+  for(const k of [...BX.guess.keys()])if(!all.has(k))BX.guess.delete(k);
+  for(const [k,g] of out)BX.guess.set(k,g);
+  return out;
 }
 /* Client of a routed request: only when exactly one routing decision matches its model, host and queue time. */
 function bxClient(r,live){
@@ -2920,7 +2846,7 @@ function bxClient(r,live){
   return d.length===1?d[0].client:null;
 }
 function bxPlan(live,epoch,motion,now){
-  const {feed}=bxFeed(live,epoch),places=new Map(),html=new Map(),busy=new Set(),primed=motion;
+  const {feed}=bxFeed(live,epoch),places=new Map(),html=new Map(),busy=new Set(),taken=new Map(),primed=motion;
   let wake=Infinity;const wakeAt=t=>{if(t>now&&t<wake)wake=t};
   // a waiting brick known only by its queue time takes the request id once the route names it (same node, no pop)
   for(const [k,f] of feed){
@@ -2938,7 +2864,7 @@ function bxPlan(live,epoch,motion,now){
       else if(primed&&!f.wait&&age<=BX_FRESH_S)rec.holdUntil=now+BX_HOLD_MS;   // seen first: show it in the queue before it moves
       BX.recs.set(k,rec);
     }
-    rec.model=f.model||rec.model;rec.route=f.route||rec.route;rec.item=f.item||null;rec.chip=f.chip||null;
+    rec.model=f.model||rec.model;rec.route=f.route||rec.route;rec.item=f.item||null;rec.chip=f.chip||null;rec.site=f.site||(f.ended?rec.site:null);rec.guessed=!!f.guessed;
     let place,state=f.state,since=f.since;
     if(f.ended){
       rec.outcome=f.outcome;if(rec.endAt==null)rec.endAt=now;
@@ -2948,12 +2874,13 @@ function bxPlan(live,epoch,motion,now){
       else{place=f.outcome==='shed'?'q':(rec.slot||bxRouteSlot(f.route,live)||'q');state=f.outcome;wakeAt(t0+stay)}
       since=null;if(place==='tray')state=f.outcome;
     }else if(now<(rec.holdUntil||0)){place='q';state='route';wakeAt(rec.holdUntil);const r=f.route;if(r&&r.queued_at&&live.ts)since=epoch-(live.ts-r.queued_at)}
-    else{place=f.slot;rec.slot=f.slot}
+    else{place=f.slot;if(place!=='q')rec.slot=place;else if(f.site)state='route';
+      if(f.site&&place!=='q')taken.set(place,(taken.get(place)||0)+1)}
     rec.state=state;rec.place=place;
     if(place!=='q'&&place!=='tray')busy.add(place);
     const lat=rec.route&&rec.route.latency_ms,tray=place==='tray';
     const brick=rec.item&&place==='q'?fqBoxHTML({...rec.item,state}):taskBrick({k,model:rec.model,since:tray?null:since,time:tray||f.ended?bxLat(lat):null,
-      state:tray&&rec.outcome==='gone'?'gone':state,cls:(tray?'sm ':'')+(place==='q'?'fb-q':'fb-c'),aria:(rec.model||'request')+' · '+bxStateText(rec)});
+      state:tray&&rec.outcome==='gone'?'gone':state,cls:place==='q'?'fb-q':'fb-c',aria:(rec.model||'request')+' · '+bxStateText(rec)});
     html.set(k,brick);
     if(!places.has(place))places.set(place,[]);places.get(place).push(k);
   }
@@ -2962,7 +2889,7 @@ function bxPlan(live,epoch,motion,now){
     if(feed.has(k))continue;
     if(!primed){BX.recs.delete(k);continue}
     if(rec.phase!=='tray'){rec.phase='tray';rec.trayAt=now;rec.outcome='gone';rec.state='gone'}
-    html.set(k,taskBrick({k,model:rec.model,state:rec.outcome==='gone'?'gone':rec.outcome||'ok',cls:'sm fb-c',time:bxLat(rec.route&&rec.route.latency_ms),aria:(rec.model||'request')+' · '+bxStateText(rec)}));
+    html.set(k,taskBrick({k,model:rec.model,state:rec.outcome==='gone'?'gone':rec.outcome||'ok',cls:'fb-c',time:bxLat(rec.route&&rec.route.latency_ms),aria:(rec.model||'request')+' · '+bxStateText(rec)}));
     if(!places.has('tray'))places.set('tray',[]);places.get('tray').push(k);
   }
   for(const k of [...BX.retired.keys()])if(!feed.has(k))BX.retired.delete(k);
@@ -2973,7 +2900,7 @@ function bxPlan(live,epoch,motion,now){
   for(const k of tray.slice(BX_TRAY)){BX.recs.delete(k);BX.retired.set(k,now);html.delete(k)}
   places.set('tray',tray.slice(0,BX_TRAY));
   if(wake<Infinity)flWakeAt(wake+20);
-  return {places,html,busy};
+  return {places,html,busy,taken};
 }
 /* The card a finished request ran on, from its route (a request can start and end between two polls). */
 function bxRouteSlot(r,live){
@@ -2996,6 +2923,7 @@ function bxFields(rec){
   const r=rec.route,c=rec.chip,live=FL.live,now=Date.now()/1000;
   const dev=(r&&r.device_name)||null,gpu=r&&r.gpu_index!=null?r.gpu_index:c&&c.gpu_index!=null?c.gpu_index:null,client=bxClient(r,live),tps=c&&flNum(c.tokens_per_s);
   return [['State',bxStateText(rec)],...(client?[['Client',client]]:[]),...(dev?[['Device',dev+(gpu!=null?' · GPU '+gpu:'')]]:[]),
+    ...(rec.site?[['Site',rec.site+(rec.place==='q'&&!rec.outcome?' · PC not named yet':'')]]:[]),...(rec.guessed?[['PC match','the only PC its site reports busy with this model']]:[]),
     ...(r&&r.wait_ms!=null?[['Wait',fmtMs(r.wait_ms)]]:[]),...(c&&c.elapsed_s!=null&&rec.state!=='ok'?[['Running',dur(flNum(c.elapsed_s)||0)]]:[]),
     ...(r&&r.latency_ms!=null?[['Latency',fmtMs(r.latency_ms)]]:[]),...(tps!=null?[['Speed',Math.round(tps)+' tok/s']]:[]),
     ...(r&&(r.from_device_name||r.from_device)?[['Fallback','from '+(r.from_device_name||r.from_device)]]:[]),
@@ -3059,7 +2987,7 @@ function bxAnimate(before,after){
 function bxFlight(el,from,to,ck){
   bxCancel(el);
   if(BX.air>=BX_MAX_AIR||!from.width||!to.width||!from.height)return;
-  const g=el.cloneNode(true);g.classList.remove('fb-hide');g.classList.add('fb-ghost',ck==='tray'?'fb-to-tray':'fb-to-card');g.removeAttribute('tabindex');g.setAttribute('aria-hidden','true');
+  const g=el.cloneNode(true);g.classList.remove('fb-hide');g.classList.add('fb-ghost',ck==='tray'?'fb-to-tray':'fb-to-card');g.removeAttribute('tabindex');g.setAttribute('aria-hidden','true');g.dataset.to=ck;
   Object.assign(g.style,{left:to.left+'px',top:to.top+'px',width:to.width+'px',height:to.height+'px'});
   document.body.append(g);BX.ghosts.add(g);el.classList.add('fb-hide');el._ghost=g;BX.air++;
   const dx=from.left-to.left,dy=from.top-to.top,sx=from.width/to.width,sy=from.height/to.height,dist=Math.hypot(dx,dy);
@@ -3300,11 +3228,22 @@ function renderHeader(){
 }
 
 /* ---------- loop ---------- */
+/* Stale page guard: the feeds carry the server's page version. When it differs from the one this page was loaded
+   with, reload once (never twice for the same version, never while a brick is dragged, a field is being typed in or
+   a test batch is being started). */
+const PAGE_BUILD='__PAGE_BUILD__';
+function pageBuildCheck(b){
+  if(typeof b!=='string'||!b||b===PAGE_BUILD||/^__/.test(PAGE_BUILD))return false;
+  const a=document.activeElement;
+  if(FQ.drag||TEST_PENDING.size||(a&&/^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName)))return false;
+  try{if(sessionStorage.getItem('fleetPageReloadedFor')===b)return false;sessionStorage.setItem('fleetPageReloadedFor',b)}catch(_){return false}
+  location.reload();return true;
+}
 async function loadHistory(){try{const h=await (await fetch('/gpu/history',{cache:'no-store'})).json();HIST=h.series||{};if(tab==='overview'){renderGpuPanels();renderOverviewGpu()}}catch(e){}}
 async function tick(){
   try{
     const [r]=await Promise.all([fetch('/gpu/overview',{cache:'no-store'}),((['overview','live','nodes','tests','models'].includes(tab)||!$('#device-detail').classList.contains('hide'))?refreshDevices():Promise.resolve())]);if(!r.ok)throw new Error('HTTP '+r.status);
-    OV=await r.json();settleOnline(OV.hosts,'o:');lastOk=Date.now();
+    OV=await r.json();settleOnline(OV.hosts,'o:');lastOk=Date.now();if(pageBuildCheck(OV.page_build))return;
     renderHeader();
     if(tab==='overview'){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);renderGpuPanels()}
     if(tab==='models'){await loadRouterStats();renderModels()}
@@ -3378,3 +3317,10 @@ DASHBOARD_UI_OVERRIDES = """
 
 """
 DASHBOARD_HTML = DASHBOARD_HTML.replace("</style>", DS_CSS + DASHBOARD_UI_OVERRIDES + "</style>", 1)
+
+# Page version: a short hash of the page itself. The page carries it, /gpu/overview and /fleet/live repeat it, and an
+# open page reloads once when the server starts serving a different one (after a restart with new code).
+import hashlib  # noqa: E402
+
+PAGE_BUILD = hashlib.sha256(DASHBOARD_HTML.encode("utf-8")).hexdigest()[:12]
+DASHBOARD_HTML = DASHBOARD_HTML.replace("__PAGE_BUILD__", PAGE_BUILD)

@@ -326,7 +326,7 @@ const pc=(o)=>({id:'medianet1',name:'medianet1',site:'medianet-vm',reported:true
 
 // --- PC card: GTX 1650 4 GB
 let h=flPcCardHTML(pc({}),epoch);
-assert(h.includes('fl-card')&&h.includes('data-k="medianet-vm/medianet1"')&&h.includes('data-anchor="medianet1"')&&!h.includes('fl-anchor'));
+assert(h.includes('fl-card')&&h.includes('data-k="medianet-vm/medianet1"')&&h.includes('data-anchor="medianet1"')&&h.includes('class="fl-card fl-anchor ws-'))   // the same card element as a home GPU host;
 assert(h.includes('>Ready<')&&h.includes('p-ok')&&h.includes('ws-available'));
 assert(h.includes('GPU 0 · GTX 1650')&&h.includes('<b>1.5</b> / 4 GB')&&h.includes('55°C')&&h.includes('util 40%')&&h.includes('fl-vram'));
 assert(h.includes('fl-shelf')&&h.includes('data-slot="p:medianet-vm/medianet1"'));
@@ -357,51 +357,30 @@ assert(h.includes('>No report<')&&!/not collected|In-flight/.test(visible(h)));n
 // --- escaping
 h=flPcCardHTML(pc({name:'<b>x</b>',id:'a"b',site:'<i>s',gpus:[gpuT('<script>alert(1)</script>',4096,1,1,1)]}),epoch);
 assert(!h.includes('<script>')&&!h.includes('<b>x</b>')&&h.includes('&lt;b&gt;x&lt;/b&gt;')&&h.includes('&lt;script&gt;')&&!h.includes('data-k="<'));
-// --- section heading; site shelf only while it carries requests
-const pcs=[pc({}),pc({id:'medianet2',name:'medianet2',state:'in_use',inflight_count:1}),pc({id:'medianet3',name:'medianet3',online:false,state:'offline'}),
-  pc({id:'medianet4',name:'medianet4',reported:false,online:null,state:'not_reported'})];
-const site={name:'medianet-vm',online:true,pcs_total:4,pcs_online:2,pcs_reported:3,inflight_count:2,last_route:null,
-  inflight:[{request_id:'v1',model:'gemma3:4b',elapsed_s:8},{request_id:'v2',model:'<img src=x>',elapsed_s:4}]};
-h=flPcHeadHTML(pcs,[site],epoch);
-assert(h.includes('Medianet PCs <span>2 of 4 online · 1 serving</span>'),h);
-assert(h.includes('data-slot="s:medianet-vm"')&&h.includes('data-k="v1"')&&h.includes('gemma3:4b')&&!h.includes('<img')&&!h.includes('fl-card'));
-h=flPcHeadHTML(pcs,[{...site,inflight_count:0,inflight:[],online:false}],epoch);
-assert(h.includes('controller offline')&&!h.includes('class="bk fb'));noBad(h);
-// the site row is always there (it never pops in or out); with nothing waiting its shelf is just empty
-h=flPcHeadHTML(pcs,[{...site,inflight_count:0,inflight:[]}],epoch);assert(h.includes('fl-pcnote')&&h.includes('data-slot="s:'+site.name+'"')&&!h.includes('class="bk fb'),h);
+// --- no site section: the heading and the per-site queue row are gone (one queue, one fleet)
+assert.equal(typeof flPcHeadHTML,'undefined');
 
-// --- machine card with two GPU sections: one header pill that says each GPU, a pill per GPU, a shelf per GPU
+// --- every GPU host is its own card (the same card as any machine): vulcan-g0 and vulcan-g1, never a nested "Vulcan" card
 const hostV=(name,inflight,slots,gpu,q)=>({name,inflight,slots,online:true,state:'up',gpus:[gpu],loaded:[{name:'qwen3:8b'}],perf:{tok_s_p50:40},queue:{depth:q}});
 const g0={key:'Vulcan g0',name:'Vulcan g0',host:hostV('Vulcan g0',2,2,gpuT('NVIDIA GeForce RTX 3060',12288,6000,60,66),1),
   live:{slots:2,inflight_count:2,queue_depth:1,gpu_index:0,inflight_unmatched:0,inflight:[{request_id:'a1',model:'qwen3:8b',elapsed_s:5,gpu_index:0,state:'started',outcome:'routed'}]}};
 const g1={key:'Vulcan g1',name:'Vulcan g1',host:hostV('Vulcan g1',0,2,gpuT('NVIDIA GeForce RTX 3060',12288,4000,10,50),0),
   live:{slots:2,inflight_count:0,queue_depth:0,gpu_index:1,inflight_unmatched:0,inflight:[]}};
 g1.host.gpus[0].index=1;g0.host.gpus[0].index=0;
-h=flCardHTML({key:'machine:vulcan',name:'Vulcan',members:[g0,g1]},epoch,null,new Map());
+h=flCardHTML(g0,epoch);
 assert.equal((h.match(/<article/g)||[]).length,1);
-assert(h.includes('class="fl-card fl-anchor ws-busy"')&&h.includes('data-k="machine:vulcan"')&&h.includes('<h4 title="Vulcan">Vulcan</h4>'));
-assert(h.includes('title="g0 serving · g1 ready">Serving 2/4<'),h);
-assert.equal((h.match(/<section class="fl-sec"/g)||[]).length,2);
-assert(h.includes('data-slot="h:Vulcan g0"')&&h.includes('data-slot="h:Vulcan g1"')&&h.includes('GPU 0 · RTX 3060')&&h.includes('GPU 1 · RTX 3060'));
-assert(h.includes('2 / 2')&&h.includes('0 / 2')&&!h.includes('waiting')&&!h.includes('in flight'));
-assert((h.match(/class="bk fb /g)||[]).length===1&&h.includes('<b>5.9</b> / 12 GB')&&(h.match(/data-model="qwen3:8b"/g)||[]).length===2);noBad(h);
+assert(h.includes('class="fl-card fl-anchor ws-busy"')&&h.includes('data-k="Vulcan g0"')&&h.includes('<h4 title="Vulcan g0">Vulcan g0</h4>'),h);
+assert(!h.includes('fl-sec')&&h.includes('data-slot="h:Vulcan g0"')&&h.includes('GPU 0 · RTX 3060')&&h.includes('2 / 2')&&!h.includes('waiting')&&!h.includes('in flight'));
+assert((h.match(/class="bk fb /g)||[]).length===1&&h.includes('<b>5.9</b> / 12 GB')&&(h.match(/data-model="qwen3:8b"/g)||[]).length===1);noBad(h);
+h=flCardHTML(g1,epoch);
+assert(h.includes('ws-available')&&h.includes('data-k="Vulcan g1"')&&h.includes('data-slot="h:Vulcan g1"')&&h.includes('GPU 1 · RTX 3060')&&h.includes('0 / 2')&&h.includes('40 tok/s'));
 // unknown slots: no slot bar, no placeholder
 const g1u={...g1,host:{...g1.host,slots:null,inflight:null,queue:{}},live:{...g1.live,slots:null,inflight_count:null,queue_depth:null}};
-h=flCardHTML({key:'k',name:'V',members:[g0,g1u]},epoch,null,null);
-assert(!h.includes('not collected')&&(h.match(/class="fl-slots"/g)||[]).length===1);
-h=flCardHTML({key:'k',name:'V',members:[g0,{...g1,host:{...g1.host,online:false}}]},epoch,null,null);
-assert(h.includes('g1 offline')&&h.includes('ws-busy'));
-// single-section card looks like a plain card: no sub-header, no section
-h=flCardHTML({key:'machine:s',name:'Sonic',members:[g1]},epoch,null,null);
-assert(!h.includes('fl-sec')&&!h.includes('fl-sechead')&&h.includes('0 / 2')&&h.includes('fl-shelf')&&h.includes('40 tok/s'));
+h=flCardHTML(g1u,epoch);
+assert(!h.includes('not collected')&&!h.includes('class="fl-slots"'));
 assert(flCardHTML(g0,epoch,null,[]).includes('2 / 2'));
-// machines grouping from the feed
-const hostCards=[{key:'Vulcan g0',name:'Vulcan g0'},{key:'Vulcan g1',name:'Vulcan g1'},{key:'Sonic',name:'Sonic'},{key:'Lone',name:'Lone'}];
-const ms=flMachines({machines:[{key:'machine:vulcan',name:'Vulcan',hosts:['Vulcan g0','Vulcan g1']},{key:'host:s',name:'Sonic',hosts:['Sonic']}]},hostCards);
-assert.deepEqual(ms.map(m=>[m.key,m.members.map(x=>x.name)]),[['machine:vulcan',['Vulcan g0','Vulcan g1']],['host:s',['Sonic']],['Lone',['Lone']]]);
-assert.deepEqual(flMachines(null,hostCards).map(m=>m.key),['Vulcan g0','Vulcan g1','Sonic','Lone']);
-// KPIs count member hosts
-assert(flKpis({collected:{queue:true},queue:{depth:0,entries:[]},decisions:[]},[{members:[g0,g1]}]).includes('of 4 slots'));
+// KPIs count every GPU host
+assert(flKpis({collected:{queue:true},queue:{depth:0,entries:[]},decisions:[]},[g0,g1]).includes('of 4 slots'));
 console.log('render ok');
 """
 
@@ -431,9 +410,12 @@ def test_page_pc_and_machine_card_rendering():
 
 
 def test_page_layout_markers_and_no_inner_scroll_for_pc_grid():
-    for needle in ('id="fl-pcsec"', 'id="fl-pchead"', 'id="fl-pcs"', 'id="fl-grid"'):
+    for needle in ('id="fl-queue"', 'id="fl-grid"', 'id="fl-idle"', 'id="fl-tray"'):
         assert needle in DASHBOARD_HTML
-    assert DASHBOARD_HTML.index('id="fl-grid"') < DASHBOARD_HTML.index('id="fl-pcs"') < DASHBOARD_HTML.index('id="fl-unrep"')
+    for gone in ('id="fl-pcsec"', 'id="fl-pchead"', 'id="fl-pcs"', 'id="fl-pcidle"'):     # one fleet: no cafe section
+        assert gone not in DASHBOARD_HTML
+    assert (DASHBOARD_HTML.index('id="fl-queue"') < DASHBOARD_HTML.index('id="fl-grid"') < DASHBOARD_HTML.index('id="fl-idle"')
+            < DASHBOARD_HTML.index('id="fl-unrep"') < DASHBOARD_HTML.index('id="fl-tray"'))
     css = DASHBOARD_HTML[DASHBOARD_HTML.index('id="fleet-live-css"'):]
     css = css[:css.index("</style>")]
     for selector, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
@@ -443,7 +425,7 @@ def test_page_layout_markers_and_no_inner_scroll_for_pc_grid():
         assert gone not in DASHBOARD_HTML
     block = DASHBOARD_HTML[DASHBOARD_HTML.index("FLEET-LIVE-BEGIN"):DASHBOARD_HTML.index("FLEET-LIVE-END")]
     assert '"' * 3 not in DASHBOARD_HTML
-    assert "flCardFlip" in block and 'id="fl-pcidle"' in DASHBOARD_HTML and ".fl-pc[" not in block
+    assert "flCardFlip" in block and ".fl-pc[" not in block
     assert "prefers-reduced-motion" in css and "max-width:760px" in css
 
 

@@ -34,6 +34,7 @@ from starlette.background import BackgroundTask
 from pathlib import Path
 
 from gpu_monitor import FleetMonitor, read_local_gpus, DASHBOARD_HTML, inventory_report, reported_num_parallel
+from dashboard_page import PAGE_BUILD
 import gpu_monitor
 import device_select
 import cf_keepalive
@@ -1945,7 +1946,7 @@ def _build_app() -> FastAPI:
         queue["clients_waiting"] = len(q.get("clients_waiting") or [])
         return {"ts": time.time(), "status": view.get("status"), "hosts_up": view.get("hosts_up"),
                 "hosts_total": view.get("hosts_total"), "routing_policy": view.get("routing_policy"),
-                "hosts": hosts, "queue": queue, "stats": stats}
+                "hosts": hosts, "queue": queue, "stats": stats, "page_build": PAGE_BUILD}
 
     @app.get("/gpu/nodes")
     async def gpu_nodes():
@@ -2128,7 +2129,9 @@ def _build_app() -> FastAPI:
         except Exception:
             devices = None
         collected = fleet_live_view.collect(state.get("gpu"), state.get("queue"), _fleet_view(), _dash_name_of(), devices)
-        return await asyncio.to_thread(fleet_live_view.build, dash.db_path, collected, _dash_name_of(), limit=limit)
+        live = await asyncio.to_thread(fleet_live_view.build, dash.db_path, collected, _dash_name_of(), limit=limit)
+        live["page_build"] = PAGE_BUILD          # an open page reloads once when this differs from the one it was loaded with
+        return live
 
     @app.get("/gpu/events")
     async def gpu_events(limit: int = 50, kind: str = "", exclude: str = "gpu_ingest"):
