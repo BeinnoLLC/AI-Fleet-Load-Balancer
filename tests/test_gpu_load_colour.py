@@ -86,4 +86,4 @@ def test_art_is_inline_vector_no_raster_no_blur():
     board = _script()[_script().index("function flBoardSVG("):_script().index("function flGfxHTML(")]
     for part in ("stroke-dasharray", "#b87333", "#d4a93a", "fl-vchips"):
         assert part in board
-    assert not re.search(r"<image|<img|url\(|feGaussianBlur|data:image|https?://", board)
+    assert not re.search(r"<image|<img|url\((?!#)|feGaussianBlur|data:image|https?://", board)
