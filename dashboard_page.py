@@ -682,9 +682,35 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 @media(max-width:760px){.fq-hint{display:none}}
 /* one fleet, two zones: every machine with fleet work on top (big cards), every other machine as a compact tile below */
 #fleet-live .fl-grid.fl-work,#fleet-live .fl-grid.fl-idlegrid{grid-auto-flow:row;align-items:start;margin-top:18px}
-#fleet-live .fl-grid.fl-work{grid-template-columns:repeat(auto-fill,minmax(min(100%,330px),1fr));gap:16px}
+#fleet-live .fl-grid.fl-work{grid-template-columns:repeat(auto-fill,minmax(min(100%,260px),1fr));gap:16px}
 #fleet-live .fl-grid.fl-idlegrid{grid-template-columns:repeat(auto-fill,minmax(min(100%,172px),1fr));gap:10px}
 #fleet-live .fl-grid>.fl-card{grid-column:auto!important;min-width:0}
+/* A machine with work is a BIG card: two idle-tile columns wide (one full-width column on a narrow screen), roomier type, job details */
+#fleet-live .fl-grid.fl-work>.fl-card.fl-big{grid-column:span 2!important;padding:16px 18px;gap:14px}
+@media(max-width:720px){#fleet-live .fl-grid.fl-work>.fl-card.fl-big{grid-column:1/-1!important}}
+.fl-card.fl-big header h4{font-size:1.05rem}
+.fl-jobs{display:grid;gap:8px}
+.fl-job{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:6px 14px;align-items:center;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--blue) 8%,var(--card));border:1px solid color-mix(in srgb,var(--blue) 22%,var(--line))}
+.fl-job.pad{border-style:dashed}
+.fl-job .fl-jt,.fl-job .fl-js,.fl-job .fl-jst{font-size:.82rem;white-space:nowrap;font-variant-numeric:tabular-nums}
+.fl-job .fl-jt b,.fl-job .fl-js b{font-size:.98rem}
+.fl-job .fl-jst{color:var(--muted-foreground)}
+.fl-jmodel{font:600 .95rem/1.3 "Geist Mono",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.fl-nojob{font-size:.82rem;color:var(--muted-foreground)}
+.fl-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:10px 16px;margin:0}
+.fl-stats>div{min-width:0}.fl-stats dt{font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted-foreground);margin:0}
+.fl-stats dd{margin:2px 0 0;font-size:.92rem;font-weight:600;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fl-stats dd.fl-lr{white-space:normal;font-size:.84rem;line-height:1.35}.fl-stats dd small{font-weight:400;color:var(--muted-foreground)}
+@media(max-width:460px){.fl-job{grid-template-columns:minmax(0,1fr) auto}}
+.pill.p-info::before{background:var(--blue)}.pill.p-dim::before{background:var(--muted-foreground)}
+.fl-done{margin-left:auto;margin-right:8px;font-size:.7rem;font-weight:600;color:var(--muted-foreground);background:var(--muted);border-radius:999px;padding:1px 8px;white-space:nowrap;align-self:center}.fl-done.dim{opacity:.6;font-weight:400}.fl-done .bad{color:var(--destructive,#e5484d)}
+.fl-done.fire{color:#ff9a3c;background:rgba(255,120,30,.14)}.fl-done.fire-3{color:#ffb15a}
+/* Fire: a glowing halo on a ::after layer (out of flow, no layout shift); only opacity animates */
+.fl-card.fl-fire{border-color:rgba(255,140,40,.6)}
+.fl-card.fl-fire::after{content:"";position:absolute;inset:-3px;border-radius:15px;pointer-events:none;border:1px solid rgba(255,150,50,.75);box-shadow:0 0 10px 1px rgba(255,120,30,.45),0 0 24px 4px rgba(255,70,0,.2);opacity:.8;animation:fl-flame 1.8s ease-in-out infinite alternate}
+.fl-card.fl-fire-2::after{box-shadow:0 0 14px 2px rgba(255,130,30,.6),0 0 32px 8px rgba(255,70,0,.3);animation-duration:1.25s}
+.fl-card.fl-fire-3::after{border-width:2px;border-color:rgba(255,190,70,.9);box-shadow:0 0 18px 3px rgba(255,150,40,.75),0 0 44px 12px rgba(255,60,0,.38);animation-duration:.8s}
+@keyframes fl-flame{0%{opacity:.55}35%{opacity:1}60%{opacity:.7}100%{opacity:.95}}
+@media (prefers-reduced-motion:reduce){.fl-card.fl-fire::after{animation:none;opacity:.9}}
 #fleet-live .fl-grid:empty{display:none}
 #fleet-live .fl-card h4{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #fleet-live .fl-card header .pill{flex:none;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -2353,30 +2379,64 @@ function flLoadedNames(loaded,running){
 /* ONE card for every machine. A home GPU host (each GPU host is its own machine: vulcan-g0, vulcan-g1) and a cafe PC
    are both turned into the same "unit" and drawn by flUnitHTML: name + state, slot bar, shelf (task bricks, landing
    pad, loaded-model bricks), GPU lines, speed. A value that is not known is left out; nothing depends on the site. */
+/* Small count badge: requests completed today (tooltip: last 24 h and failures), from the route events. null = not collected.
+   The cards with the highest recent throughput (>= FL_FIRE_MIN completions in 15 min, top FL_FIRE_TOP) get a fire tier 1-3. */
+const FL_FIRE_MIN=5,FL_FIRE_TOP=3;
+let flFire=new Map();
+const flFireTier=n=>n>=30?3:n>=15?2:n>=FL_FIRE_MIN?1:0;
+const flFireCls=key=>{const t=flFire.get(key);return t?' fl-fire fl-fire-'+t:''};
+function flFireMap(items){return new Map(items.filter(([k,n])=>Number.isFinite(n)&&n>=FL_FIRE_MIN).sort((a,b)=>b[1]-a[1]).slice(0,FL_FIRE_TOP).map(([k,n])=>[k,flFireTier(n)]))}
+function flDoneHTML(d,key){
+  if(!d||!['today','day','failed_today','failed_day'].every(k=>Number.isFinite(d[k])))return '<span class="fl-done dim" title="completed count unavailable">✓ —</span>';
+  const f=d.failed_today>0?' <span class="bad">· '+d.failed_today+' failed</span>':'',fire=flFire.get(key),rc=Number.isFinite(d.recent)?' · '+d.recent+' in the last 15 min':'';
+  return '<span class="fl-done'+(fire?' fire fire-'+fire:'')+'" title="'+esc(d.today+' completed today · '+d.day+' in the last 24 h · '+d.failed_today+' failed today · '+d.failed_day+' failed in 24 h'+rc)+'">'+(fire?'🔥 ':'')+'✓ '+d.today+' today'+f+'</span>';
+}
 function flHostUnit(c){
   const d=flMemberData(c),l=d.l,h=d.h,inflight=(l&&l.inflight)||[];
   const pad=l&&flNum(l.inflight_unmatched)>0?l.inflight_unmatched:(!l&&d.used>0?d.used:0);
   const loaded=flLoadedNames(h&&Array.isArray(h.loaded)?h.loaded.map(x=>x.name):[],inflight.map(x=>x.model));
   return {key:c.key,name:c.name,anchor:c.key,slot:'h:'+c.name,S:h?workerState(h):{key:'unknown',cls:'p-dim',txt:'No report'},
     used:d.used,slots:d.slots,inflight,pad,padModel:pad===1&&loaded.length===1?loaded[0]:null,padWhy:'its route event has not reached the feed yet',
-    loaded,gpus:h?(h.gpus||[]):[],tps:flNum(d.perf.tok_s_p50),tip:'',dim:false,lock:null,note:''};
+    loaded,gpus:h?(h.gpus||[]):[],tps:flNum(d.perf.tok_s_p50),tpsNote:'median over the last hour',tip:'',dim:false,lock:null,note:'',
+    done:(l&&l.completed)||null,last:null,q:flNum(l&&l.queue_depth)};
 }
 function flPcUnit(p,site,taken){
   const S=flPcStatus(p),up=p.reported&&p.state!=='offline'&&p.state!=='unknown';
   const age=flNum(p.loaded_age_s),tps=flNum(p.tok_s_p50),ml=flPcModelsLine(p),locked=p.state==='user_active'?'customer active':null;
   return {key:flPcKey(p),name:p.name,anchor:p.name,slot:'p:'+flPcKey(p),S,used:flNum(p.inflight_count),slots:flNum(p.slots),inflight:p.inflight||[],
     pad:Math.max(0,(flNum(p.inflight_unmatched)||0)-(taken||0)),padModel:flPadModel(p,site),padWhy:'the '+(p.site||'site')+' controller has not named its request yet; the brick waits in the queue',
-    loaded:flLoadedNames(p.loaded_models||[],(p.inflight||[]).map(x=>x.model)),gpus:p.gpus||[],tps,
+    loaded:flLoadedNames(p.loaded_models||[],(p.inflight||[]).map(x=>x.model)),gpus:p.gpus||[],tps:flNum(p.tokens_per_s)??tps,
+    slotsRule:flNum(p.slots_rule),slotsNote:p.slots_rule_note||'',tpsNote:flNum(p.tokens_per_s)!=null?'speed of its last finished request':'median over the last hour',done:p.completed||null,last:p.last_route||null,q:flNum(p.queue_depth),
     tip:[p.site,ml==='models not collected'?null:ml,p.inflight_source?'in flight from '+p.inflight_source:null].filter(Boolean).join(' · '),
     dim:!!locked||!up,lock:locked,note:p.loaded_models!=null&&age!=null&&age>90?'as of '+flPcAge(age):''};
 }
+const flJobModel=m=>'<b class="fl-jmodel" title="'+esc((m||'model not named')+' · model running now')+'">'+esc(m?modelLabel(m):'model not named')+'</b>';
+const flAgo=ts=>Number.isFinite(ts)?dur(Date.now()/1000-ts)+' ago':null;
+/* What a busy machine is doing right now: one row per request (model, elapsed, speed, state), then the numbers that matter. */
+function flJobsHTML(u,epoch){
+  const spd=c=>{const t=flNum(c.tokens_per_s);return t!=null?'<b>'+Math.round(t)+' tok/s</b>':u.tps!=null?'<span title="'+esc(u.tpsNote||'')+'">~<b>'+Math.round(u.tps)+' tok/s</b></span>':'<b>— tok/s</b>'};
+  let rows=u.inflight.map(c=>{const el=flNum(c.elapsed_s)||0;
+    return '<div class="fl-job" data-k="job-'+esc(c.request_id||c.short_id||c.started_at)+'"><span>'+flJobModel(c.model)+'</span>'
+     +'<span class="fl-jt" title="time since the request started">⏱ <b data-el="'+(epoch-el).toFixed(1)+'">'+dur(el)+'</b></span><span class="fl-js">'+spd(c)+'</span>'
+     +'<span class="fl-jst">'+(c.state==='routed'?'starting':c.outcome==='cold_load'?'cold load':'running')+'</span></div>'}).join('');
+  if(u.pad>0)rows+='<div class="fl-job pad" data-k="job-pad" title="'+esc(u.padWhy)+'"><span>'+(u.padModel?flJobModel(u.padModel):'<span class="fl-nojob">A task is running here</span>')+(u.pad>1?' ×'+u.pad:'')
+     +'</span><span class="fl-jt">⏱ <b>—</b></span><span class="fl-js">'+(u.tps!=null?'<span title="'+esc(u.tpsNote||'')+'">~<b>'+Math.round(u.tps)+' tok/s</b></span>':'<b>— tok/s</b>')+'</span><span class="fl-jst">running</span></div>';
+  const used=u.used!=null?u.used:(u.inflight.length+(u.pad||0)),q=u.q!=null?u.q:u.qLocal,last=u.last||u.lastSeen;
+  const lastTxt=last?esc(last.outcome||'route')+' · '+esc(modelLabel(last.model||''))+(Number.isFinite(last.ts)?' · <small>'+esc(flAgo(last.ts))+'</small>':''):'<small>none yet</small>';
+  const stats='<dl class="fl-stats"><div><dt>In flight</dt><dd'+(u.slots==null&&u.slotsRule!=null?' title="'+esc(u.slotsNote||'')+'"':'')+'>'+used+' / '+(u.slots!=null?u.slots:u.slotsRule!=null?u.slotsRule:'—')+'</dd></div>'
+    +'<div><dt>Queue</dt><dd title="queued for this machine'+(u.qAll!=null?' · '+u.qAll+' queued in the whole fleet':'')+'">'+(q!=null?q:'—')+(u.qAll!=null?' <small>· fleet '+u.qAll+'</small>':'')+'</dd></div>'
+    +'<div><dt>Speed</dt><dd title="'+esc(u.tpsNote||'')+'">'+(u.tps!=null?Math.round(u.tps)+' tok/s':'—')+'</dd></div>'
+    +'<div><dt>Last route</dt><dd class="fl-lr" title="the last request this machine finished or failed">'+lastTxt+'</dd></div></dl>';
+  return '<div class="fl-jobs">'+(rows||'<div class="fl-nojob">Starting…</div>')+'</div>'+stats;
+}
 function flUnitHTML(u,epoch){
-  return '<article class="fl-card fl-anchor ws-'+u.S.key+'" data-k="'+esc(u.key)+'" data-anchor="'+esc(u.anchor)+'">'
-   +'<header><h4 title="'+esc(u.name+(u.tip?' · '+u.tip:''))+'">'+esc(u.name)+'</h4>'+flPill(u.S)+'</header>'
-   +flSlotsHTML(u.used,u.slots)
+  const big=!FL.compact&&(u.inflight.length>0||u.pad>0||u.S.key==='busy');   // a machine with work gets the big card with job details
+  return '<article class="fl-card fl-anchor ws-'+u.S.key+(big?' fl-big':'')+flFireCls(u.key)+'" data-k="'+esc(u.key)+'" data-anchor="'+esc(u.anchor)+'">'
+   +'<header><h4 title="'+esc(u.name+(u.tip?' · '+u.tip:''))+'">'+esc(u.name)+'</h4>'+flDoneHTML(u.done,u.key)+flPill(u.S)+'</header>'
+   +(big?flJobsHTML(u,epoch):flSlotsHTML(u.used,u.slots))
    +flShelf(u.slot,u.inflight.map(x=>flChipHTML(x,epoch)).join(''),u.loaded,{extra:flPadBrick(u.pad,u.padModel,u.padWhy),dim:u.dim,lock:u.lock,note:u.note,compact:FL.compact})
    +(u.gpus.length?'<div class="fl-gpus">'+u.gpus.map(g=>flGpuHTML(g)).join('')+'</div>':'')
-   +(u.tps!=null?'<div class="fl-foot"><span title="median over the last hour">'+Math.round(u.tps)+' tok/s</span></div>':'')+'</article>';
+   +(!big&&u.tps!=null?'<div class="fl-foot"><span title="median over the last hour">'+Math.round(u.tps)+' tok/s</span></div>':'')+'</article>';
 }
 const flCardHTML=(c,epoch)=>flUnitHTML(flHostUnit(c),epoch);
 const flPcCardHTML=(p,epoch,site,taken)=>flUnitHTML(flPcUnit(p,site,taken),epoch);
@@ -2576,6 +2636,11 @@ function flRender(){
   FL.hostKey=new Map(hostCards.map(c=>[c.name,c.key]));
   const units=hostCards.map(c=>Object.assign(flHostUnit(c),{tasks:flHostTasks(c,entries,plan.busy),util:flUtil(c.host&&c.host.gpus)}))
     .concat(pcs.map(p=>Object.assign(flPcUnit(p,siteOf.get(p.site),plan.taken.get('p:'+flPcKey(p))),{tasks:flPcTasks(p,plan.busy),util:flUtil(p.gpus)})));
+  const qOn=!!(live&&live.collected&&live.collected.queue),routesNow=(live&&live.routes)||[];
+  for(const u of units){   // per-machine queue and last route (feeds that do not name them are derived from the queue entries / route list)
+    u.qAll=qOn?entries.length:null;u.qLocal=qOn?entries.filter(e=>(e.targets||[]).includes(u.name)).length:null;
+    const r=routesNow.find(x=>x.device_name===u.name||x.pc===u.name);u.lastSeen=r&&(r.state==='finished'||r.state==='error')?{outcome:r.outcome||r.state,model:r.model,ts:r.ts}:null}
+  flFire=flFireMap(units.map(u=>[u.key,(u.done||{}).recent]));
   const work=units.filter(u=>flWorking('u:'+u.key,u.tasks,now)),idle=units.filter(u=>!work.includes(u));
   const workSorted=fqHoldOrder('u',work,u=>u.key,l=>flRankWork(l,FL.order,u=>[u.tasks,u.util]),FL_RANK_MS);FL.order=workSorted.map(u=>u.key);
   const idleSorted=flRankIdle(idle,u=>u.S.key);

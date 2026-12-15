@@ -369,7 +369,7 @@ const g1={key:'Vulcan g1',name:'Vulcan g1',host:hostV('Vulcan g1',0,2,gpuT('NVID
 g1.host.gpus[0].index=1;g0.host.gpus[0].index=0;
 h=flCardHTML(g0,epoch);
 assert.equal((h.match(/<article/g)||[]).length,1);
-assert(h.includes('class="fl-card fl-anchor ws-busy"')&&h.includes('data-k="Vulcan g0"')&&h.includes('<h4 title="Vulcan g0">Vulcan g0</h4>'),h);
+assert(h.includes('class="fl-card fl-anchor ws-busy fl-big"')&&h.includes('data-k="Vulcan g0"')&&h.includes('<h4 title="Vulcan g0">Vulcan g0</h4>'),h);
 assert(!h.includes('fl-sec')&&h.includes('data-slot="h:Vulcan g0"')&&h.includes('GPU 0 · RTX 3060')&&h.includes('2 / 2')&&!h.includes('waiting')&&!h.includes('in flight'));
 assert((h.match(/class="bk fb /g)||[]).length===1&&h.includes('<b>5.9</b> / 12 GB')&&(h.match(/data-model="qwen3:8b"/g)||[]).length===1);noBad(h);
 h=flCardHTML(g1,epoch);

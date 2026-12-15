@@ -113,6 +113,74 @@ def _read(db_path: str, sql: str, args: tuple) -> list:
         conn.close()
 
 
+COMPLETED_TTL_S = 20.0
+_COMPLETED_CACHE: dict = {}     # db_path -> (computed_at, max_event_id, result)
+RECENT_S = 900.0                # "recent throughput" window for the fire treatment: 15 min
+_ZERO = {"today": 0, "day": 0, "failed_today": 0, "failed_day": 0, "recent": 0}
+
+
+def _day_start(now: float) -> float:
+    lt = time.localtime(now)
+    return time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1))
+
+
+def completed_counts(db_path: str, now: float) -> Optional[dict]:
+    """Finished and failed requests per device / PC from the route events: {"devices": {id: counts}, "pcs": {name: counts}}.
+
+    One grouped query over the last 24 h, cached: it re-runs only after COMPLETED_TTL_S AND when new events exist,
+    so polling the Live feed never scans the table per render. None when the event log cannot be read
+    (or lacks SQLite JSON support): the badge then says "not collected"."""
+    try:
+        head = _read(db_path, "SELECT COALESCE(MAX(id),0) FROM events", ())[0][0]
+    except Exception:
+        return None
+    hit = _COMPLETED_CACHE.get(db_path)
+    if hit and (hit[1] == head or abs(now - hit[0]) < COMPLETED_TTL_S) and hit[0] <= now + 1:
+        return hit[2]
+    today = _day_start(now)
+    try:
+        j = lambda key: f"CASE WHEN json_valid(why) THEN json_extract(why,'$.{key}') END"
+        rows = _read(db_path,
+                     f"SELECT {j('device')}, {j('pc')}, {j('state')}, SUM(ts>=?), COUNT(*), SUM(ts>=?) FROM events "
+                     f"WHERE kind='route' AND ts>=? AND {j('state')} IN ('finished','error') GROUP BY 1,2,3",
+                     (today, now - RECENT_S, now - 86400))
+    except Exception:
+        return None
+    devices: dict = {}
+    pcs: dict = {}
+    for device, pc, state, n_today, n_day, n_recent in rows:
+        target = pcs.setdefault(pc, dict(_ZERO)) if isinstance(pc, str) and pc else (
+            devices.setdefault(device, dict(_ZERO)) if isinstance(device, str) and device else None)
+        if target is None:
+            continue
+        if state == "finished":
+            target["today"] += int(n_today or 0)
+            target["day"] += int(n_day or 0)
+            target["recent"] += int(n_recent or 0)
+        else:
+            target["failed_today"] += int(n_today or 0)
+            target["failed_day"] += int(n_day or 0)
+    result = {"devices": devices, "pcs": pcs, "today_start": today}
+    _COMPLETED_CACHE[db_path] = (now, head, result)
+    return result
+
+
+def _completed_for(counts: Optional[dict], *keys) -> Optional[dict]:
+    """Counts for the first known key (device id or PC name); zeros when the log was read but the key never completed a request."""
+    if counts is None:
+        return None
+    for table, key in keys:
+        if key and key in counts[table]:
+            return dict(counts[table][key])
+    return dict(_ZERO)
+
+
+def _sum_completed(items: list) -> Optional[dict]:
+    if not items or any(i is None for i in items):
+        return None
+    return {k: sum(i[k] for i in items) for k in _ZERO}
+
+
 def _decision_outcome(kind, upstream, why, status):
     text = (why or "").lower()
     if kind == "error":
@@ -572,6 +640,10 @@ def _totals(out_hosts: list, sites: list) -> dict:
             "site_inflight": _sum_or_none([_count(s.get("booked_count")) for s in sites]) if sites else 0}
 
 
+PC_SLOTS = 1      # a cafe PC runs one request at a time (the controller books one slot per PC)
+PC_SLOTS_SOURCE = "one request at a time per PC (controller rule)"
+
+
 def _build_pcs(roster: dict, routes: list, now: float, route_feed: bool, site_load: Optional[dict] = None) -> tuple:
     running = [r for r in routes if r["state"] in ("routed", "started") and not r["stale"]]
     pcs = []
@@ -581,7 +653,8 @@ def _build_pcs(roster: dict, routes: list, now: float, route_feed: bool, site_lo
                                                   key=lambda r: r["started_at"] or r["ts"], reverse=True)] if route_feed else []
         d = e["device"]
         base = {"id": e["id"], "name": e["name"], "site": e["site"], "inflight_source": "route events", "inflight_unmatched": None,
-                "slots": None, "queue_depth": None, "last_route": _last_route(mine)}
+                "slots": None, "slots_rule": PC_SLOTS, "slots_rule_note": PC_SLOTS_SOURCE, "queue_depth": None, "tokens_per_s": None,
+                "last_route": _last_route(mine)}
         if d is None:
             pcs.append({**base, "reported": False, "online": None, "state": "not_reported", "inference_ready": None,
                         "last_heartbeat": None, "gpus": [], "gpu_reported": False, "models_count": None,
@@ -599,6 +672,15 @@ def _build_pcs(roster: dict, routes: list, now: float, route_feed: bool, site_lo
             count, source, unmatched = ctl, INFLIGHT_BUSY_SOURCE, max(0, ctl - len(chips))
         else:
             count, source, unmatched = (len(chips) if route_feed else None), "route events", None
+        lj = d.get("last_job") if isinstance(d.get("last_job"), dict) else None
+        tps = _num(d.get("tokens_per_s"))
+        if tps is None and lj:
+            tps = _num(lj.get("tokens_per_s"))
+        slots_n = _num(d.get("slots"))
+        if slots_n and slots_n >= 1:
+            base["slots"] = int(slots_n)
+        base["tokens_per_s"] = round(tps, 1) if tps is not None and tps > 0 else None
+        base["last_job"] = lj
         pcs.append({**base, "reported": True, "online": hb is True,
                     "state": _pc_state(hb, states.get("user_active"), bool(chips) or (count or 0) >= 1),
                     "inference_ready": states.get("inference_ready") if isinstance(states.get("inference_ready"), bool) else None,
@@ -656,7 +738,8 @@ def _build_machines(out_hosts: list) -> list:
                          "hosts": [m["name"] for m in members],
                          "slots": _sum_or_none([m["slots"] for m in members]),
                          "inflight_count": _sum_or_none([m["inflight_count"] for m in members]),
-                         "queue_depth": _sum_or_none([m["queue_depth"] for m in members])})
+                         "queue_depth": _sum_or_none([m["queue_depth"] for m in members]),
+                         "completed": _sum_completed([m.get("completed") for m in members])})
     return machines
 
 
@@ -726,6 +809,7 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
     by_device: dict = {}
     for r in running:
         by_device.setdefault(r["device"], []).append(r)
+    counts = completed_counts(db_path, now)
     out_hosts = []
     for h in hosts:
         chips_src = sorted(by_device.pop(h["device_id"], []) if h["device_id"] else [], key=lambda r: r["started_at"] or r["ts"], reverse=True)
@@ -740,6 +824,7 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
                           "machine": h.get("machine") or h["name"],
                           "machine_key": h.get("machine_key") or "solo:" + str(h["name"]),
                           "gpu_index": h.get("gpu_index"),
+                          "completed": _completed_for(counts, ("devices", h["device_id"])) if h["device_id"] else None,
                           "inflight_unmatched": max(0, count - len(chips)) if confirmed else None})
     unattributed = [{"request_id": r["request_id"], "short_id": r["short_id"], "model": r["model"], "state": r["state"],
                      "device_reported": bool(r["device"]),
@@ -747,7 +832,11 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
                      "elapsed_s": round(max(0.0, now - (r["started_at"] or r["ts"])), 1)}
                     for rows in by_device.values() for r in rows]
     pcs, sites = _build_pcs(roster, routes, now, route_feed, collected.get("site_load"))
+    for p in pcs:
+        p["completed"] = _completed_for(counts, ("pcs", p["name"]), ("devices", p["name"]), ("devices", p["id"]))
     return {"ts": now, "sample": False,
+            "completed_window": {"source": "route events (finished / error), grouped per device and per PC, cached",
+                                 "today_start": counts["today_start"] if counts else None, "collected": counts is not None},
             "collected": {"queue": waiters is not None, "inflight_counts": any(isinstance(h.get("inflight_count"), int) for h in hosts),
                           "pcs": roster["collected"]},
             "queue": {"source": source, "depth": len(entries), "entries": entries[:100],

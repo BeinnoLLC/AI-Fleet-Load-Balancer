@@ -13,6 +13,17 @@ from gpu_monitor import SERVER_INVENTORY_MAX_AGE_S
 from fleet_diagnostic import result, timeout_s, error_code
 
 
+def _last_job_view(j):
+    """The PC's last finished job from the controller's per-PC activity (speed only; no prompt, client or request id)."""
+    if not isinstance(j, dict):
+        return None
+    def num(v):
+        return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v and abs(v) != float("inf") else None
+    model = j.get("model")
+    return {"model": model[:80] if isinstance(model, str) else None, "outcome": j.get("outcome") if isinstance(j.get("outcome"), str) else None,
+            "tokens_per_s": num(j.get("tokens_per_s")), "eval_count": num(j.get("eval_count")), "finished_at": num(j.get("finished_at"))}
+
+
 def iso(value):
     if isinstance(value, str):
         return value
@@ -210,6 +221,7 @@ def inventory(hosts, nodes, sessions):
         return {"id": identity, "name": p.get("name"), "kind": kind, "controller": controller,
                 "site": controller["name"] if controller else "home", "host_label": p.get("name"), "machine_id": physical_host(p, controller),
                 "last_error": p.get("last_error"), "tokens_per_s": p.get("tokens_per_s"),
+                "last_job": _last_job_view(p.get("pc_last_job")) if kind == "pc" else None,
                 "inflight": p.get("inflight"), "cpu_pct": p.get("cpu_pct"),
                 "loaded_models": loaded_rows(p.get("loaded")) if kind in ("pc", "server") else None,
                 "loaded_models_at": finite_nonnegative(p.get("loaded_at")) if kind in ("pc", "server") else None,

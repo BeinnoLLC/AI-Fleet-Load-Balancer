@@ -320,7 +320,7 @@ const card=flCardHTML({key:'Sonic',name:'Sonic',
   live:{slots:2,inflight_count:2,queue_depth:3,inflight_unmatched:1,inflight:[{request_id:'r1',model:'qwen3:8b',elapsed_s:7,gpu_index:0,state:'started',outcome:'cold_load',rerouted_from:'Raider'}]}},epoch,{outcome:'rerouted',model:'m'},[]);
 assert(card.includes('2 / 2')&&card.includes('SATURATED')&&card.includes('data-el="993.0"')&&card.includes('data-k="r1"')&&card.includes('bk-pad')&&!card.includes('+1 running'));
 assert(card.includes('79°C')&&card.includes('fl-temp warn')&&card.includes('31 tok/s')&&card.includes('rerouted from Raider')&&card.includes('cold load'));
-assert(!/waiting here|not collected|last route/.test(card.replace(/title="[^"]*"/g,'')),card);
+assert(!/waiting here|not collected/.test(card.replace(/title="[^"]*"/g,'')),card);
 assert.equal((card.match(/data-model="qwen3:8b"/g)||[]).length,1);                  // the running model is already in the loaded set: one brick
 const bare=flCardHTML({key:'Acasia',name:'Acasia',host:{name:'Acasia',inflight:null,slots:null,gpus:[],loaded:null,perf:{}},live:null},epoch,null,[]);
 assert(!/not collected|no recent route|none loaded|tok\/s/.test(bare)&&bare.includes('fl-shelf')&&!bare.includes('fl-slots')&&!bare.includes('fl-gpus'));
