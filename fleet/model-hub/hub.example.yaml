@@ -1,0 +1,16 @@
+# AIModels/hub.yaml on the Unraid share (Selene, 192.168.1.254:/mnt/user/AIModels). Home fleet only: never the Medianet cafe.
+hub:
+  store: /mnt/user/AIModels/ollama          # canonical Ollama store (blobs/ + manifests/)
+  logs: /mnt/user/AIModels/logs
+  schedule: "0 3 * * *"                     # nightly: check for newer versions, download into the hub once, then deploy
+defaults:
+  models_path: /var/lib/ollama/models       # target path on a host unless it sets its own
+  delete: false                             # never delete on a host (enforced: the code has no delete path)
+models:                                     # what the hub downloads and keeps updated
+  - qwen3-coder:30b
+  - hf.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q4_K_XL
+  - hf.co/unsloth/gpt-oss-20b-GGUF:UD-Q4_K_XL
+hosts:
+  raider: {ssh: "hazemhagrass@192.168.1.11", models_path: "/media/hazemhagrass/New Volume/llm-models", vram_gb: 16, models: all-that-fit, ports: [11435]}
+  vulcan: {ssh: "hazemhagrass@192.168.1.12", models_path: "/media/hazemhagrass/Master/llm-models", vram_gb: 24, models: all-that-fit, ports: [11436, 11437]}
+  sonic:  {ssh: "eslam@192.168.1.68", vram_gb: 24, models: []}   # models_path unknown: set it here, else defaults.models_path

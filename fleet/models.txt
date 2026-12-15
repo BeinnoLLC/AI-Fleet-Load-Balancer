@@ -56,3 +56,8 @@ mimo-v2.6:9b
 # --- Medianet helper (fine-tuned Qwen3-4B, ~2.5 GB Q4_K_M; built locally with `ollama create` from finetune/Modelfile, NOT in the public registry) ---
 # A registry pull of this tag fails by design (logged, not fatal); it is placed on the NAS store by hand, see finetune/README.md.
 medianet-fleet-helper:4b
+
+# --- Unsloth trial picks (2026-12-15, outputs/unsloth-model-plan.md; sizes from the Hugging Face API; fit rule file*1.2+1.5 GB <= VRAM) ---
+# Not yet verified on a host: load, template and tool calling need one `ollama run` each. Copied to hosts by the model hub (24 GB hosts only for the first).
+hf.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q4_K_XL
+hf.co/unsloth/gpt-oss-20b-GGUF:UD-Q4_K_XL
