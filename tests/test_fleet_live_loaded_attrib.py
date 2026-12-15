@@ -254,8 +254,8 @@ h=flPcCardHTML(pc({loaded_models:['<img src=x>']}),epoch);assert(!h.includes('<i
 h=flPcCardHTML(pc({gpus:[{index:0,name:'NVIDIA GeForce RTX 3070',memory_total_mb:8192,memory_used_mb:2048,utilization_pct:null,temperature_c:null}]}),epoch);
 assert(h.includes('<b>2.0</b> / 8 GB')&&!h.includes('util ')&&!h.includes('°C')&&!h.includes('not collected'));noBad(h);
 h=flPcCardHTML(pc({gpus:[{index:0,name:'X',memory_total_mb:8192,memory_used_mb:null,utilization_pct:30,temperature_c:60}]}),epoch);
-assert(!h.includes('VRAM')&&h.includes('util 30%')&&h.includes('60°C'));noBad(h);
-h=flPcCardHTML(pc({gpus:[],gpu_reported:false}),epoch);assert(!h.includes('fl-gpus')&&!h.includes('not collected')&&h.includes('fl-shelf'));noBad(h);
+assert(h.includes('<b>—</b> / 8 GB')&&h.includes('util 30%')&&h.includes('60°C'));noBad(h);          // total known, used not reported
+h=flPcCardHTML(pc({gpus:[],gpu_reported:false}),epoch);assert(h.includes('fl-gpus n0')&&h.includes('VRAM not reported')&&!h.includes('not collected')&&h.includes('fl-shelf'));noBad(h);
 // host cards use the same model bricks
 const hostCard={key:'Sonic',name:'Sonic',host:{name:'Sonic',inflight:0,slots:2,online:true,state:'up',gpus:[gpuT('NVIDIA GeForce GTX 1660 Super',6144,1000,10,50)],loaded:[{name:'qwen3:8b'}],perf:{},queue:{depth:0}},live:null};
 assert(flCardHTML(hostCard,epoch,null,[]).includes('data-model="qwen3:8b"'));

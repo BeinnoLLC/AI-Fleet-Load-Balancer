@@ -40,7 +40,7 @@ HOSTS = [  # name, device url, slots, GPU, loaded models, tok/s median
     ("Raider", 4, [("NVIDIA GeForce RTX 4090", 24564, 61, 38)], 58),
     ("Vulcan g0", 2, [("NVIDIA GeForce RTX 3060", 12288, 66, 71)], 47),
     ("Vulcan g1", 2, [("NVIDIA GeForce RTX 3060", 12288, 72, 64)], 44),
-    ("Sonic", 2, [("NVIDIA GeForce GTX 1660 Super", 6144, 58, 52)], 31),
+    ("Sonic", 2, [("NVIDIA GeForce GTX 1660 Super", 6144, 58, 52), ("NVIDIA GeForce RTX 3060", 12288, 49, 20)], 31),   # 2 GPUs: two fans + a machine total
     ("Acasia VM", 2, [], None),
 ]
 MODELS = ["glm-4.7-flash", "qwen3:8b", "llama3.2:3b", "gemma3:1b", "qwen3.5:9b", "nomic-embed-text"]
@@ -316,8 +316,10 @@ def sample_payloads(db_path):
         warm = sorted({r["model"] for r in running[k]}) or ([MODELS[0]] if gpus else [])
         ov_hosts.append({"name": name, "url": "http://sample-%d:11434" % k, "state": "up", "online": True, "inflight": len(running[k]),
                          "slots": slots, "yielded": False, "route": True, "mode": "sample",
-                         "gpus": [{"index": int(name[-1]) if name.startswith("Vulcan") else 0, "name": g[0], "memory_total_mb": g[1], "memory_used_mb": round(g[1] * (.35 + .5 * min(1, len(running[k]) / slots))),
-                                   "utilization_pct": min(100, 12 + 24 * len(running[k])), "temperature_c": g[2] + 4 * len(running[k])} for g in gpus],
+                         "gpus": [{"index": int(name[-1]) if name.startswith("Vulcan") else gi, "name": g[0], "memory_total_mb": g[1],
+                                   "memory_used_mb": round(g[1] * ((.35 + .5 * min(1, len(running[k]) / slots)) if gi == 0 else .12)),
+                                   "utilization_pct": min(100, 12 + 24 * len(running[k])) if gi == 0 else 9, "temperature_c": g[2] + (4 * len(running[k]) if gi == 0 else 0)}
+                                  for gi, g in enumerate(gpus)],
                          "loaded": [{"name": m, "size_gb": 8.1} for m in warm] if gpus else None,
                          "perf": {"tok_s_p50": tok}, "queue": {"depth": 0}})
     overview = {"ts": now, "sample": True, "status": "ok", "page_build": PAGE_BUILD, "hosts": ov_hosts, "queue": {"depth": len(waiters)}, "stats": {}}
