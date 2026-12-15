@@ -322,9 +322,15 @@ def collect(gpu: Any, queue: Any, view: dict, name_of: Callable, devices: Any = 
         except Exception:
             booked = {}
     hosts = []
+    site_load = {}
     for row in (view or {}).get("hosts") or []:
         url = (row.get("url") or "").rstrip("/")
         if ".tunnel.fleet" in url:
+            # a site controller is not a GPU host card, but the requests the front has booked through it and its
+            # slot limit belong in the fleet totals (the "In flight n of m slots" figure counts every site)
+            site = row.get("name") or (urlsplit(url).hostname or "").split(".tunnel.fleet")[0]
+            if site:
+                site_load[str(site)[:64]] = {"inflight_count": row.get("inflight"), "slots": row.get("slots"), "state": row.get("state")}
             continue
         cfg = cfg_by_url.get(url, {})
         name = row.get("name") or name_of(url)
@@ -359,7 +365,7 @@ def collect(gpu: Any, queue: Any, view: dict, name_of: Callable, devices: Any = 
             snap = queue.snapshot()
         except Exception:
             snap = {}
-    return {"hosts": hosts, "waiters": waiters, "devices": devices,
+    return {"hosts": hosts, "site_load": site_load, "waiters": waiters, "devices": devices,
             "limits": (snap.get("limits") or None), "counters": (snap.get("counters") or None),
             "wait_s_last_500": snap.get("wait_s_last_500") or None}
 
@@ -517,7 +523,56 @@ def _loaded_view(d: dict, now: float) -> dict:
             "loaded_age_s": round(max(0.0, now - at), 1) if names is not None and at is not None else None}
 
 
-def _build_pcs(roster: dict, routes: list, now: float, route_feed: bool) -> tuple:
+BOOKING_TOLERANCE_S = 3.0      # a slot booking and its route's start are logged within moments of each other
+
+
+def _revive_booked(routes: list, hosts: list) -> None:
+    """A started route older than the expiry is still running when the front still holds its slot.
+
+    Long generations (many minutes) pass ROUTE_EXPIRE_S without an end event; they are not "outcome not
+    reported" while the host's own booking list has a slot taken at that route's start time. Each booking
+    vouches for at most one route, and bookings already explained by a live route are used up first."""
+    for h in hosts:
+        booked = sorted(t for t in (h.get("booked_at") or []) if isinstance(t, (int, float)))
+        dev = h.get("device_id")
+        if not booked or not dev:
+            continue
+        mine = [r for r in routes if r["device"] == dev and r["state"] in ("routed", "started")]
+
+        def take(r):
+            t = r["started_at"] or r["ts"]
+            best = min(booked, key=lambda b: abs(b - t), default=None)
+            if best is None or abs(best - t) > BOOKING_TOLERANCE_S:
+                return False
+            booked.remove(best)
+            return True
+        for r in mine:
+            if not r["stale"]:
+                take(r)
+        for r in sorted((r for r in mine if r["stale"]), key=lambda r: r["ts"], reverse=True):
+            if booked and take(r):
+                r["stale"], r["outcome"], r["outcome_basis"] = False, "routed", "slot still booked on the host"
+
+
+def _count(v: Any) -> Optional[int]:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _totals(out_hosts: list, sites: list) -> dict:
+    """Fleet-wide in-flight requests and slots: every home GPU host plus every site controller.
+
+    In-flight is None when any part of it was not reported (never a partial sum that looks complete). Slots are
+    the sum of the limits that are known; slots_complete says whether every host and site reported one."""
+    used = [_count(h.get("inflight_count")) for h in out_hosts] + [_count(s.get("booked_count")) for s in sites]
+    slots = [_count(h.get("slots")) for h in out_hosts] + [_count(s.get("slots")) for s in sites]
+    known = [v for v in slots if v is not None]
+    return {"inflight": _sum_or_none(used) if used else None, "slots": sum(known) if known else None,
+            "slots_complete": bool(slots) and len(known) == len(slots),
+            "home_inflight": _sum_or_none([_count(h.get("inflight_count")) for h in out_hosts]) if out_hosts else 0,
+            "site_inflight": _sum_or_none([_count(s.get("booked_count")) for s in sites]) if sites else 0}
+
+
+def _build_pcs(roster: dict, routes: list, now: float, route_feed: bool, site_load: Optional[dict] = None) -> tuple:
     running = [r for r in routes if r["state"] in ("routed", "started") and not r["stale"]]
     pcs = []
     for e in roster["pcs"]:
@@ -564,7 +619,13 @@ def _build_pcs(roster: dict, routes: list, now: float, route_feed: bool) -> tupl
         members = [p for p in pcs if p["site"] == name]
         through = [r for r in routes if r["site"] == name]
         unnamed = sorted((r for r in running if r["site"] == name and not r["pc"]), key=lambda r: r["started_at"] or r["ts"], reverse=True)
+        load = (site_load or {}).get(name) or {}
+        on_pcs = sum(len(p["inflight"]) for p in members)
+        booked = _count(load.get("inflight_count"))
+        if booked is None and route_feed:
+            booked = len(unnamed) + on_pcs          # no booking count from the front: what the route events show
         sites.append({"name": name, "online": online, "pcs_total": len(members),
+                      "booked_count": booked, "slots": _count(load.get("slots")),
                       "pcs_online": sum(1 for p in members if p["online"]),
                       "pcs_reported": sum(1 for p in members if p["reported"]),
                       "inflight_count": len(unnamed) if route_feed else None,
@@ -659,6 +720,7 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
     for r in routes:
         _attribute(r, pc_by_key, site_by_key, pc_by_site)
     _attribute_by_busy_state(routes, roster)
+    _revive_booked(routes, hosts)
 
     running = [r for r in routes if r["state"] in ("routed", "started") and not r["stale"] and not r["pc"] and not r["site"]]
     by_device: dict = {}
@@ -684,7 +746,7 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
                      "device": r["device_name"] or r["device"], "started_at": r["started_at"] or r["ts"],
                      "elapsed_s": round(max(0.0, now - (r["started_at"] or r["ts"])), 1)}
                     for rows in by_device.values() for r in rows]
-    pcs, sites = _build_pcs(roster, routes, now, route_feed)
+    pcs, sites = _build_pcs(roster, routes, now, route_feed, collected.get("site_load"))
     return {"ts": now, "sample": False,
             "collected": {"queue": waiters is not None, "inflight_counts": any(isinstance(h.get("inflight_count"), int) for h in hosts),
                           "pcs": roster["collected"]},
@@ -692,6 +754,7 @@ def build(db_path: str, collected: dict, name_of: Callable, *, limit: int = 40, 
                       "limits": collected.get("limits"), "counters": collected.get("counters"),
                       "wait_s_last_500": collected.get("wait_s_last_500")},
             "hosts": out_hosts, "machines": _build_machines(out_hosts), "pcs": pcs, "sites": sites,
+            "totals": _totals(out_hosts, sites),
             "unattributed_inflight": unattributed,
             "routes": [r for r in routes if r["state"] in ("finished", "error", "routed", "started") and not r["stale"]][:80],
             "not_reported": [{"request_id": r["request_id"], "short_id": r["short_id"], "model": r["model"], "last_state": r["state"],

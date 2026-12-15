@@ -3,12 +3,16 @@ requests down it exactly like to any peer host (httpx transport mounted for *.tu
 
 Frames (JSON text):  hub->site  req{id,m,p,h,b64} | cancel{id} | ping
                      site->hub  head{id,status,h} | chunk{id,b64} | end{id} | err{id,msg} | state{gpus,models,slots,yielded,nodes}
+                                | pick{id,pc}   the PC chosen for request id, sent before that PC answers (optional;
+                                                a hub that does not know the frame ignores it)
 """
 
 import asyncio
 import base64
+import inspect
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -16,6 +20,8 @@ import uuid
 log = logging.getLogger("fleet_tunnel")
 SUFFIX = ".tunnel.fleet"
 SITE_ROLES = ("site-controller", "site-hub")
+PICK_EXTENSION = "fleet_on_pick"      # httpx request extension: callable(pc_name) run when the site names its PC
+_PICK_SAFE = re.compile(r"[^A-Za-z0-9._-]")
 
 
 # ============================== hub side ==============================
@@ -23,6 +29,7 @@ class Session:
     def __init__(self, name, ws):
         self.name, self.ws = name, ws
         self.pending: dict[str, asyncio.Queue] = {}
+        self.on_pick: dict = {}
         self.last_rx = time.time()
         self.state: dict = {}
         self.state_received_monotonic = None
@@ -97,12 +104,18 @@ def make_transport(reg: Registry):
             rid = uuid.uuid4().hex[:12]
             q: asyncio.Queue = asyncio.Queue()
             sess.pending[rid] = q
+            on_pick = request.extensions.get(PICK_EXTENSION)
+            if callable(on_pick):
+                sess.on_pick[rid] = on_pick
             hdrs = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
             try:
                 await sess.send({"t": "req", "id": rid, "m": request.method, "p": request.url.raw_path.decode(), "h": hdrs,
                                  "b64": base64.b64encode(body).decode()})
                 rt = (request.extensions.get("timeout") or {}).get("read") or _request_max_s()
-                head = await asyncio.wait_for(q.get(), timeout=rt)
+                try:
+                    head = await asyncio.wait_for(q.get(), timeout=rt)
+                finally:
+                    sess.on_pick.pop(rid, None)     # the reply head names the PC itself from here on
             except asyncio.TimeoutError:
                 sess.pending.pop(rid, None)
                 await sess.send({"t": "cancel", "id": rid})
@@ -219,6 +232,15 @@ def mount_tunnel(app, fst, state: dict | None):
                     prev = (fst.live.get(name) or {}).get("payload") or {}
                     fst.heartbeat(name, {**prev, "version": d.get("version") or prev.get("version"),
                                          "stats": {**(prev.get("stats") or {}), "nodes": d.get("nodes")}, "reachable_nodes": d.get("nodes")})
+                elif t == "pick":
+                    # the site picked a PC for this request (sent before the PC answers); never fatal to the tunnel
+                    cb = sess.on_pick.get(d.get("id"))
+                    pc = _PICK_SAFE.sub("", str(d.get("pc") or ""))[:64]
+                    if cb is not None and pc:
+                        try:
+                            cb(pc)
+                        except Exception as exc:
+                            log.warning("pick notice from %s: %s", name, exc)
                 elif t in ("head", "chunk", "end", "err") and d.get("id") in sess.pending:
                     sess.pending[d["id"]].put_nowait(d)
         except (WebSocketDisconnect, Exception):
@@ -240,6 +262,10 @@ class TunnelClient(threading.Thread):
     def __init__(self, url, headers, handler, state_fn, ctx=None, state_every=10.0):
         super().__init__(daemon=True, name="tunnel")
         self.url, self.headers, self.handler, self.state_fn, self.ctx, self.state_every = url, headers, handler, state_fn, ctx, state_every
+        try:    # a handler that takes notify= is told to announce the PC it picks ("pick" frame); older ones are called as before
+            self.handler_notifies = "notify" in inspect.signature(handler).parameters
+        except (TypeError, ValueError):
+            self.handler_notifies = False
         self.connected = False
         self.stop = threading.Event()
         self.cancelled: set = set()
@@ -289,7 +315,14 @@ class TunnelClient(threading.Thread):
         try:
             if rid in self.cancelled:
                 return
-            status, hdrs, body_iter = self.handler(d["m"], d["p"], d.get("h") or {}, base64.b64decode(d.get("b64") or ""))
+            args = (d["m"], d["p"], d.get("h") or {}, base64.b64decode(d.get("b64") or ""))
+            if self.handler_notifies:
+                def notify(info, rid=rid):
+                    if rid not in self.cancelled and isinstance(info, dict) and info.get("pc"):
+                        ws.send_text(json.dumps({"t": "pick", "id": rid, "pc": str(info["pc"])[:64]}))
+                status, hdrs, body_iter = self.handler(*args, notify=notify)
+            else:
+                status, hdrs, body_iter = self.handler(*args)
             if rid in self.cancelled:
                 return
             ws.send_text(json.dumps({"t": "head", "id": rid, "status": status, "h": hdrs}))

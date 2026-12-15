@@ -327,7 +327,7 @@ const pc=(o)=>({id:'medianet1',name:'medianet1',site:'medianet-vm',reported:true
 // --- PC card: GTX 1650 4 GB
 let h=flPcCardHTML(pc({}),epoch);
 assert(h.includes('fl-card')&&h.includes('data-k="medianet-vm/medianet1"')&&h.includes('data-anchor="medianet1"')&&!h.includes('fl-anchor'));
-assert(h.includes('>READY<')&&h.includes('p-ok')&&h.includes('ws-available'));
+assert(h.includes('>Ready<')&&h.includes('p-ok')&&h.includes('ws-available'));
 assert(h.includes('GPU 0 · GTX 1650')&&h.includes('<b>1.5</b> / 4 GB')&&h.includes('55°C')&&h.includes('util 40%')&&h.includes('fl-vram'));
 assert(h.includes('fl-shelf')&&h.includes('data-slot="p:medianet-vm/medianet1"'));
 const visible=x=>x.replace(/title="[^"]*"/g,'').replace(/aria-label="[^"]*"/g,'');
@@ -337,12 +337,12 @@ noBad(h);
 // --- in use: the running request is a task brick on the shelf, its model counts as loaded
 h=flPcCardHTML(pc({state:'in_use',inflight_count:1,inflight:[{request_id:'r1',short_id:'r1',model:'qwen3:4b',state:'started',gpu_index:null,elapsed_s:7,outcome:'routed',rerouted_from:null}],
   last_route:{outcome:'rerouted',model:'m',ts:1,device:'medianet1',pc:'medianet1'},models_status:'stale',models_age_s:300}),epoch);
-assert(h.includes('>IN USE<')&&h.includes('ws-busy')&&h.includes('class="bk fb bk-run fb-c" data-k="r1"')&&h.includes('data-el="993.0"')&&h.includes('data-model="qwen3:4b"'));
+assert(h.includes('>Serving<')&&h.includes('ws-busy')&&h.includes('class="bk fb bk-run fb-c" data-k="r1"')&&h.includes('data-el="993.0"')&&h.includes('data-model="qwen3:4b"'));
 assert(!/GPU not collected|tok\/s not collected|1 in flight/.test(visible(h)));
 assert(h.includes('stale, 5m old'));
 assert(flPcCardHTML(pc({models_status:'reported',gpus:[gpuT('X',8192,null,null,null)]}),epoch).includes('reported by controller, not verified'));
-assert(flPcCardHTML(pc({state:'online',inference_ready:false}),epoch).includes('>ONLINE<'));
-assert(flPcCardHTML(pc({state:'user_active'}),epoch).includes('>USER ACTIVE<'));
+assert(flPcCardHTML(pc({state:'online',inference_ready:false}),epoch).includes('>Online<'));
+assert(flPcCardHTML(pc({state:'user_active'}),epoch).includes('>In use by its user<'));
 // --- unreported temperature / utilisation / VRAM are left out
 h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',8192,2000,null,null)]}),epoch);
 assert(h.includes('<b>2.0</b> / 8 GB')&&h.includes('RTX 3070')&&!h.includes('°C')&&!h.includes('util '));
@@ -350,10 +350,10 @@ h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',null,null,null,null)]}),
 assert(!h.includes('VRAM')&&!h.includes('fl-vram'));noBad(h);
 // --- offline / placeholder: name, status, an empty dimmed shelf, nothing else
 h=flPcCardHTML(pc({state:'offline',online:false,gpus:[],gpu_reported:false,models_status:'offline',models_count:null}),epoch);
-assert(h.includes('>OFFLINE<')&&h.includes('ws-offline')&&h.includes('fl-shelf dim')&&!h.includes('not collected'));noBad(h);
+assert(h.includes('>Offline<')&&h.includes('ws-offline')&&h.includes('fl-shelf dim')&&!h.includes('not collected'));noBad(h);
 h=flPcCardHTML({id:'medianet11',name:'medianet11',site:'medianet-vm',reported:false,online:null,state:'not_reported',inference_ready:null,last_heartbeat:null,gpus:[],gpu_reported:false,
   models_count:null,models_status:'not_collected',models_read_at:null,models_age_s:null,slots:null,inflight_count:null,inflight:[],queue_depth:null,last_route:null},epoch);
-assert(h.includes('>NOT REPORTED<')&&!/not collected|In-flight/.test(visible(h)));noBad(h);
+assert(h.includes('>No report<')&&!/not collected|In-flight/.test(visible(h)));noBad(h);
 // --- escaping
 h=flPcCardHTML(pc({name:'<b>x</b>',id:'a"b',site:'<i>s',gpus:[gpuT('<script>alert(1)</script>',4096,1,1,1)]}),epoch);
 assert(!h.includes('<script>')&&!h.includes('<b>x</b>')&&h.includes('&lt;b&gt;x&lt;/b&gt;')&&h.includes('&lt;script&gt;')&&!h.includes('data-k="<'));
@@ -363,11 +363,12 @@ const pcs=[pc({}),pc({id:'medianet2',name:'medianet2',state:'in_use',inflight_co
 const site={name:'medianet-vm',online:true,pcs_total:4,pcs_online:2,pcs_reported:3,inflight_count:2,last_route:null,
   inflight:[{request_id:'v1',model:'gemma3:4b',elapsed_s:8},{request_id:'v2',model:'<img src=x>',elapsed_s:4}]};
 h=flPcHeadHTML(pcs,[site],epoch);
-assert(h.includes('Medianet PCs <span>2 / 4 online · 1 in use</span>'),h);
+assert(h.includes('Medianet PCs <span>2 of 4 online · 1 serving</span>'),h);
 assert(h.includes('data-slot="s:medianet-vm"')&&h.includes('data-k="v1"')&&h.includes('gemma3:4b')&&!h.includes('<img')&&!h.includes('fl-card'));
 h=flPcHeadHTML(pcs,[{...site,inflight_count:0,inflight:[],online:false}],epoch);
 assert(h.includes('controller offline')&&!h.includes('class="bk fb'));noBad(h);
-assert(!flPcHeadHTML(pcs,[{...site,inflight_count:0,inflight:[]}],epoch).includes('fl-pcnote'));
+// the site row is always there (it never pops in or out); with nothing waiting its shelf is just empty
+h=flPcHeadHTML(pcs,[{...site,inflight_count:0,inflight:[]}],epoch);assert(h.includes('fl-pcnote')&&h.includes('data-slot="s:'+site.name+'"')&&!h.includes('class="bk fb'),h);
 
 // --- machine card with two GPU sections: one header pill that says each GPU, a pill per GPU, a shelf per GPU
 const hostV=(name,inflight,slots,gpu,q)=>({name,inflight,slots,online:true,state:'up',gpus:[gpu],loaded:[{name:'qwen3:8b'}],perf:{tok_s_p50:40},queue:{depth:q}});
@@ -379,7 +380,7 @@ g1.host.gpus[0].index=1;g0.host.gpus[0].index=0;
 h=flCardHTML({key:'machine:vulcan',name:'Vulcan',members:[g0,g1]},epoch,null,new Map());
 assert.equal((h.match(/<article/g)||[]).length,1);
 assert(h.includes('class="fl-card fl-anchor ws-busy"')&&h.includes('data-k="machine:vulcan"')&&h.includes('<h4 title="Vulcan">Vulcan</h4>'));
-assert(h.includes('>g0 serving · g1 idle<'),h);
+assert(h.includes('title="g0 serving · g1 ready">Serving 2/4<'),h);
 assert.equal((h.match(/<section class="fl-sec"/g)||[]).length,2);
 assert(h.includes('data-slot="h:Vulcan g0"')&&h.includes('data-slot="h:Vulcan g1"')&&h.includes('GPU 0 · RTX 3060')&&h.includes('GPU 1 · RTX 3060'));
 assert(h.includes('2 / 2')&&h.includes('0 / 2')&&!h.includes('waiting')&&!h.includes('in flight'));

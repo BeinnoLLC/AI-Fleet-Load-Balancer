@@ -633,6 +633,109 @@ def _pc_row(p: dict, site: str, received=None) -> dict:
     return r
 
 
+def _git_head(repo: str):
+    """HEAD commit of the checkout at repo, read from the .git files (no subprocess); None when it cannot be read."""
+    try:
+        gd = os.path.join(repo, ".git")
+        if os.path.isfile(gd):                                   # a worktree: ".git" is a pointer file
+            with open(gd) as f:
+                gd = os.path.normpath(os.path.join(repo, f.read().split("gitdir:", 1)[1].strip()))
+        with open(os.path.join(gd, "HEAD")) as f:
+            head = f.read().strip()
+        if not head.startswith("ref:"):
+            return head if re.fullmatch(r"[0-9a-f]{40}", head) else None
+        ref = head.split(":", 1)[1].strip()
+        common = gd
+        cd = os.path.join(gd, "commondir")
+        if os.path.isfile(cd):
+            with open(cd) as f:
+                common = os.path.normpath(os.path.join(gd, f.read().strip()))
+        for base in (gd, common):
+            fp = os.path.join(base, ref)
+            if os.path.isfile(fp):
+                with open(fp) as f:
+                    v = f.read().strip()
+                return v if re.fullmatch(r"[0-9a-f]{40}", v) else None
+        with open(os.path.join(common, "packed-refs")) as f:
+            for line in f:
+                if line.strip().endswith(" " + ref):
+                    v = line.split()[0]
+                    return v if re.fullmatch(r"[0-9a-f]{40}", v) else None
+    except (OSError, IndexError, ValueError):
+        pass
+    return None
+
+
+def _version_file(repo: str):
+    try:
+        with open(os.path.join(repo, "VERSION")) as f:
+            return f.read().strip()[:40] or None
+    except OSError:
+        return None
+
+
+# What this process is running: read once at import, i.e. when the front started (a later checkout does not change it).
+_REPO = os.path.dirname(os.path.abspath(__file__))
+RUNNING = {"commit": _git_head(_REPO), "version": _version_file(_REPO), "started_at": time.time()}
+
+
+def _manifest(fst, channel):
+    try:
+        m = fst.manifest(channel) if fst is not None and channel else None
+    except Exception:
+        m = None
+    return m if isinstance(m, dict) else {}
+
+
+def _check_view(c):
+    """A node's last update check / update, trimmed to what the Nodes page shows (no client address)."""
+    if not isinstance(c, dict):
+        return None
+    out = {k: c.get(k) for k in ("ts", "result", "error", "version", "current", "from", "to", "reason") if c.get(k) is not None}
+    for k, v in list(out.items()):
+        if isinstance(v, str):
+            out[k] = v[:120]
+    return out or None
+
+
+def home_release(row: dict, fst=None) -> dict:
+    """Installed release / commit and last update check of a home host.
+
+    The hub runs the checkout it publishes from: its commit is what this process started on. sonic and vulcan pull
+    signed releases from their channel (home-<machine>); what they run is what they reported at their last update
+    check, which the hub keeps in memory only, so it is None until the first check after a hub restart."""
+    if row.get("is_self"):
+        return {"role": "publisher", "channel": None, "installed": RUNNING["version"], "commit": RUNNING["commit"],
+                "started_at": RUNNING["started_at"], "latest": None, "latest_commit": None, "last_check": None}
+    name = str(row.get("machine") or row.get("name") or "")
+    cands = ["home-" + name, "home-" + re.sub(r"[-_ ]?(g|gpu)\d+$", "", name, flags=re.IGNORECASE)]
+    try:
+        import fleet_update as fu
+        known = [c for c in fu.CHANNELS if c.startswith(fu.HOME_PREFIX)]
+    except Exception:
+        known = []
+    channel = next((c for c in cands if c in known), None)
+    if channel is None:
+        return {"role": "node", "channel": None, "installed": None, "commit": None, "latest": None, "latest_commit": None, "last_check": None}
+    m = _manifest(fst, channel)
+    chk = (getattr(fst, "home_checks", None) or {}).get(channel) if fst is not None else None
+    installed = (chk or {}).get("current")
+    return {"role": "node", "channel": channel, "installed": installed,
+            "commit": m.get("commit") if installed and installed == m.get("version") else None,
+            "latest": m.get("version"), "latest_commit": m.get("commit"), "last_check": _check_view(chk)}
+
+
+def site_release(n: dict, fst=None) -> dict:
+    """Installed release and last update check of a site controller, as its heartbeat reports them."""
+    m = _manifest(fst, n.get("channel"))
+    installed = n.get("version")
+    return {"role": "site", "channel": n.get("channel"), "installed": installed,
+            "commit": m.get("commit") if installed and installed == m.get("version") else None,
+            "latest": m.get("version"), "latest_commit": m.get("commit"),
+            "last_check": _check_view(n.get("last_check")), "last_update": _check_view(n.get("last_update")),
+            "previous": n.get("previous")}
+
+
 def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
     """Every server connected to the fleet, read-only and without secrets.
 
@@ -654,6 +757,8 @@ def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
                "inflight": h.get("inflight"), "slots": h.get("slots"), "version": None,
                "url": h.get("url"), "machine": h.get("machine"), "gpu_index": h.get("gpu_index"),
                "is_self": h.get("is_self"), "mode": h.get("mode")}
+        if not host.endswith(TUNNEL_SUFFIX):
+            row["release"] = home_release(row, fst)
         if host.endswith(TUNNEL_SUFFIX):
             tunnel_rows[host[: -len(TUNNEL_SUFFIX)]] = row
         else:
@@ -686,6 +791,7 @@ def build_nodes(router_hosts: list, fst=None, tunnels=None) -> dict:
                       "yield_until": st.get("yield_until"),
                       "gpus": st.get("gpus") or [], "models": [m.get("name") if isinstance(m, dict) else str(m)
                                                                for m in (st.get("models") or [])][:60],
+                      "release": site_release(n, fst),
                       "router": tr, "pcs": pcs})
     for name, sess in sessions.items():  # tunnel up but not (or no longer) in the registry view
         if name in seen:
