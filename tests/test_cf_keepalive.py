@@ -439,7 +439,7 @@ def test_front_lan_request_is_byte_for_byte_unchanged(monkeypatch, tmp_path):
              ("/v1/chat/completions", {"model": M, "messages": [{"role": "user", "content": "hi"}], "stream": False}, {})]
     lan, _ = _front(monkeypatch, tmp_path / "a", SlowHost(delay=0.4), calls)
     off, _ = _front(monkeypatch, tmp_path / "b", SlowHost(delay=0.4), calls, env={"FLEET_CF_KEEPALIVE": "off"})
-    strip = lambda h: {k: v for k, v in h.items() if k not in ("date",)}
+    strip = lambda h: {k: v for k, v in h.items() if k not in ("date", "x-fleet-request-id")}  # the id is per request
     assert [(s, strip(h), b) for s, h, b in lan] == [(s, strip(h), b) for s, h, b in off]
     assert all("cache-control" not in h for _, h, _ in lan)
     assert lan[0][2] == json.dumps({"model": M, "response": "slow", "done": True}).encode()
