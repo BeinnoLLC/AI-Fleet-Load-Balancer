@@ -41,6 +41,7 @@ import cf_keepalive
 import client_errors
 import fleet_admission
 import fleet_lb
+import fleet_vramfit as vramfit
 
 # Ollama real server (the thing we front). The front owns :11434.
 UPSTREAM = os.environ.get("OLLAMA_UPSTREAM", "http://127.0.0.1:11435").rstrip("/")
@@ -3211,8 +3212,19 @@ def _build_app() -> FastAPI:
             request.state.request_deadline = t0 + _request_max_s()
         deadline = request.state.request_deadline
 
+        place = {"offload": False}   # placement mode of the granted host (set after admission); False = in VRAM
+
+        def _hard_cap() -> float:
+            return vramfit.hard_cap_s(request.headers.get("x-fleet-request-timeout"))
+
         def _read_limit(first_ts=None) -> float:
             if routed:
+                if place["offload"]:
+                    # RAM-offloaded placement streams slower: the budget (and so the first-byte / idle reads) x3,
+                    # never past the hard cap and never shorter than the normal budget. In-VRAM is untouched.
+                    base = _request_max_s()
+                    start = deadline - base
+                    return max(0.01, start + vramfit.scale_timeout(base, "offload", _hard_cap()) - time.monotonic())
                 return max(0.01, deadline - time.monotonic())
             return _proxy_read_timeout() if first_ts is None else _stream_idle_timeout()
         model = None
@@ -3502,7 +3514,8 @@ def _build_app() -> FastAPI:
                 route_event(events, route_id, model, phase, device=route_device,
                             gpu_index=route_cfg.get('gpu_index'), queued_at=route_queued,
                             started_at=route_start, pc=route_pc,
-                            fallback_from=getattr(request.state, 'route_previous_device', None))
+                            fallback_from=getattr(request.state, 'route_previous_device', None),
+                            offload=place["offload"])
                 if phase == 'error':
                     request.state.route_previous_device = route_device
         def on_site_pick(pc):
@@ -3634,6 +3647,8 @@ def _build_app() -> FastAPI:
             if fleet_wide:
                 granted_url, slot_token = slot_token
                 first_choice = queue_target
+                _pl = admit_box.get("plan")
+                place["offload"] = bool(((getattr(_pl, "report", None) or {}).get(granted_url) or {}).get("offload"))
                 if granted_url != queue_target:
                     plan_now = admit_box.get("plan")
                     rep = plan_now.report if plan_now else {}

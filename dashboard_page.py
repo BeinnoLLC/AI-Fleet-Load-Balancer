@@ -1156,10 +1156,12 @@ function modelBadge(name,o){o=o||{};const lb=modelLabel(name),full=lb!==String(n
 /* Name on a brick face: the model without the ":latest" tag and the "-ctx64k" context suffix (the full name stays in the tooltip and data-model). */
 function modelLabel(name){const n=String(name==null?'':name).replace(/-ctx\d+k$/,'').replace(/:latest$/,'');return n||String(name||'')}
 /* Task brick: model + time on the front face; everything else goes in the hover card. */
+const FL_OFF_TIP='Runs partly in system RAM: slower, fits a bigger model';
+function flOffChip(){return '<i class="fl-off" title="'+esc(FL_OFF_TIP)+'">RAM offload</i>'}
 function taskBrick(o){
   const t=o.since!=null?'<span class="bk-t" data-el="'+Number(o.since).toFixed(1)+'"></span>':(o.time?'<span class="bk-t">'+esc(o.time)+'</span>':'');
   return '<span class="bk fb bk-'+(o.state||'run')+(o.cls?' '+o.cls:'')+'"'+(o.k!=null?' data-k="'+esc(o.k)+'"':'')+' tabindex="0" role="listitem"'
-   +(o.title?' title="'+esc(o.title)+'"':'')+' aria-label="'+esc(o.aria||((o.model||'request')+(o.title?' · '+o.title:'')))+'"><span class="bk-n">'+esc(o.model?modelLabel(o.model):'request')+'</span>'+t+'</span>';
+   +(o.title?' title="'+esc(o.title)+'"':'')+' aria-label="'+esc(o.aria||((o.model||'request')+(o.title?' · '+o.title:'')))+'"><span class="bk-n">'+esc(o.model?modelLabel(o.model):'request')+'</span>'+(o.offload?flOffChip():'')+t+'</span>';
 }
 /* One shared action popover; row payloads preserve existing action attributes. */
 function prepareRows(html){
@@ -2446,11 +2448,11 @@ function flQKey(e){return String(e.queued_at)+'|'+(e.client||'')}
 function flChipTitle(c){
   const tps=flNum(c.tokens_per_s);
   return [c.state==='routed'?'starting':'running',c.gpu_index!=null?'GPU '+c.gpu_index:null,tps!=null?Math.round(tps)+' tok/s':null,
-    c.outcome==='cold_load'?'cold load':null,c.offload?'RAM offload (slower)':null,c.rerouted_from?'rerouted from '+c.rerouted_from:null,c.attribution_basis?'PC match: '+c.attribution_basis:null,
+    c.outcome==='cold_load'?'cold load':null,c.offload?FL_OFF_TIP:null,c.rerouted_from?'rerouted from '+c.rerouted_from:null,c.attribution_basis?'PC match: '+c.attribution_basis:null,
     c.short_id?'request '+c.short_id:null].filter(Boolean).join(' · ');
 }
 function flChipHTML(c,epoch){
-  return taskBrick({k:c.request_id||c.short_id||c.started_at,model:c.model,since:epoch-(flNum(c.elapsed_s)||0),state:c.state==='routed'?'route':'run',cls:'fb-c',title:flChipTitle(c)});
+  return taskBrick({k:c.request_id||c.short_id||c.started_at,model:c.model,since:epoch-(flNum(c.elapsed_s)||0),state:c.state==='routed'?'route':'run',cls:'fb-c',offload:!!c.offload,title:flChipTitle(c)});
 }
 /* Landing pad: work the machine reports that no request brick on its shelf accounts for yet (a cafe PC the
    controller says is busy before it has named the request; a booked slot whose route event has not arrived).
@@ -2717,7 +2719,7 @@ function flPcUnit(p,site,taken){
     dim:!!locked||!up,lock:locked,note:p.loaded_models!=null&&age!=null&&age>90?'as of '+flPcAge(age):'',yieldWhy:p.yield_reason?String(p.yield_reason):''};
 }
 const flStDot=w=>'<span class="fl-jst" role="img" aria-label="'+esc(w)+'" title="'+esc(w)+'"><i class="fl-sd fl-sd-'+esc(w.replace(' ','-'))+'"></i></span>';
-const flJobModel=(m,off)=>'<b class="fl-jmodel" title="'+esc((m||'model not named')+' · model running now'+(off?' · RAM offload: part of the model runs from system RAM, slower':''))+'">'+esc(m?modelLabel(m):'?')+'</b>'+(off?'<i class="fl-off" title="RAM offload">RAM offload</i>':'');
+const flJobModel=(m,off)=>'<b class="fl-jmodel" title="'+esc((m||'model not named')+' · model running now'+(off?' · '+FL_OFF_TIP:''))+'">'+esc(m?modelLabel(m):'?')+'</b>'+(off?flOffChip():'');
 const flAgo=ts=>Number.isFinite(ts)?dur(Date.now()/1000-ts)+' ago':null;
 /* What a busy machine is doing right now: one row per request (model, elapsed, speed, state), then the numbers that matter. */
 function flJobsHTML(u,epoch){

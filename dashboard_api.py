@@ -88,7 +88,7 @@ def _feed_category(kind: str, up: Optional[str], why: str) -> str:
 
 def route_event(events, request_id, model, state, *, device=None, gpu_index=None,
                 queued_at=None, started_at=None, finished_at=None, latency_ms=None,
-                wait_ms=None, fallback_from=None, pc=None):
+                wait_ms=None, fallback_from=None, pc=None, offload=False):
     """Only callers at actual routing lifecycle boundaries emit these records."""
     now = time.time()
     if not isinstance(gpu_index, (int, str)) or isinstance(gpu_index, bool):
@@ -104,6 +104,8 @@ def route_event(events, request_id, model, state, *, device=None, gpu_index=None
                 latency_ms=latency_ms, wait_ms=wait_ms, fallback_from=fallback_from)
     if isinstance(pc, str) and pc:
         data['pc'] = pc[:64]
+    if offload:
+        data['offload'] = True   # placement mode: part of the model runs from system RAM
     events.log('route', model=model, why=json.dumps(data), duration_ms=latency_ms)
 
 
@@ -129,6 +131,7 @@ def route_fields(eid, ts, kind, why, status, duration):
         trace = {}
     actual = trace.get('actual') or {}
     return dict(request_id=trace.get('request_id', str(eid)),
+                **({'offload': True} if trace.get('offload') is True else {}),
                 state=trace.get('state') if kind == 'route' else ('finished' if status and 200 <= status < 400 else 'error') if kind in ('request', 'test', 'error') else None,
                 device=trace.get('device') or actual.get('device'),
                 gpu_index=trace.get('gpu_index', actual.get('gpu')),

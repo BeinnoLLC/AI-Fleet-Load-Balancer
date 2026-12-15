@@ -28,6 +28,8 @@ ENV_CEILING = "FLEET_PC_MODEL_MAX_BYTES"
 ENV_RAM_OFFLOAD = "FLEET_RAM_OFFLOAD_MB"          # this host's reserved RAM budget for offloaded layers (0 = off)
 ENV_RAM_OFFLOAD_HOSTS = "FLEET_RAM_OFFLOAD_HOSTS"  # hub side, per host: "raider=65536,192.168.1.12=32768"
 OFFLOAD_TIMEOUT_FACTOR = 3.0                      # an offloaded model streams slower: read timeouts x3
+ENV_HARD_MAX = "FLEET_REQUEST_HARD_MAX_S"                 # global hard cap on any request's end-to-end budget, offload included
+DEFAULT_HARD_MAX_S = 7200.0
 OFFLOAD_SCORE_PENALTY = 1                         # sort key: after every host that fits fully in VRAM
 
 
@@ -128,3 +130,32 @@ def model_fits_offload(size_bytes, vram_mb, ram_mb=0, pc: bool = False, env=None
     """(ok, mode): mode is "vram", "offload" or "no"; the reason text for "no" comes from model_fits."""
     c = fit_class(size_bytes, vram_mb, ram_mb, pc, env)
     return c != "no", c
+
+
+def hard_cap_s(client_s=None, env=None) -> float:
+    """Tightest hard cap (seconds) on a request's budget: FLEET_REQUEST_HARD_MAX_S (default 7200; 0 or bad = default)
+    and, when the caller sent one, its own limit. Always > 0."""
+    e = os.environ if env is None else env
+    try:
+        g = float(e.get(ENV_HARD_MAX, DEFAULT_HARD_MAX_S))
+    except (TypeError, ValueError):
+        g = DEFAULT_HARD_MAX_S
+    cap = g if g > 0 else DEFAULT_HARD_MAX_S
+    try:
+        c = float(client_s)
+        if c > 0 and c != float("inf"):
+            cap = min(cap, c)
+    except (TypeError, ValueError):
+        pass
+    return cap
+
+
+def scale_timeout(base_s: float, mode, cap_s=None) -> float:
+    """The read / first-token budget for a placement. Only "offload" is scaled (x OFFLOAD_TIMEOUT_FACTOR), and never
+    past cap_s; it is never shorter than base_s. Any other mode (vram, None) returns base_s unchanged."""
+    if mode != "offload":
+        return base_s
+    v = base_s * OFFLOAD_TIMEOUT_FACTOR
+    if cap_s is not None and cap_s > 0:
+        v = min(v, cap_s)
+    return max(base_s, v)
