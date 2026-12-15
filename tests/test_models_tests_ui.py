@@ -11,6 +11,7 @@ from dashboard_page import DASHBOARD_HTML  # noqa: E402
 NODE = r"""
 const assert=require('node:assert/strict');
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;');
+const shortGpuName=n=>String(n||'GPU').replace(/NVIDIA |GeForce /g,'');
 const fmtN=n=>String(n),fmtMs=ms=>Math.round(ms)+' ms',fmtPct=p=>p.toFixed(1)+'%',gpuLabel=n=>'<span>'+n+'</span>';
 let OUT={};const setHTML=(el,h)=>{OUT[el]=h},$=s=>s;
 const kpi=(k,v,s)=>'['+k+'|'+v+'|'+s+']';
@@ -23,11 +24,13 @@ let DEV={devices:[{id:'server:a',name:'alpha',kind:'server',gpus:[{name:'RTX'}]}
   {id:'pc4',name:'medianet4',kind:'pc',verified:false,models:[{name:'qwen3:4b'}]}]};
 /*HELPERS*/
 const d=DEV.devices[0],m={name:'m1'};
-const ok=testWhereHTML(d,m,{ok:true,selected:{device:'server:a'},actual:{device:'server:a',gpu:0,confirmation:'served-by',model:'m1'}});
-assert(ok.includes('Ran on <b class="">alpha</b>')&&ok.includes('served-by')&&ok.includes('GPU 0')&&!ok.includes('selected')&&!ok.includes('t-err'));
+const ok=testWhereHTML(d,m,{ok:true,selected:{device:'server:a'},actual:{device:'server:a',gpu:0,confirmation:'registered-endpoint',model:'m1'}});
+// the Device column already names the device: no "Ran on ...", confirmation method or "GPU not confirmed" sentence
+assert.equal(ok,'');
 const bad=testWhereHTML(d,m,{ok:false,selected:{device:'server:a'},actual:{device:'server:b',model:'m2'},error:{code:'timeout',message:'<late>'}});
-assert(bad.includes('class="warn">beta')&&bad.includes('selected <b>alpha')&&bad.includes('answered as m2')&&bad.includes('timeout: &lt;late&gt;')&&bad.includes('GPU not confirmed'));
-const none=testWhereHTML(d,m,{ok:false,actual:{device:null},error:'boom'});assert(none.includes('not confirmed')&&none.includes('boom'));
+assert(bad.includes('answered by <b class="warn">beta')&&bad.includes('answered as m2')&&bad.includes('timeout: &lt;late&gt;'),bad);
+assert(!bad.includes('Ran on')&&!bad.includes('GPU not confirmed')&&!bad.includes('selected'),bad);
+const none=testWhereHTML(d,m,{ok:false,actual:{device:null},error:'boom'});assert(none.includes('boom')&&!none.includes('not confirmed'),none);
 assert.equal(testWhereHTML(d,m,{running:true}),'');assert.equal(testWhereHTML(d,m,null),'');
 TEST_RESULTS.set(testKey('server:a','m1'),{ok:true,elapsed_ms:100});TEST_RESULTS.set(testKey('server:a','m2'),{ok:true,elapsed_ms:300});
 TEST_RESULTS.set(testKey('server:b','m1'),{ok:false});TEST_RESULTS.set(testKey('server:b','m2'),{running:true});
