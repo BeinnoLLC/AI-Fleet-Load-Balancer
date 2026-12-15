@@ -599,13 +599,12 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-gpu{--ld:var(--ld-na);transition:--ld .6s ease}
 .fl-gpu[data-ld=idle]{--ld:var(--ld-idle)}.fl-gpu[data-ld=low]{--ld:var(--ld-low)}.fl-gpu[data-ld=mid]{--ld:var(--ld-mid)}.fl-gpu[data-ld=high]{--ld:var(--ld-high)}
 .fl-gcol{grid-column:1;grid-row:1/4;display:grid;justify-items:start;gap:4px;align-self:start}
-.fl-gfx{position:relative;display:block;width:72px;aspect-ratio:108/60;margin:0}
+.fl-gfx{--k:.3;position:relative;display:block;width:calc(var(--L)*var(--k)*1px);aspect-ratio:var(--L)/var(--T);margin:0}
 .fl-art{position:absolute;inset:0;width:100%;height:100%;display:block;overflow:visible;shape-rendering:geometricPrecision;transition:filter .6s}
 .fl-gpu[data-ld=low] .fl-art,.fl-gpu[data-ld=mid] .fl-art,.fl-gpu[data-ld=high] .fl-art{filter:drop-shadow(0 0 3px color-mix(in srgb,var(--ld) 55%,transparent))}
 .fl-gpu[data-ld=high] .fl-art{filter:drop-shadow(0 0 5px color-mix(in srgb,var(--ld) 75%,transparent))}
-.fl-vchips{position:absolute;left:55.5%;top:78%;width:37%;height:7%;display:block;overflow:visible}
 .fl-vchips rect{fill:color-mix(in srgb,var(--foreground) 22%,var(--card2));transition:fill .6s}.fl-vchips rect.on{fill:var(--vl,var(--ld))}
-.fl-fan{position:absolute;left:5.5%;top:15%;height:70%;aspect-ratio:1;border-radius:50%;color:var(--fan);transition:color .6s;background:color-mix(in srgb,var(--background) 80%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fan) 60%,var(--line2))}
+.fl-fan{position:absolute;aspect-ratio:1;border-radius:50%;color:var(--fan);transition:color .6s;background:color-mix(in srgb,var(--background) 80%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fan) 60%,var(--line2))}
 .fl-rotor{position:absolute;inset:6%;display:block;animation:fl-spin 1s linear infinite;will-change:transform;backface-visibility:hidden}
 .fl-rotor svg{display:block;width:100%;height:100%;fill:currentColor}
 .fl-ring{position:absolute;left:-6%;top:-6%;width:112%;height:112%;display:none;transform:rotate(-90deg);overflow:visible}
@@ -721,7 +720,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 #fleet-live .fl-grid.fl-work>.fl-card.fl-big{grid-column:span 2!important;padding:16px 18px;gap:14px}
 @media(max-width:720px){#fleet-live .fl-grid.fl-work>.fl-card.fl-big{grid-column:1/-1!important}}
 .fl-card.fl-big header h4{font-size:1.05rem}
-.fl-card.fl-big .fl-gfx{width:144px}.fl-card.fl-big .fl-gpu{font-size:12px;gap:3px 12px}.fl-card.fl-big .fl-lp{font-size:12px;line-height:20px;padding:0 9px}
+.fl-card.fl-big .fl-gfx{--k:.52}.fl-card.fl-big .fl-gpu{font-size:12px;gap:3px 12px}.fl-card.fl-big .fl-lp{font-size:12px;line-height:20px;padding:0 9px}
 .fl-jobs{display:grid;gap:8px}
 .fl-job{display:grid;grid-template-columns:minmax(0,1fr) auto auto auto;gap:6px 14px;align-items:center;padding:8px 10px;border-radius:8px;background:color-mix(in srgb,var(--blue) 8%,var(--card));border:1px solid color-mix(in srgb,var(--blue) 22%,var(--line))}
 .fl-job.pad{border-style:dashed}
@@ -752,7 +751,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 /* idle tiles keep the GPU graphic and VRAM: smaller card, no GPU name or util, VRAM and temperature on one line */
 .fl-card.fl-idle .fl-gpus{gap:5px}.fl-card.fl-idle .fl-gpu{gap:2px 7px;font-size:10.5px}
 .fl-card.fl-idle .fl-gname,.fl-card.fl-idle .fl-ut,.fl-card.fl-idle .fl-vk{display:none}
-.fl-card.fl-idle .fl-gfx{width:48px}.fl-card.fl-idle .fl-gcol{grid-row:1/3;gap:3px}.fl-card.fl-idle .fl-lp{font-size:10px;line-height:14px;padding:0 5px}
+.fl-card.fl-idle .fl-gfx{--k:.2}.fl-card.fl-idle .fl-gcol{grid-row:1/3;gap:3px}.fl-card.fl-idle .fl-lp{font-size:10px;line-height:14px;padding:0 5px}
 .fl-card.fl-idle .fl-vtxt{grid-row:1;grid-column:2}.fl-card.fl-idle .fl-gpu>.fl-vram{grid-row:2}
 .fl-card.fl-idle .fl-vtot{font-size:10.5px;padding-top:4px}
 .fl-traysec{margin-top:20px;padding-top:10px;border-top:1px dashed var(--line2);min-width:0}
@@ -974,20 +973,6 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <div id="fl-kpis" class="fl-kpis"></div>
     <div id="fl-stage" class="fl-stage">
       <svg id="fl-svg" class="fl-svg" aria-hidden="true" focusable="false"><g id="fl-static"></g><g id="fl-pulses"></g></svg>
-      <svg width="0" height="0" style="position:absolute" aria-hidden="true" focusable="false"><defs><symbol id="gpu-art" viewBox="0 0 108 60">
-        <rect x="0" y="3" width="3.2" height="48" rx="1" style="fill:var(--line2)"/>
-        <rect x="3" y="5" width="102" height="46" rx="3.5" style="fill:color-mix(in srgb,var(--foreground) 9%,var(--card2));stroke:var(--line2);stroke-width:.8"/>
-        <g style="fill:color-mix(in srgb,var(--foreground) 38%,var(--card2))"><rect x="60.0" y="12" width="1.3" height="31" rx=".4"/><rect x="62.9" y="12" width="1.3" height="31" rx=".4"/><rect x="65.8" y="12" width="1.3" height="31" rx=".4"/><rect x="68.7" y="12" width="1.3" height="31" rx=".4"/><rect x="71.6" y="12" width="1.3" height="31" rx=".4"/><rect x="74.5" y="12" width="1.3" height="31" rx=".4"/><rect x="77.4" y="12" width="1.3" height="31" rx=".4"/><rect x="80.3" y="12" width="1.3" height="31" rx=".4"/><rect x="83.2" y="12" width="1.3" height="31" rx=".4"/><rect x="86.1" y="12" width="1.3" height="31" rx=".4"/><rect x="89.0" y="12" width="1.3" height="31" rx=".4"/><rect x="91.9" y="12" width="1.3" height="31" rx=".4"/><rect x="94.8" y="12" width="1.3" height="31" rx=".4"/></g>
-        <path d="M58 20H102M58 30H102M58 40H102" style="fill:none;stroke:#b87333;stroke-width:2;stroke-linecap:round;opacity:.85"/>
-        <path d="M6 9H66L76 16V45L66 52H6Z" style="fill:color-mix(in srgb,var(--foreground) 14%,var(--card));stroke:var(--ld);stroke-width:1.3;stroke-linejoin:round"/>
-        <path d="M44 52L66 9" style="fill:none;stroke:color-mix(in srgb,var(--ld) 60%,var(--card));stroke-width:2.2"/>
-        <circle cx="27" cy="30" r="23.5" style="fill:color-mix(in srgb,var(--background) 70%,var(--card));stroke:color-mix(in srgb,var(--ld) 70%,var(--line2));stroke-width:1"/>
-        <path d="M9 12H60" style="fill:none;stroke:var(--ld);stroke-width:1.6;stroke-linecap:round"/>
-        <rect x="68" y="1.5" width="14" height="5" rx="1" style="fill:var(--line2)"/><rect x="70" y="3" width="10" height="2" rx=".6" style="fill:var(--background)"/>
-        <g style="fill:none;stroke:#d4a93a;stroke-width:4;stroke-dasharray:1.5 1">
-          <path d="M14 53.5H44M48 53.5H80"/></g>
-        <circle cx="94" cy="44" r="1.2" style="fill:var(--ld)"/><circle cx="99" cy="44" r="1.2" style="fill:var(--ld);opacity:.5"/>
-      </symbol></defs></svg>
       <section id="fl-queue" class="fl-queue" aria-label="Request queue"><div class="fl-lane-head"><h3 title="Drag a brick, or Alt+←/→, to reorder on this screen only · click a brick for details">Queue<span id="fl-qcount">waiting for feed</span></h3><span id="fl-qnote" class="fl-note"></span></div><div id="fl-qlane" class="fl-qlane" role="list"></div><p id="fl-qempty" class="fl-empty">Waiting for feed</p></section>
       <div id="fl-grid" class="fl-grid fl-work" aria-label="Working: every machine with a fleet task, busiest first"></div><div id="fl-idle" class="fl-grid fl-idlegrid" aria-label="Every other machine: ready, in use by its user, offline"></div>
       <section id="fl-unrep" class="fl-unrep hide" aria-label="Device not reported"></section>
@@ -2428,18 +2413,83 @@ function flFanLoad(g,u){
 const flFanRate=load=>load==null||!(load>=1)?0:+(0.3+(FL_FAN_MAX-0.3)*Math.min(100,load)/100).toFixed(2);
 /* one load scale for the graphic, the % pill and the VRAM bars: <=10 idle, <=50 green, <=80 amber, >80 red; no number = neutral */
 const flLoadLevel=p=>p==null||!isFinite(p)?'na':p>80?'high':p>50?'mid':p>10?'low':'idle';
-const FL_CHIPS=8;
-const flChipsHTML=(pct,lvl)=>{const on=pct==null?0:Math.round(flClampPct(pct)/100*FL_CHIPS);let r='';for(let i=0;i<FL_CHIPS;i++)r+='<rect x="'+(i*4.6).toFixed(1)+'" y="0" width="3.6" height="5" rx=".7"'+(i<on?' class="on"':'')+'/>';return '<svg class="fl-vchips" viewBox="0 0 36 5" aria-hidden="true" style="--vl:var(--ld-'+(lvl==='na'?'low':lvl)+')">'+r+'</svg>'};
 const flTempCls=t=>t==null?'':t>=85?'t-crit':t>=75?'t-hot':t>=60?'t-warm':'t-cool';
 const flGB=mb=>mb==null?'—':(mb/1024).toFixed(1),flGBt=mb=>mb==null?'—':(mb/1024).toFixed(0);
 const FL_LOCK='<svg class="fl-lock" viewBox="0 0 12 14" aria-hidden="true"><path d="M3.5 6V4.2a2.5 2.5 0 0 1 5 0V6" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="1.5" y="6" width="9" height="7" rx="1.6"/></svg>';
+/* Board profiles: the reported GPU name picks a stylized side-on board with that family's proportions (length, shroud height,
+   fan count, slot thickness, power connectors, fin density, VRAM chip count from the real memory size). Original artwork,
+   no vendor marks. L/H are board length and shroud height in mm-ish units; the drawing scale is shared, so a 3060 is visibly
+   shorter than a 3090 Ti. pins: 8 = 8-pin (13 wide), 12 = 12-pin (22 wide). rtx = RTX accent stripe (not on 16/10-series). */
+const FL_BOARDS={
+ '4090':{L:330,H:142,fans:3,slot:3.5,pins:[12],fins:15,rtx:1},'4080':{L:315,H:136,fans:3,slot:3.2,pins:[12],fins:14,rtx:1},
+ '4070ti':{L:285,H:126,fans:3,slot:2.6,pins:[12],fins:12,rtx:1},'4070':{L:245,H:110,fans:2,slot:2,pins:[8],fins:9,rtx:1},
+ '4060ti':{L:235,H:104,fans:2,slot:2,pins:[8],fins:8,rtx:1},'4060':{L:230,H:102,fans:2,slot:2,pins:[8],fins:7,rtx:1},
+ '3090ti':{L:330,H:142,fans:3,slot:3.2,pins:[12],fins:15,rtx:1},'3090':{L:315,H:132,fans:3,slot:3,pins:[8,8],fins:13,rtx:1},
+ '3080ti':{L:310,H:130,fans:3,slot:2.8,pins:[8,8],fins:12,rtx:1},'3080':{L:300,H:126,fans:3,slot:2.7,pins:[8,8],fins:12,rtx:1},
+ '3070ti':{L:255,H:108,fans:2,slot:2,pins:[8],fins:10,rtx:1},'3070':{L:245,H:106,fans:2,slot:2,pins:[8],fins:9,rtx:1},
+ '3060ti':{L:240,H:104,fans:2,slot:2,pins:[8],fins:8,rtx:1},'3060':{L:235,H:100,fans:2,slot:2,pins:[8],fins:7,rtx:1},
+ '3050':{L:215,H:94,fans:2,slot:2,pins:[8],fins:6,rtx:1},
+ '2080ti':{L:285,H:122,fans:2,slot:2.1,pins:[8,8],fins:11,rtx:1},'2080':{L:270,H:118,fans:2,slot:2,pins:[8,8],fins:10,rtx:1},
+ '2070':{L:250,H:112,fans:2,slot:2,pins:[8],fins:9,rtx:1},'2060':{L:235,H:102,fans:2,slot:2,pins:[8],fins:8,rtx:1},
+ '1660':{L:215,H:90,fans:1,slot:2,pins:[8],fins:6,rtx:0},'1650':{L:185,H:84,fans:1,slot:1.5,pins:[],fins:5,rtx:0},
+ '1080ti':{L:270,H:112,fans:2,slot:2,pins:[8,8],fins:9,rtx:0},'1080':{L:255,H:108,fans:2,slot:2,pins:[8],fins:8,rtx:0},
+ '1070':{L:245,H:104,fans:2,slot:2,pins:[8],fins:8,rtx:0},'1060':{L:215,H:92,fans:1,slot:2,pins:[8],fins:6,rtx:0}};
+const FL_BOARD_GENERIC={L:260,H:110,fans:2,slot:2,pins:[8],fins:8,rtx:0};
+const FL_BOARD_SERIES={'40':'4070','30':'3070','20':'2070','16':'1660','10':'1070'};
+function flGpuProfile(name){
+  const n=String(name||'').toUpperCase();
+  const m=n.match(/(?:RTX|GTX|GT)\s*(\d{3,4})((?:\s*(?:TI|SUPER)\b)*)/);
+  if(!m)return Object.assign({key:'generic',known:false},FL_BOARD_GENERIC);
+  const num=m[1],ti=/TI/.test(m[2]),sup=/SUPER/.test(m[2]);
+  const key=num+(ti?'ti':'');
+  const b=FL_BOARDS[key]||FL_BOARDS[num]||FL_BOARDS[FL_BOARD_SERIES[num.slice(0,2)]];   // exact name, same number, else the family's mid-range board
+  if(!b)return Object.assign({key:'generic',known:false},FL_BOARD_GENERIC);
+  const o=Object.assign({key:key+(sup?'s':''),known:true},b);
+  if(sup&&num.startsWith('16'))o.fans=2;                         // 1660/1650 SUPER carry two fans
+  if(num==='1660'&&ti)o.fans=2;
+  return o;
+}
+const flChipCount=gb=>gb==null?8:Math.max(4,Math.min(24,Math.round(gb)));
+const flBoardGeo=(p,gb)=>{
+  const H=p.H,L=p.L,x0=8,y0=6,fw=p.fins*(p.H>=130?3:2.6)+6,x1=L-fw-4,Ls=x1-x0,n=p.fans;
+  const d=Math.min(n>1?Ls/n-8:Ls*.55,H*.84),cy=y0+H/2,fans=[];
+  for(let i=0;i<n;i++)fans.push({cx:x0+Ls*(i+.5)/n,cy,d});
+  return {L,H,x0,y0,x1,fw,Ls,fans,T:H+27,th:+(p.slot*1.9).toFixed(1),nch:flChipCount(gb)};
+};
+function flBoardSVG(p,G,pct,lvl){
+  const f=n=>+n.toFixed(1),{L,H,x0,y0,x1,fw,Ls,T,th}=G,hv=y0+H;
+  let s='<svg class="fl-art" viewBox="0 0 '+L+' '+T+'" aria-hidden="true" style="--vl:var(--ld-'+(lvl==='na'?'idle':lvl)+')">';
+  s+='<rect x="0" y="2" width="4" height="'+(H+8)+'" rx="1" style="fill:var(--line2)"/>';                                   // I/O bracket
+  s+='<path d="M'+(x0+th)+' '+(y0+th*.7)+'H'+(x1-12+th)+'L'+(x1+th)+' '+(y0+14+th*.7)+'V'+(hv+th*.7)+'H'+(x0+th)+'Z" style="fill:color-mix(in srgb,var(--foreground) 6%,var(--card2))"/>';   // slot thickness
+  s+='<rect x="'+x0+'" y="'+(y0+2)+'" width="'+(L-x0-2)+'" height="'+(H-2)+'" rx="4" style="fill:color-mix(in srgb,var(--foreground) 9%,var(--card2));stroke:var(--line2);stroke-width:.9"/>';   // PCB / backplate
+  const ff=p.H>=130?3:2.6,fx=x1+5;
+  s+='<g style="fill:color-mix(in srgb,var(--foreground) 40%,var(--card2))">';
+  for(let i=0;i<p.fins;i++)s+='<rect x="'+f(fx+i*ff)+'" y="'+(y0+8)+'" width="'+(p.H>=130?2.1:1.4)+'" height="'+(H-16)+'" rx=".5"/>';
+  s+='</g><path d="';
+  for(const k of [.28,.5,.72])s+='M'+f(fx-2)+' '+f(y0+H*k)+'H'+f(L-6);
+  s+='" style="fill:none;stroke:#b87333;stroke-width:'+(p.H>=130?3:2.2)+';stroke-linecap:round;opacity:.88"/>';
+  s+='<path d="M'+x0+' '+y0+'H'+(x1-12)+'L'+x1+' '+(y0+14)+'V'+hv+'H'+x0+'Z" style="fill:color-mix(in srgb,var(--foreground) 14%,var(--card));stroke:var(--ld);stroke-width:1.5;stroke-linejoin:round"/>';   // shroud
+  if(p.rtx)s+='<path d="M'+f(x1-Ls*.30)+' '+hv+'L'+f(x1-Ls*.30+H*.32)+' '+y0+'H'+f(x1-Ls*.30+H*.32+10)+'L'+f(x1-Ls*.30+10)+' '+hv+'Z" style="fill:color-mix(in srgb,var(--ld) 55%,var(--card))"/>';
+  s+='<path d="M'+(x0+6)+' '+(y0+7)+'H'+f(x1-18)+'" style="fill:none;stroke:var(--ld);stroke-width:2;stroke-linecap:round"/>';                        // LED strip
+  for(const c of G.fans)s+='<circle cx="'+f(c.cx)+'" cy="'+f(c.cy)+'" r="'+f(c.d/2+4)+'" style="fill:color-mix(in srgb,var(--background) 70%,var(--card));stroke:color-mix(in srgb,var(--ld) 70%,var(--line2));stroke-width:1.2"/>';
+  let px=L-12;                                                                                                          // power connectors on the top edge
+  for(const k of p.pins){const w=k===12?22:13;px-=w;s+='<rect x="'+px+'" y="0" width="'+w+'" height="7" rx="1.2" style="fill:var(--line2)"/><rect x="'+(px+2)+'" y="2.4" width="'+(w-4)+'" height="2.6" rx=".6" style="fill:var(--background)"/>';px-=4}
+  const cw=Math.min(9,(Ls-8)/G.nch*.7),st=(Ls-8)/G.nch,on=pct==null?0:Math.round(flClampPct(pct)/100*G.nch);                         // VRAM chips, one per ~GB
+  s+='<g class="fl-vchips">';
+  for(let i=0;i<G.nch;i++)s+='<rect x="'+f(x0+4+i*st)+'" y="'+(hv+3)+'" width="'+f(cw)+'" height="8" rx="1.2"'+(i<on?' class="on"':'')+'/>';
+  s+='</g>';
+  const ey=hv+15;                                                                                                       // PCIe edge contacts
+  s+='<path d="M'+(x0+14)+' '+ey+'H'+f(x0+14+L*.13)+'M'+f(x0+22+L*.13)+' '+ey+'H'+f(x0+22+L*.34)+'" style="fill:none;stroke:#d4a93a;stroke-width:5;stroke-dasharray:1.6 1.1"/>';
+  s+='<circle cx="'+(L-12)+'" cy="'+(hv+7)+'" r="1.6" style="fill:var(--ld)"/><circle cx="'+(L-20)+'" cy="'+(hv+7)+'" r="1.6" style="fill:var(--ld);opacity:.5"/>';
+  return s+'</svg>';
+}
 function flGfxHTML(g,u,name,pct,vlvl){
   const L=flFanLoad(g,u),rate=flFanRate(L.load),lock=u&&u.S&&u.S.key==='user';
-  return '<span class="fl-gfx'+(rate>0?' spin':'')+'" role="img" aria-label="'+esc(name+' fan · '+L.why)+'" title="'+esc(name+' fan · '+L.why+(rate>0?' · '+rate+' turns/s':''))+'">'
-   +'<svg class="fl-art" viewBox="0 0 108 60" aria-hidden="true"><use href="#gpu-art"/></svg>'+flChipsHTML(pct,vlvl)
-   +'<span class="fl-fan"><span class="fl-rotor" data-rate="'+rate+'"><svg viewBox="-11 -11 22 22" aria-hidden="true">'+FL_BLADES+'<circle r="2.6"/></svg></span>'
-   +'<svg class="fl-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="fl-ring-t" cx="18" cy="18" r="15.5"/><circle class="fl-ring-v" cx="18" cy="18" r="15.5" pathLength="100" stroke-dasharray="'+Math.round(L.load)+' 100"/></svg></span>'
-   +(lock?FL_LOCK:'')+'</span>';
+  const tot=flNum(g&&g.memory_total_mb),P=flGpuProfile(g&&g.name),G=flBoardGeo(P,tot==null?null:tot/1024);
+  const fans=G.fans.map(c=>'<span class="fl-fan" style="left:'+(100*(c.cx-c.d/2)/G.L).toFixed(2)+'%;top:'+(100*(c.cy-c.d/2)/G.T).toFixed(2)+'%;width:'+(100*c.d/G.L).toFixed(2)+'%"><span class="fl-rotor" data-rate="'+rate+'"><svg viewBox="-11 -11 22 22" aria-hidden="true">'+FL_BLADES+'<circle r="2.6"/></svg></span>'
+   +'<svg class="fl-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="fl-ring-t" cx="18" cy="18" r="15.5"/><circle class="fl-ring-v" cx="18" cy="18" r="15.5" pathLength="100" stroke-dasharray="'+Math.round(L.load)+' 100"/></svg></span>').join('');
+  return '<span class="fl-gfx'+(rate>0?' spin':'')+'" data-board="'+P.key+'" data-fans="'+P.fans+'" style="--L:'+G.L+';--T:'+G.T+'" role="img" aria-label="'+esc(name+' fan · '+L.why)+'" title="'+esc(name+' fan · '+L.why+(rate>0?' · '+rate+' turns/s':'')+(P.known?'':' · generic board'))+'">'
+   +flBoardSVG(P,G,pct,vlvl)+fans+(lock?FL_LOCK:'')+'</span>';
 }
 function flGpuHTML(g,u,label){
   g=g||{};

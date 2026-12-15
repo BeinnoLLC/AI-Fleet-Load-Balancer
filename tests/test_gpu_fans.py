@@ -35,7 +35,7 @@ const setText=()=>{};
 /*BRICKS*/
 /*HELPERS*/
 const epoch=1000,noBad=h=>assert(!/NaN|undefined|null/.test(h),h);
-const rate=h=>(h.match(/data-rate="([^"]*)"/g)||[]).map(x=>+x.slice(11,-1));
+const rate=h=>h.split('class="fl-gpu ').slice(1).map(seg=>+(seg.match(/data-rate="([^"]*)"/)||[])[1]);   // one speed per GPU (all its fans turn together)
 const gpu=(i,name,tot,used,util,temp)=>({index:i,name,memory_total_mb:tot,memory_used_mb:used,utilization_pct:util,temperature_c:temp});
 const host=(o,l)=>flCardHTML({key:o.name,name:o.name,host:Object.assign({inflight:0,slots:2,gpus:[],loaded:[],perf:{}},o),live:l||null},epoch);
 const pc=o=>flPcCardHTML(Object.assign({id:'medianet4',name:'medianet4',site:'medianet-vm',reported:true,online:true,state:'online',inference_ready:true,
@@ -78,7 +78,7 @@ for(const [t,c] of [[45,'t-cool'],[60,'t-warm'],[74,'t-warm'],[75,'t-hot'],[84,'
 // ---- 4. VRAM per computer: one GPU; two GPUs with a machine total; partial and missing data; idle tile
 h=pc({});assert(h.includes('<span class="fl-vk">VRAM </span><b>2.0</b> / 8 GB')&&h.includes('<i style="width:25.0%">'));
 const two=host({name:'sonic',inflight:1,slots:2,gpus:[gpu(0,'NVIDIA GeForce GTX 1660 Super',6144,5120,80,79),gpu(1,'NVIDIA GeForce RTX 3060',12288,1024,9,49)]});
-assert.equal((two.match(/class="fl-rotor"/g)||[]).length,2,'one fan per GPU');
+assert.equal((two.match(/class="fl-gfx/g)||[]).length,2,'one board per GPU');assert.equal((two.match(/class="fl-rotor"/g)||[]).length,4,'1660 SUPER and 3060 carry two fans each');
 assert.deepEqual(rate(two),[flFanRate(80),flFanRate(9)]);
 assert(two.includes('<b>5.0</b> / 6 GB')&&two.includes('<b>1.0</b> / 12 GB'),two);
 assert(two.includes('Machine VRAM · 2 GPUs</span><b>6.0 / 18 GB</b>')&&two.includes('fl-gpus n2'),two);

@@ -29,7 +29,7 @@ const pill=h=>(h.match(/<span class="fl-lp"[^>]*>([^<]*)<\/span>/)||[])[1];
 // ---- the graphic carries the level, and the % is printed next to it (colour is never the only cue)
 for(const [u,l] of [[0,'idle'],[10,'idle'],[11,'low'],[50,'low'],[51,'mid'],[80,'mid'],[81,'high'],[100,'high']]){
   const h=host({},gpu(u,4096,24576));assert.equal(ld(h),l,u);assert.equal(pill(h),Math.round(u)+'%',u);
-  assert(h.includes('<use href="#gpu-art"/>')&&h.includes('class="fl-vchips"'),'vector art and VRAM chips');
+  assert(h.includes('<svg class="fl-art"')&&h.includes('class="fl-vchips"')&&!h.includes('<use'),'inline vector board and VRAM chips');
 }
 // ---- no telemetry: neutral grey, "—" with a "not collected" tooltip, never a made-up number
 let h=host({},gpu(null,4096,24576));assert.equal(ld(h),'na');assert.equal(pill(h),'—');assert(h.includes('GPU load not collected'),h);
@@ -40,8 +40,8 @@ h=host({gpus:[]},null);h=flCardHTML({key:'b',name:'b',host:{name:'b',inflight:0,
 assert.equal(ld(h),'na');assert(h.includes('no GPU reported')&&!h.includes('not collected'),h);
 // ---- VRAM % is a second cue on the memory bar (same scale) and lights proportional chips
 h=host({},gpu(5,23000,24576));assert.equal(ld(h),'idle');assert(h.includes('class="fl-vram" data-vl="high"'),h);   // idle GPU, memory nearly full: bar red, graphic grey-blue
-assert.equal((h.match(/<rect[^>]*class="on"/g)||[]).length,Math.round(23000/24576*FL_CHIPS));
-h=host({},gpu(60,2048,24576));assert(h.includes('data-vl="idle"')&&(h.match(/<rect[^>]*class="on"/g)||[]).length===1);
+assert.equal((h.match(/<rect[^>]*class="on"/g)||[]).length,Math.round(23000/24576*flChipCount(24)));
+h=host({},gpu(60,2048,24576));assert(h.includes('data-vl="idle"')&&(h.match(/<rect[^>]*class="on"/g)||[]).length===2);
 h=host({},gpu(60,null,null));assert(h.includes('fl-vram na')&&h.includes('data-vl="na"')&&!/class="on"/.test(h));
 // ---- accessibility text keeps the reason; no NaN/undefined leaks
 for(const x of [0,10,50,80,100,null])assert(!/NaN|undefined|null/.test(host({},gpu(x,1000,8000))));
@@ -70,9 +70,9 @@ def test_css_scale_sizes_contrast_and_reduced_motion():
         assert f".fl-gpu[data-ld={lvl}]{{--ld:var(--ld-{lvl})}}" in STYLE
         assert f".fl-vram[data-vl={lvl}] i{{background:var(--ld-{lvl})}}" in STYLE
     assert "@property --ld{syntax:'<color>'" in STYLE and "transition:--ld .6s" in STYLE   # colours ease between levels
-    # sizes: compact idle tile < card < big Working card
-    px = lambda sel: int(re.search(r"(?:^|[}\n])" + re.escape(sel) + r"\{[^}]*?width:(\d+)px", STYLE, re.M).group(1))
-    assert px(".fl-card.fl-idle .fl-gfx") < px(".fl-gfx") < px(".fl-card.fl-big .fl-gfx")
+    # sizes: the drawing scale --k grows idle tile < card < big Working card (board length is L units on top of that)
+    k = lambda sel: float(re.search(r"(?:^|[}\n])" + re.escape(sel) + r"\{[^}]*?--k:(\.?\d+\.?\d*)", STYLE, re.M).group(1))
+    assert k(".fl-card.fl-idle .fl-gfx") < k(".fl-gfx") < k(".fl-card.fl-big .fl-gfx")
     # reduced motion: no spin, ring shows the load, colour transitions off
     rm = [r for r in re.findall(r"@media\(prefers-reduced-motion:reduce\)\{(.*?)\}\s*$", STYLE, re.M) if ".fl-rotor" in r][0]
     assert ".fl-rotor{animation:none!important}" in rm and ".fl-ring{display:block}" in rm and "transition:none!important" in rm
@@ -80,10 +80,10 @@ def test_css_scale_sizes_contrast_and_reduced_motion():
     assert re.search(r"\.fl-lp\{[^}]*color:var\(--foreground\)", STYLE)
 
 
-def test_art_is_an_inline_vector_symbol_no_raster_no_blur():
-    sym = re.search(r'<symbol id="gpu-art".*?</symbol>', DASHBOARD_HTML, re.S).group(0)
-    for part in ("stroke-dasharray", "#b87333", "#d4a93a"):          # fins/heat pipes/PCIe contacts are drawn
-        assert part in sym
-    assert sym.count('<rect x="') >= 14                                   # fin rects + bracket/board/power
-    assert not re.search(r"<image|<img|url\(|feGaussianBlur|data:image", sym)
+def test_art_is_inline_vector_no_raster_no_blur():
     assert "shape-rendering:geometricPrecision" in STYLE
+    assert 'id="gpu-art"' not in DASHBOARD_HTML          # the old fixed symbol is gone: every board is drawn per profile
+    board = _script()[_script().index("function flBoardSVG("):_script().index("function flGfxHTML(")]
+    for part in ("stroke-dasharray", "#b87333", "#d4a93a", "fl-vchips"):
+        assert part in board
+    assert not re.search(r"<image|<img|url\(|feGaussianBlur|data:image|https?://", board)
