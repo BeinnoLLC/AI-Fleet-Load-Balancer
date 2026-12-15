@@ -38,6 +38,7 @@ from dashboard_page import PAGE_BUILD
 import gpu_monitor
 import device_select
 import cf_keepalive
+import client_errors
 import fleet_admission
 import fleet_lb
 
@@ -1061,6 +1062,9 @@ def _build_app() -> FastAPI:
 
     def _yield_refusal(model, fb_plan):
         """503 for a yielded host when no OTHER host can run the model at all (not merely busy)."""
+        nf = _unknown_model_404(model)
+        if nf is not None:
+            return nf
         st = _yield_status()
         left = max(1, int((st.get("yield_until") or 0) - time.time()))
         why = fb_plan.why() if fb_plan else "no hosts"
@@ -1292,6 +1296,42 @@ def _build_app() -> FastAPI:
                                  headers={"x-strata-relabeled": want_model})
 
     # ------------------------- model discovery ------------------------- #
+    _CLOUD_REFUSALS = client_errors.CloudRefusals()
+    state["cloud_refusals"] = _CLOUD_REFUSALS
+
+    def _known_model_names() -> list:
+        """Every model name any host has listed (online or not), this host's tags, the front's own tags.
+        Empty while this host's tag list has not loaded yet (then nothing is called unknown)."""
+        local = [m.get("name") or m.get("model") for m in (_TAGS_CACHE.get("models") or []) if isinstance(m, dict)]
+        if not local:
+            return []
+        names = set(n for n in local if n)
+        names.update((STRATA_TAG, JEV_TAG, "openjev:latest", "openjev", "jev:latest", "systemone:latest"))
+        gpu = state.get("gpu")
+        if gpu is not None and not callable(getattr(gpu, "snapshot", None)):
+            return []  # no readable fleet view: never call a model unknown on partial data
+        for h in (gpu.snapshot() if gpu is not None else []):
+            for m in (h.get("models") or []):
+                n = m.get("name") if isinstance(m, dict) else m
+                if isinstance(n, str) and n:
+                    names.add(n)
+        try:
+            names.update(r["name"] for r in _fleet_tag_rows())
+        except Exception:
+            pass
+        return sorted(names)
+
+    def _unknown_model_404(model):
+        """A 404 model_not_found when no host lists `model` at all (instead of a retry-forever 503)."""
+        if not isinstance(model, str) or not model:
+            return None
+        names = _known_model_names()
+        if not names or client_errors.known(model, names):
+            return None
+        events.log("routing", chosen_upstream="refused", model=model, status=404,
+                   why=f"model not found: no fleet host lists {model} ({len(names)} names known)")
+        return JSONResponse({"error": client_errors.not_found_message(model)}, status_code=404)
+
     def _fleet_tag_rows() -> list:
         """Models other fleet hosts can serve right now: verified inventories, and
         Medianet PCs' lists under the same rules routing uses (incl. an old
@@ -1314,9 +1354,13 @@ def _build_app() -> FastAPI:
                             lists.append(rows)
             else:
                 lists.append(gpu_monitor.usable_models(h) or [])
+            hkey = h.get("name") or h.get("url")
             for rows in lists:
                 for m in rows:
                     name = m.get("name") if isinstance(m, dict) else m
+                    if (isinstance(name, str) and client_errors.is_cloud(name)
+                            and _CLOUD_REFUSALS.refused(hkey, name)):
+                        continue  # that host is not signed in to ollama.com: do not advertise it
                     if isinstance(name, str) and name.strip() and name not in out:
                         d = m if isinstance(m, dict) else {}
                         out[name] = {"name": name, "model": name, "size": d.get("size") or 0,
@@ -2975,7 +3019,12 @@ def _build_app() -> FastAPI:
             return None
 
         request.state.cf_keepalive = True
-        return await cf_keepalive.run(lambda: _proxy(request), k, on_error=on_error, backend_down=backend_down)
+        first_wait = None
+        if k.fmt != "json" and fleet_lb.is_interactive(request.headers):
+            # an editor's stream: headers + a no-op chunk early, before its own first-byte timer fires
+            first_wait = min(cf_keepalive.interval(), cf_keepalive.interactive_first_wait())
+        return await cf_keepalive.run(lambda: _proxy(request), k, on_error=on_error, backend_down=backend_down,
+                                      first_wait=first_wait)
 
     async def _proxy(request: Request) -> StreamingResponse | Response:
         """_proxy_once with ONE failover retry on another host.
@@ -3045,7 +3094,8 @@ def _build_app() -> FastAPI:
                 events.log("routing", chosen_upstream="failover", model=None,
                            why=f"{bad} could not serve (peer error before first byte); retrying on another host")
                 continue
-            return resp
+            # Front-made errors in the caller's API shape (OpenAI error object on /v1/*), Retry-After on 503s.
+            return client_errors.normalize(request.url.path, resp)
 
     async def _proxy_once(request: Request) -> StreamingResponse | Response:
         pinned = getattr(request.state, "pinned_diagnostic", False)
@@ -3079,6 +3129,17 @@ def _build_app() -> FastAPI:
                 pass
         if not isinstance(model, str):
             model = None
+        if routed and model and isinstance(with_suppress, dict) and not pinned and not request.headers.get(HOP_HEADER):
+            # Names other local-model tools use ("text-embedding-nomic-embed-text-v1.5", LM Studio)
+            # for a model the fleet carries under its Ollama name: serve the real one.
+            alias_to = client_errors.resolve_alias(model, _known_model_names())
+            if alias_to:
+                events.log("routing", chosen_upstream="alias", model=model,
+                           client=request.client.host if request.client else None,
+                           why=f"model alias {model} -> {alias_to} (client_errors.DEFAULT_ALIASES / FLEET_MODEL_ALIASES)")
+                with_suppress["model"] = model = alias_to
+                body = json.dumps(with_suppress).encode()
+                headers.pop("content-length", None)
         fleet_admission.REQUEST_CTX.set(_site_ctx(path, with_suppress) if routed else None)
         fleet_admission.REQUEST_VARIANT.set(_send_variants(path, with_suppress) if routed else None)
         hint = {}
@@ -3135,7 +3196,7 @@ def _build_app() -> FastAPI:
                         events.log("routing", chosen_upstream="refused", model=model, status=503,
                                    scores=fleet_admission.scores(fb_plan) if fb_plan and not isinstance(fb_plan, _PlanFailed) else None,
                                    why=(f"routing failed: {why}" if isinstance(fb_plan, _PlanFailed) else f"no capable device: {why}"))
-                        return _short_503(model, 3, absent=True)
+                        return _unknown_model_404(model) or _short_503(model, 3, absent=True)
                 if target is None:
                     return JSONResponse({"error": "no capable device available"}, status_code=503,
                                         headers={"Retry-After": "3"})
@@ -3220,7 +3281,7 @@ def _build_app() -> FastAPI:
             events.log("routing", chosen_upstream="refused", model=model, status=503,
                        why=(f"host yielded to a human user ({st.get('yield_reason')}, until {st.get('yield_until')}); "
                             f"no other host could take it"))
-            return _short_503(model, min(left, 30), {"X-Fleet-Yielded": "1"})
+            return _unknown_model_404(model) or _short_503(model, min(left, 30), {"X-Fleet-Yielded": "1"})
         def _route_headers_for(target, reason):
             if not (routed and os.environ.get("DEVICE_SELECT") == "weakest_capable"):
                 return {}
@@ -3409,7 +3470,7 @@ def _build_app() -> FastAPI:
                         return _yield_refusal(model, p0)
                     events.log("routing", chosen_upstream="refused", model=model, client=who, status=503,
                                scores=fleet_admission.scores(p0), why=f"no capable device: {p0.why()}")
-                    return _short_503(model, 3, absent=True)
+                    return _unknown_model_404(model) or _short_503(model, 3, absent=True)
                 acq = asyncio.ensure_future(queue.acquire_any(queue_target, choose, priority=prio, client=who, timeout=wait_s))
             else:
                 acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s, capacity=selection_cap))
@@ -3588,6 +3649,25 @@ def _build_app() -> FastAPI:
                     return JSONResponse({"error": f"site {site_name} has no PC for {model} right now ({detail})"},
                                         status_code=status, headers={"Retry-After": "3"})
                 # Not a refusal: the rebuilt response hands the already-read body on.
+            if routed and model and status in (401, 403) and client_errors.is_cloud(model) and not buffered:
+                # An Ollama cloud model on a host that is not signed in to ollama.com. A 401 would make
+                # the editor blame its own API key: name the host, stop advertising the model there.
+                resp, raw = await _buffer_peer_error(resp)
+                if gpu is not None:
+                    gpu.end_request(queue_target, slot_token)
+                emit_route('error')
+                hname = target if target == UPSTREAM else queue_target
+                for h in (gpu.snapshot() if gpu is not None else []):
+                    if (target == UPSTREAM and h.get("is_self")) or (
+                            (h.get("url") or "").rstrip("/") == str(queue_target).rstrip("/")):
+                        hname = h.get("name") or h.get("url") or hname
+                        _CLOUD_REFUSALS.note(h.get("name") or h.get("url"), model)
+                msg = client_errors.cloud_message(model, hname)
+                events.log("request", path=path, model=model, stream=stream,
+                           client=request.client.host if request.client else None, chosen_upstream=target,
+                           status=502, why=f"{msg} [{client_errors.upstream_reason(status, raw)}]",
+                           duration_ms=round((time.monotonic() - t0) * 1000, 1))
+                return JSONResponse({"error": msg}, status_code=502)
             if (routed and gpu is not None and target != UPSTREAM
                     and not getattr(request.state, "tried", None)
                     and (status in (404, 502, 503, 504))
@@ -3761,6 +3841,9 @@ def _build_app() -> FastAPI:
                             state["model_affinity"].pop(model, None)
                     if routed and not completed and not err_why:
                         err_why = "client disconnected mid-stream"
+                    if routed and completed and not err_why and (status or 0) >= 400:
+                        # The upstream's own reason ("does not support tools", "not found"...) for events.db.
+                        err_why = client_errors.upstream_reason(status, tail or b"")
                     if routed:
                         emit_route('finished' if completed and status and 200 <= status < 400 else 'error')  # PASS K
                         extra = {"why": err_why} if err_why else {}

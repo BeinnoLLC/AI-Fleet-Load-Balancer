@@ -323,7 +323,7 @@ assert(card.includes('79°C')&&card.includes('fl-temp warn')&&card.includes('31 
 assert(!/waiting here|not collected/.test(card.replace(/title="[^"]*"/g,'')),card);
 assert.equal((card.match(/data-model="qwen3:8b"/g)||[]).length,1);                  // the running model is already in the loaded set: one brick
 const bare=flCardHTML({key:'Acasia',name:'Acasia',host:{name:'Acasia',inflight:null,slots:null,gpus:[],loaded:null,perf:{}},live:null},epoch,null,[]);
-assert(!/not collected|no recent route|none loaded|tok\/s/.test(bare)&&bare.includes('fl-shelf')&&!bare.includes('fl-slots')&&!bare.includes('fl-gpus'));
+assert(!/not collected|no recent route|none loaded|tok\/s/.test(bare)&&bare.includes('fl-shelf')&&!bare.includes('fl-slots')&&bare.includes('fl-gpus n0')&&bare.includes('GPU not reported')&&bare.includes('VRAM not reported'));   // every card shows a GPU graphic and its VRAM (2026-12-15)
 assert(!/NaN|undefined|null/.test(bare),bare);
 const idle=flCardHTML({key:'V',name:'V',host:{name:'V',inflight:0,slots:2,gpus:[],loaded:[],perf:{}},live:{slots:2,inflight_count:0,queue_depth:0,inflight:[],inflight_unmatched:0}},epoch,null,[]);
 assert(!idle.includes('Idle ·')&&!idle.includes('none loaded')&&idle.includes('0 / 2')&&!idle.includes('class="bk fb'));
