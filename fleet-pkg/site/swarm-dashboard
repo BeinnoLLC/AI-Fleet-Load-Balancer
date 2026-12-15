@@ -1,0 +1,2123 @@
+#!/usr/bin/env python3
+"""Read-only web dashboard for the home-lab swarm.
+
+A tabbed command center: Overview, Bots, Network, Tasks and Messages. Bots are
+shown with their portrait, a live busyness gauge, unread mail and latest
+finding. The page polls /api/status and re-renders in place every few seconds,
+keeping the selected tab and message filter.
+
+The SQLite bus is opened read-only; this process never writes.
+
+Usage:
+  swarm/bin/swarm-dashboard --bind 0.0.0.0 --port 8099
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import datetime as dt
+import html
+import hmac
+import json
+import os
+import re
+import sqlite3
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DB_PATH = Path(os.environ.get("SWARM_DB", ROOT / "state" / "swarm.db"))
+HEALTH_PATH = Path(os.environ.get("SWARM_HEALTH", ROOT / "state" / "health.json"))
+INVENTORY_PATH = Path(os.environ.get("SWARM_INVENTORY", ROOT / "inventory.json"))
+AVATAR_DIR = Path(os.environ.get("SWARM_AVATARS", ROOT / "dashboard" / "avatars"))
+ASSET_DIR = Path(os.environ.get("SWARM_ASSETS", ROOT / "dashboard" / "assets" / "medianet"))
+REFRESH_SECONDS = int(os.environ.get("SWARM_DASH_REFRESH", "5"))
+DASH_USER = os.environ.get("SWARM_DASH_USER", "hazem.hagrass")
+DASH_PASSWORD = os.environ.get("SWARM_DASH_PASSWORD", "")
+
+SAFE_AVATAR = re.compile(r"^[a-z0-9_-]+\.svg$")
+SAFE_ASSET = re.compile(r"^([a-z0-9_-]+\.webp|fonts/[a-z0-9_-]+\.woff2)$")
+
+# GPU Nodes tab: server-side proxy for the openjev fleet site API.
+# The token is read from a root-owned-by-us 0400 file and is only ever sent
+# upstream; it is never placed in a page, response, header or log line.
+FLEET_API_BASE = "http://127.0.0.1:8098/v1/"
+FLEET_TOKEN_PATH = Path("/etc/openjev/api.token.swarm")
+GPU_PROXY_PREFIX = "/api/gpu-nodes/"
+GPU_SAFE_PART = re.compile(r"^[A-Za-z0-9_-]+$")
+GPU_PCS_ACTIONS = ("preflight", "gpu-test", "install", "update", "rerun", "remove", "logs")
+GPU_PCS_BULK = ("pcs/install-all", "pcs/rerun-all", "pcs/remove-all")
+GPU_TOKEN_CACHE_SECONDS = 60
+_gpu_token_lock = threading.Lock()
+_gpu_token_cache = {"token": None, "at": 0.0}
+
+GROUPS = [
+    ("Command", "◆", {"coordinator", "monitor"}),
+    ("Network & edge", "⬡", {"mikrotik", "router-gw", "router-5-1", "router-4-1", "router-3-1", "network"}),
+    ("Ubuntu host", "▣", {"ubuntu"}),
+    ("Unraid", "⬢", {"unraid", "unraid-docker", "unraid-disks", "unraid-vms", "unraid-backups", "unraid-tasks"}),
+]
+
+
+def utcnow() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def parse_ts(value: str | None) -> dt.datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = dt.datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt.timezone.utc)
+    return parsed
+
+
+def age(value: str | None) -> str:
+    parsed = parse_ts(value)
+    if not parsed:
+        return "never"
+    seconds = int((utcnow() - parsed).total_seconds())
+    if seconds < 0:
+        seconds = 0
+    if seconds < 60:
+        return f"{seconds}s ago"
+    if seconds < 3600:
+        return f"{seconds // 60}m ago"
+    if seconds < 86400:
+        return f"{seconds // 3600}h ago"
+    return f"{seconds // 86400}d ago"
+
+
+def connect() -> sqlite3.Connection | None:
+    if not DB_PATH.exists():
+        return None
+    try:
+        con = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=5)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only=ON")
+        return con
+    except sqlite3.Error:
+        try:
+            con = sqlite3.connect(DB_PATH, timeout=5)
+            con.row_factory = sqlite3.Row
+            con.execute("PRAGMA query_only=ON")
+            return con
+        except sqlite3.Error:
+            return None
+
+
+def load_health() -> tuple[dict, str]:
+    try:
+        data = json.loads(HEALTH_PATH.read_text())
+    except Exception:
+        return {}, "never"
+    try:
+        stamp = dt.datetime.fromtimestamp(
+            HEALTH_PATH.stat().st_mtime, tz=dt.timezone.utc
+        ).isoformat(timespec="seconds")
+    except OSError:
+        stamp = "unknown"
+    return data, stamp
+
+
+def load_inventory() -> dict:
+    try:
+        return json.loads(INVENTORY_PATH.read_text())
+    except Exception:
+        return {}
+
+
+def busy_score(agent: dict) -> int:
+    """0-100 estimate of how busy a bot is right now."""
+    score = 0
+    score += min(int(agent.get("active_tasks") or 0), 3) * 40
+    score += min(int(agent.get("open_tasks") or 0), 4) * 10
+    score += min(int(agent.get("unread") or 0), 6) * 5
+    finding = agent.get("last_finding")
+    if finding:
+        seen = parse_ts(finding.get("ts"))
+        if seen and (utcnow() - seen) < dt.timedelta(minutes=15):
+            score += 10
+    return max(0, min(100, score))
+
+
+def busy_band(score: int) -> tuple[str, str]:
+    if score <= 0:
+        return "idle", "Idle"
+    if score < 35:
+        return "light", "Light"
+    if score < 70:
+        return "busy", "Busy"
+    return "hot", "Saturated"
+
+
+def collect() -> dict:
+    health, health_ts = load_health()
+    inventory = load_inventory()
+    data = {
+        "generated": utcnow().isoformat(timespec="seconds"),
+        "db": str(DB_PATH),
+        "db_exists": DB_PATH.exists(),
+        "agents": [],
+        "tasks": [],
+        "done_tasks": [],
+        "messages": [],
+        "health": health,
+        "health_ts": health_ts,
+        "summary": {},
+        "inventory": inventory,
+    }
+    con = connect()
+    if con is None:
+        return data
+    try:
+        agent_rows = con.execute(
+            """
+            SELECT a.*,
+              (SELECT COUNT(*) FROM tasks t WHERE t.assignee=a.id AND t.status='open') AS open_tasks,
+              (SELECT COUNT(*) FROM tasks t WHERE t.assignee=a.id AND t.status='in_progress') AS active_tasks,
+              (SELECT COUNT(*) FROM tasks t WHERE t.assignee=a.id) AS total_tasks,
+              (SELECT COUNT(*) FROM tasks t WHERE t.assignee=a.id AND t.status='done') AS done_tasks,
+              (SELECT COUNT(*) FROM messages m WHERE m.recipient=a.id AND m.read=0) AS unread,
+              (SELECT COUNT(*) FROM messages m WHERE m.sender=a.id AND m.topic='finding') AS findings
+            FROM agents a
+            ORDER BY a.id
+            """
+        ).fetchall()
+        for row in agent_rows:
+            item = dict(row)
+            try:
+                item["meta_obj"] = json.loads(item.get("meta") or "{}")
+            except Exception:
+                item["meta_obj"] = {}
+            current = con.execute(
+                """
+                SELECT id, title, status, priority, updated FROM tasks
+                WHERE assignee=? AND status IN ('open','in_progress')
+                ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END, id DESC
+                LIMIT 1
+                """,
+                (item["id"],),
+            ).fetchone()
+            item["current_task"] = dict(current) if current else None
+            last_finding = con.execute(
+                """
+                SELECT ts, body FROM messages
+                WHERE sender=? AND topic='finding'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (item["id"],),
+            ).fetchone()
+            item["last_finding"] = dict(last_finding) if last_finding else None
+            if item["active_tasks"]:
+                item["activity"] = "working"
+            elif item["unread"]:
+                item["activity"] = "has-mail"
+            elif str(item.get("status", "")).lower() == "offline":
+                item["activity"] = "offline"
+            else:
+                item["activity"] = "idle"
+            item["busy"] = busy_score(item)
+            item["busy_band"], item["busy_label"] = busy_band(item["busy"])
+            data["agents"].append(item)
+
+        data["tasks"] = [
+            dict(row)
+            for row in con.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status IN ('open','in_progress')
+                ORDER BY CASE status WHEN 'in_progress' THEN 0 ELSE 1 END,
+                         CASE priority WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END,
+                         id DESC
+                """
+            ).fetchall()
+        ]
+        data["done_tasks"] = [
+            dict(row)
+            for row in con.execute(
+                "SELECT * FROM tasks WHERE status='done' ORDER BY id DESC LIMIT 8"
+            ).fetchall()
+        ]
+        data["messages"] = [
+            dict(row)
+            for row in con.execute(
+                "SELECT * FROM messages ORDER BY id DESC LIMIT 30"
+            ).fetchall()
+        ]
+        totals = con.execute(
+            """
+            SELECT
+              (SELECT COUNT(*) FROM agents) AS agents,
+              (SELECT COUNT(*) FROM tasks) AS tasks,
+              (SELECT COUNT(*) FROM tasks WHERE status='done') AS done,
+              (SELECT COUNT(*) FROM tasks WHERE status='in_progress') AS active,
+              (SELECT COUNT(*) FROM tasks WHERE status='open') AS open,
+              (SELECT COUNT(*) FROM messages WHERE read=0) AS unread
+            """
+        ).fetchone()
+        data["summary"] = dict(totals)
+    finally:
+        con.close()
+    return data
+
+
+def esc(value) -> str:
+    return html.escape(str(value if value is not None else ""))
+
+
+def display_name(agent: dict) -> str:
+    meta = agent.get("meta_obj") or {}
+    return str(meta.get("display_name") or agent.get("id") or "?")
+
+
+def avatar_file(agent: dict) -> str | None:
+    slug = re.sub(r"[^a-z0-9_-]", "", display_name(agent).lower())
+    if slug and (AVATAR_DIR / f"{slug}.svg").exists():
+        return f"{slug}.svg"
+    return None
+
+
+def avatar_img(agent: dict, size: int = 76, cls: str = "portrait") -> str:
+    name = display_name(agent)
+    avatar = avatar_file(agent)
+    if avatar:
+        return (
+            f'<img class="{cls}" src="/avatars/{esc(avatar)}" alt="{esc(name)}" '
+            f'width="{size}" height="{size}" loading="lazy">'
+        )
+    return f'<div class="{cls} fallback" style="width:{size}px;height:{size}px">{esc(name[:1])}</div>'
+
+
+def gauge_svg(score: int, band: str) -> str:
+    return (
+        f'<svg class="gauge {band}" viewBox="0 0 72 48" role="img" '
+        f'aria-label="busy {score} percent">'
+        '<path class="track" d="M8 44 A28 28 0 0 1 64 44" pathLength="100"/>'
+        f'<path class="fill" d="M8 44 A28 28 0 0 1 64 44" pathLength="100" '
+        f'stroke-dasharray="{score} 100"/>'
+        f'<text x="36" y="40" text-anchor="middle" class="gauge-num">{score}</text>'
+        "</svg>"
+    )
+
+
+def agent_card(agent: dict) -> str:
+    band = agent["busy_band"]
+    name = display_name(agent)
+    current = agent.get("current_task")
+    if current:
+        task_line = (
+            f'<div class="task"><span class="pill {esc(current["status"])}">'
+            f'{esc(current["status"])}</span> '
+            f'<span class="muted">#{esc(current["id"])}</span> '
+            f'{esc(current["title"])}</div>'
+        )
+    else:
+        task_line = '<div class="task muted">No open task</div>'
+    finding = agent.get("last_finding")
+    finding_line = ""
+    if finding:
+        finding_line = (
+            f'<div class="finding"><span class="muted">finding {esc(age(finding["ts"]))}</span>'
+            f'<br>{esc((finding["body"] or "")[:180])}</div>'
+        )
+    meta = agent.get("meta_obj") or {}
+    note = meta.get("responsibility") or meta.get("note") or ""
+    return f"""
+    <article class="bot {esc(band)} activity-{esc(agent['activity'])}">
+      <div class="bot-head">
+        {avatar_img(agent)}
+        <div class="identity">
+          <div class="name">{esc(name)}</div>
+          <div class="codename">{esc(agent['id'])}</div>
+          <div class="role">{esc(agent.get('role'))} · {esc(agent.get('host'))}</div>
+        </div>
+        <div class="state">
+          <span class="badge {esc(agent['activity'])}">{esc(agent['activity'])}</span>
+          <div class="seen">seen {esc(age(agent.get('last_seen')))}</div>
+        </div>
+      </div>
+      <div class="load">
+        {gauge_svg(agent['busy'], band)}
+        <div class="load-text">
+          <div class="load-label {esc(band)}">{esc(agent['busy_label'])}</div>
+          <div class="muted small">busyness</div>
+        </div>
+        <div class="counters">
+          <span title="in-progress tasks"><b>{esc(agent.get('active_tasks', 0))}</b> active</span>
+          <span title="open tasks"><b>{esc(agent.get('open_tasks', 0))}</b> queued</span>
+          <span title="unread messages"><b>{esc(agent.get('unread', 0))}</b> mail</span>
+          <span title="findings reported"><b>{esc(agent.get('findings', 0))}</b> findings</span>
+        </div>
+      </div>
+      {task_line}
+      {finding_line}
+      <div class="note">{esc(note[:200])}</div>
+    </article>
+    """
+
+
+def mini_bot(agent: dict) -> str:
+    band = agent["busy_band"]
+    name = display_name(agent)
+    state = agent["activity"]
+    return f"""
+    <button class="mini-bot {esc(band)}" type="button" title="Open Bots tab">
+      {avatar_img(agent, 44, "mini-portrait")}
+      <span class="mini-id">
+        <span class="mini-name">{esc(name)}</span>
+        <span class="mini-role">{esc(agent['id'])} · {esc(agent.get('role'))}</span>
+      </span>
+      <span class="mini-state">
+        <span class="dot {esc(state)}"></span>{esc(state)}
+        <span class="mini-load"><span style="width:{agent['busy']}%"></span></span>
+      </span>
+    </button>
+    """
+
+
+def render_overview(agents: list, health: dict, target_order: list) -> str:
+    attention = []
+    for target_id in target_order:
+        item = health.get(target_id) or {}
+        if item.get("status") == "offline":
+            attention.append(
+                ("bad", "Target offline", f"{target_id} ({item.get('host', '')}) is not responding")
+            )
+    for agent in agents:
+        if agent["unread"] >= 5:
+            attention.append(
+                ("mail", f"{display_name(agent)} has {agent['unread']} unread",
+                 f"{agent['id']} inbox may need draining")
+            )
+        if agent["activity"] == "working" and agent.get("current_task"):
+            attention.append(
+                ("work", f"{display_name(agent)} is working",
+                 "#%s %s" % (agent["current_task"]["id"], agent["current_task"]["title"]))
+            )
+        if agent["activity"] == "offline":
+            attention.append(("bad", f"{display_name(agent)} is offline", agent["id"]))
+    if not attention:
+        attention.append(("ok", "All clear", "No offline targets or backlogged bots"))
+
+    attention_rows = "".join(
+        f'<li class="attention-item {esc(kind)}"><span class="dot {esc(kind)}"></span>'
+        f'<div><b>{esc(title)}</b><span>{esc(detail)}</span></div></li>'
+        for kind, title, detail in attention[:8]
+    )
+
+    target_rows = []
+    for target_id in target_order:
+        item = health.get(target_id) or {}
+        status = item.get("status", "unknown")
+        cls = {"online": "ok", "local": "local", "offline": "bad"}.get(status, "unknown")
+        ports = ", ".join(str(p) for p in item.get("open_ports") or []) or "—"
+        target_rows.append(
+            f'<li><span class="dot {cls}"></span><span class="t-name">{esc(target_id)}</span>'
+            f'<span class="t-status {cls}">{esc(status)}</span>'
+            f'<span class="t-ports mono">{esc(ports)}</span></li>'
+        )
+
+    pulse = "".join(mini_bot(a) for a in agents)
+    return f"""
+    <div class="overview-layout">
+      <section class="card">
+        <div class="card-head"><h3>Fleet pulse</h3><span class="muted small">{len(agents)} bots</span></div>
+        <div class="pulse-grid">{pulse}</div>
+      </section>
+      <aside class="stack">
+        <section class="card">
+          <div class="card-head"><h3>Needs attention</h3><span class="count">{len(attention)}</span></div>
+          <ul class="attention-list">{attention_rows}</ul>
+        </section>
+        <section class="card">
+          <div class="card-head"><h3>Targets</h3><a class="small" href="#" data-tab-link="network">view all</a></div>
+          <ul class="target-mini">{''.join(target_rows) or '<li class="muted">No probe data</li>'}</ul>
+        </section>
+      </aside>
+    </div>
+    """
+
+
+def render_bots(agents: list) -> str:
+    buckets: dict[str, list] = {name: [] for name, _, _ in GROUPS}
+    buckets["Other"] = []
+    lookup = {}
+    for name, glyph, ids in GROUPS:
+        lookup.update({i: name for i in ids})
+    for agent in agents:
+        buckets[lookup.get(agent["id"], "Other")].append(agent)
+
+    sections = []
+    for name, glyph, _ in GROUPS + [("Other", "·", set())]:
+        group = buckets.get(name) or []
+        if not group:
+            continue
+        cards = "".join(agent_card(a) for a in group)
+        sections.append(
+            f"""
+            <section class="group">
+              <div class="group-head">
+                <span class="group-glyph">{esc(glyph)}</span>
+                <h3>{esc(name)}</h3>
+                <span class="count">{len(group)}</span>
+              </div>
+              <div class="bots">{cards}</div>
+            </section>
+            """
+        )
+    return "".join(sections) or "<p class='muted'>No agents registered.</p>"
+
+
+def render_network(health: dict, target_order: list, health_ts: str) -> str:
+    rows = []
+    for target_id in target_order:
+        item = health.get(target_id) or {}
+        status = item.get("status", "unknown")
+        cls = {"online": "ok", "local": "local", "offline": "bad"}.get(status, "unknown")
+        ports = [str(p) for p in item.get("open_ports") or []]
+        port_chips = "".join(f'<span class="port">{esc(p)}</span>' for p in ports) or "—"
+        rows.append(
+            f"<tr><td><span class='dot {cls}'></span><b>{esc(target_id)}</b></td>"
+            f"<td class='mono'>{esc(item.get('host') or '')}</td>"
+            f"<td><span class='status-chip {cls}'>{esc(status)}</span></td>"
+            f"<td>{port_chips}</td></tr>"
+        )
+    online = sum(1 for v in health.values() if isinstance(v, dict) and v.get("status") in ("online", "local"))
+    offline = sum(1 for v in health.values() if isinstance(v, dict) and v.get("status") == "offline")
+    return f"""
+    <section class="card">
+      <div class="card-head">
+        <h3>Reachability</h3>
+        <span class="muted small">probe {esc(age(health_ts))} · {online} up / {offline} down</span>
+      </div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>Target</th><th>Host</th><th>Status</th><th>Open ports</th></tr></thead>
+        <tbody>{''.join(rows) or "<tr><td colspan='4' class='muted'>No probe data yet.</td></tr>"}</tbody>
+      </table></div>
+      <div class="legend small muted">A reachable host with closed ports is online, not healthy. Ports are TCP probes only.</div>
+    </section>
+    """
+
+
+def render_tasks(tasks: list, done_tasks: list) -> str:
+    open_rows = []
+    for task in tasks:
+        open_rows.append(
+            f"<tr><td class='mono'>#{esc(task['id'])}</td>"
+            f"<td><span class='pill {esc(task['status'])}'>{esc(task['status'])}</span></td>"
+            f"<td>{esc(task['assignee'])}</td>"
+            f"<td>{esc(task['title'])}"
+            f"<div class='muted small'>{esc((task.get('details') or '')[:140])}</div></td>"
+            f"<td class='mono small'>{esc(age(task['updated']))}</td></tr>"
+        )
+    done_rows = []
+    for task in done_tasks:
+        done_rows.append(
+            f"<tr><td class='mono'>#{esc(task['id'])}</td>"
+            f"<td>{esc(task['assignee'])}</td>"
+            f"<td>{esc(task['title'])}"
+            f"<div class='muted small'>{esc((task.get('result') or '')[:120])}</div></td>"
+            f"<td class='mono small'>{esc(age(task.get('updated')))}</td></tr>"
+        )
+    return f"""
+    <section class="card">
+      <div class="card-head"><h3>Open &amp; in progress</h3><span class="count">{len(tasks)}</span></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>ID</th><th>Status</th><th>Bot</th><th>Task</th><th>Updated</th></tr></thead>
+        <tbody>{''.join(open_rows) or "<tr><td colspan='5' class='muted'>No open or in-progress tasks.</td></tr>"}</tbody>
+      </table></div>
+    </section>
+    <section class="card">
+      <div class="card-head"><h3>Recently completed</h3><span class="count">{len(done_tasks)}</span></div>
+      <div class="table-wrap"><table>
+        <thead><tr><th>ID</th><th>Bot</th><th>Task</th><th>Updated</th></tr></thead>
+        <tbody>{''.join(done_rows) or "<tr><td colspan='4' class='muted'>Nothing completed yet.</td></tr>"}</tbody>
+      </table></div>
+    </section>
+    """
+
+
+def render_messages(messages: list) -> str:
+    topics = sorted({m.get("topic") or "other" for m in messages})
+    chips = '<button class="filter active" data-topic="all" type="button">All</button>'
+    chips += "".join(
+        f'<button class="filter" data-topic="{esc(t)}" type="button">{esc(t)}</button>'
+        for t in topics
+    )
+    rows = []
+    for msg in messages:
+        unread = "" if msg.get("read") else " class='unread'"
+        topic = msg.get("topic") or "other"
+        rows.append(
+            f"<tr{unread} data-topic='{esc(topic)}'><td class='mono small'>{esc(age(msg['ts']))}</td>"
+            f"<td class='mono small'>{esc(msg['sender'])} → {esc(msg['recipient'])}</td>"
+            f"<td><span class='pill topic'>{esc(topic)}</span></td>"
+            f"<td class='small'>{esc((msg['body'] or '')[:220])}</td></tr>"
+        )
+    return f"""
+    <section class="card">
+      <div class="card-head"><h3>Message bus</h3><span class="muted small">newest {len(messages)}</span></div>
+      <div class="filters">{chips}</div>
+      <div class="table-wrap"><table class="messages">
+        <thead><tr><th>Age</th><th>From → To</th><th>Topic</th><th>Body</th></tr></thead>
+        <tbody>{''.join(rows) or "<tr><td colspan='4' class='muted'>No messages yet.</td></tr>"}</tbody>
+      </table></div>
+    </section>
+    """
+
+
+def render_gpu_nodes() -> str:
+    """Static skeleton for the GPU Nodes tab; all live data is filled by JS.
+
+    The Gizmo card is intentionally free of data-gpu-region markers: the
+    periodic refresh must not redraw it (the operator may be typing a password).
+    """
+    return f"""
+    <section class="card" data-gpu-region="status">
+      <div class="card-head"><h3>GPU fleet status</h3><span class="muted small" id="gpu-status-count"></span></div>
+      <div class="gpu-status-row" id="gpu-status-row"><span class="muted small">Loading fleet status…</span></div>
+      <div class="small muted" id="gpu-nas-note">Models: served from NAS NFS share (<code>Z:\\ollama</code> from Unraid <code>192.168.1.100:/mnt/user/ai-models</code>) — PCs do not download/copy models locally. Local model copies are auto-deleted after a verified mount.</div>
+    </section>
+
+    <section class="card" id="gizmo-card">
+      <div class="card-head"><h3>Gizmo connection</h3><span class="pill" id="gizmo-pill">not loaded</span></div>
+      <div class="gpu-form">
+        <label><span>URL</span><input id="gizmo-url" type="text" value="http://192.168.1.1" autocomplete="off"></label>
+        <label><span>User</span><input id="gizmo-user" type="text" value="" autocomplete="off"></label>
+        <label><span>Password</span><input id="gizmo-password" type="password" value="" autocomplete="new-password"></label>
+        <button class="filter" type="button" data-gpu-action="save-gizmo">Save and test</button>
+      </div>
+      <div class="small muted" id="gizmo-extra"></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head"><h3>Fleet actions</h3><span class="muted small">destructive actions ask for confirmation</span></div>
+      <div class="filters gpu-actions" id="gpu-fleet-actions"></div>
+    </section>
+
+    <section class="card" data-gpu-region="table">
+      <div class="card-head"><h3>PCs</h3><span class="gpu-live" id="gpu-live"><span class="live-dot" id="gpu-live-dot"></span><span id="gpu-live-age">waiting</span></span></div>
+      <div class="gpu-table-wrap" id="gpu-table-wrap" data-gpu-scroll="table">
+        <table class="gpu-pcs">
+          <colgroup>
+            <col style="width:84px"><col style="width:100px"><col style="width:190px"><col style="width:230px">
+            <col style="width:100px"><col style="width:130px"><col style="width:110px"><col style="width:200px">
+          </colgroup>
+          <thead><tr><th>PC</th><th>IP</th><th>State</th><th>Gizmo</th><th>GPU</th><th>Models</th><th>Last enroll / uptime</th><th>Actions</th></tr></thead>
+          <tbody id="gpu-pc-rows"><tr id="gpu-empty-row"><td colspan="8" class="muted">Waiting for fleet data…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="card" data-gpu-region="jobs">
+      <div class="card-head"><h3>Job area</h3><button class="filter" type="button" data-gpu-action="clear-jobs">Clear</button></div>
+      <div class="gpu-jobs" id="gpu-jobs" data-gpu-scroll="jobs"><span class="muted">No jobs yet.</span></div>
+    </section>
+    """
+
+
+def render(data: dict) -> str:
+    summary = data.get("summary") or {}
+    health = data.get("health") or {}
+    inventory = data.get("inventory") or {}
+    target_order = [t.get("id") for t in inventory.get("targets", [])]
+
+    agents = sorted(
+        data.get("agents", []),
+        key=lambda a: (
+            {"working": 0, "has-mail": 1, "idle": 2, "offline": 3}.get(a["activity"], 4),
+            a["id"],
+        ),
+    )
+
+    total_tasks = int(summary.get("tasks") or 0)
+    done_tasks = int(summary.get("done") or 0)
+    overall = int((done_tasks / total_tasks) * 100) if total_tasks else 0
+    unread_total = int(summary.get("unread") or 0)
+    online = sum(1 for v in health.values() if isinstance(v, dict) and v.get("status") in ("online", "local"))
+    offline = sum(1 for v in health.values() if isinstance(v, dict) and v.get("status") == "offline")
+    working = sum(1 for a in agents if a["activity"] == "working")
+    active_tasks = int(summary.get("active") or 0) + int(summary.get("open") or 0)
+    swarm_load = int(sum(a["busy"] for a in agents) / len(agents)) if agents else 0
+
+    tabs = [
+        ("overview", "Overview", ""),
+        ("bots", "Bots", str(len(agents))),
+        ("network", "Network", str(len(target_order))),
+        ("tasks", "Tasks", str(active_tasks)),
+        ("messages", "Messages", str(unread_total)),
+        ("gpu-nodes", "GPU Nodes", ""),
+    ]
+    tab_bar = "".join(
+        f'<button class="tab" type="button" role="tab" data-tab="{key}">{esc(label)}'
+        + (f'<span class="count">{esc(count)}</span>' if count else "")
+        + "</button>"
+        for key, label, count in tabs
+    )
+
+    return f"""
+    <header class="hero">
+      <div class="brand">
+        <div class="mark"><img class="brand-logo" src="/assets/medianet/avatar.webp" alt="Medianet" width="54" height="54"></div>
+        <div>
+          <div class="kicker"><span class="live-dot"></span> Medianet Cyber Cafe · Live Swarm Ops</div>
+          <h1>Command Center</h1>
+          <div class="muted">Every bot, task and target on the home lab — refreshed automatically.</div>
+        </div>
+        <img class="hero-mascot" src="/assets/medianet/mascot-character.webp" alt="" aria-hidden="true" width="104" height="104">
+      </div>
+      <div class="hero-right">
+        <div class="clock" id="clock">--:--:--</div>
+        <div class="muted small">updated <span id="refreshed">{esc(age(data.get('generated')))}</span></div>
+        <div class="overall"><div class="bar"><span style="width:{overall}%"></span></div>
+          <span class="small muted">{overall}% of tasks done</span></div>
+      </div>
+    </header>
+
+    <section class="stats">
+      <div class="stat"><span class="glyph">⬢</span><div><span class="v">{len(agents)}</span><span class="k">Bots</span></div></div>
+      <div class="stat work"><span class="glyph">▶</span><div><span class="v">{working}</span><span class="k">Working</span></div></div>
+      <div class="stat ok"><span class="glyph">✓</span><div><span class="v">{online}</span><span class="k">Targets up</span></div></div>
+      <div class="stat bad"><span class="glyph">✕</span><div><span class="v">{offline}</span><span class="k">Targets down</span></div></div>
+      <div class="stat mail"><span class="glyph">✉</span><div><span class="v">{unread_total}</span><span class="k">Unread</span></div></div>
+      <div class="stat"><span class="glyph">☑</span><div><span class="v">{done_tasks}/{total_tasks}</span><span class="k">Tasks done</span></div></div>
+      <div class="stat gpu"><span class="glyph">⬟</span><div><span class="v" data-gpu-tile="online">—</span><span class="k">GPU nodes online</span></div></div>
+      <div class="stat gpu"><span class="glyph">◫</span><div><span class="v" data-gpu-tile="inuse">—</span><span class="k">PCs in use</span></div></div>
+      <div class="stat wide"><span class="glyph">◔</span><div class="wide-body"><span class="k">Swarm load</span>
+        <div class="swarm-load"><div class="bar"><span style="width:{swarm_load}%"></span></div><b>{swarm_load}%</b></div></div></div>
+    </section>
+
+    <nav class="tabs" role="tablist">{tab_bar}</nav>
+
+    <section class="tab-panel" data-panel="overview">{render_overview(agents, health, target_order)}</section>
+    <section class="tab-panel" data-panel="bots">{render_bots(agents)}</section>
+    <section class="tab-panel" data-panel="network">{render_network(health, target_order, data.get('health_ts'))}</section>
+    <section class="tab-panel" data-panel="tasks">{render_tasks(data.get('tasks', []), data.get('done_tasks', []))}</section>
+    <section class="tab-panel" data-panel="messages">{render_messages(data.get('messages', []))}</section>
+    <section class="tab-panel" data-panel="gpu-nodes">{render_gpu_nodes()}</section>
+
+    <footer>
+      <img class="ops-banner" src="/assets/medianet/banner.webp" alt="" aria-hidden="true">
+      Bus <code>{esc(data.get('db'))}</code> ·
+      <a href="/api/status">JSON</a> ·
+      <a href="/healthz">health</a>
+      {'· <span class="bad">database missing — run swarm init</span>' if not data.get('db_exists') else ''}
+    </footer>
+    """
+
+
+CSS = """
+  /* Medianet Cyber Cafe ops-console theme: charcoal layered surfaces, electric
+     orange (#ff8a00/#ff6a00) primary, cyan=working, green=ok, red=bad, amber=mail.
+     Mulish (local variable) UI sans + Oswald (local variable) condensed display. */
+  @font-face { font-family:"Mulish"; src:url("/assets/medianet/fonts/mulish-variable-latin.woff2") format("woff2");
+               font-weight:200 1000; font-style:normal; font-display:swap; }
+  @font-face { font-family:"Medianet Display"; src:url("/assets/medianet/fonts/oswald-variable-latin.woff2") format("woff2");
+               font-weight:200 700; font-style:normal; font-display:swap; }
+  :root {
+    --bg:#0b0c0e; --panel:#131417; --panel-2:#1b1d20; --panel-3:#23262a;
+    --line:rgba(255,255,255,0.09); --line-soft:rgba(255,255,255,0.055);
+    --text:#f5f2ee; --muted:#aaa39c; --accent:#ff8a00; --accent-2:#ff6a00;
+    --ok:#3ecf8e; --bad:#f87171; --warn:#fbbf24;
+    --work:#38bdf8; --mail:#fbbf24; --violet:#ff8a00; --cyan:#38bdf8;
+    --display:"Medianet Display","Arial Narrow","Mulish",sans-serif;
+  }
+  * { box-sizing:border-box; }
+  html { scrollbar-color:rgba(255,255,255,0.16) #090a0b; }
+  body {
+    margin:0; color:var(--text); min-height:100vh;
+    font:14.5px/1.55 "Mulish", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background:
+      radial-gradient(1100px 520px at 88% -10%, rgba(255,106,0,0.13) 0%, transparent 60%),
+      radial-gradient(900px 500px at -8% 0%, rgba(56,189,248,0.05) 0%, transparent 55%),
+      linear-gradient(rgba(255,255,255,0.022) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255,255,255,0.022) 1px, transparent 1px),
+      var(--bg);
+    background-size:auto, auto, 44px 44px, 44px 44px, auto;
+    background-attachment:fixed;
+    -webkit-font-smoothing:antialiased;
+  }
+  main { max-width:1320px; margin:0 auto; padding:26px 26px 60px; }
+  a { color:var(--accent); text-decoration:none; }
+  a:hover { text-decoration:underline; }
+  h1 { margin:2px 0 4px; font-family:var(--display); font-size:36px; line-height:1.05;
+       letter-spacing:.6px; font-weight:600; text-transform:uppercase; }
+  h3 { margin:0; font-size:14px; font-weight:700; letter-spacing:.1px; }
+  .card-head h3, .group-head h3 { font-family:var(--display); font-size:16px; font-weight:600;
+       text-transform:uppercase; letter-spacing:1.1px; }
+  img { max-width:100%; }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  input:focus-visible, button:focus-visible, a:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  .muted { color:var(--muted); }
+  .small { font-size:12.5px; }
+  .mono { font-family:ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  code { background:var(--panel-2); border:1px solid var(--line); padding:1px 5px; border-radius:5px; }
+  .count { font-size:11px; font-family:ui-monospace, Menlo, monospace; color:var(--text);
+           background:var(--panel-2); border:1px solid var(--line); border-radius:999px; padding:2px 8px; }
+
+  .hero { position:relative; overflow:hidden; display:flex; justify-content:space-between; align-items:flex-start; gap:20px;
+          padding:22px 24px; border:1px solid var(--line); border-radius:18px;
+          background:
+            linear-gradient(90deg, rgba(11,12,14,.94) 28%, rgba(11,12,14,.72) 62%, rgba(11,12,14,.38) 100%),
+            url("/assets/medianet/hero-background.webp") right center / cover no-repeat,
+            linear-gradient(180deg, var(--panel-2), var(--panel));
+          box-shadow:0 18px 44px rgba(0,0,0,.45), inset 0 1px 0 rgba(255,255,255,.05);
+          animation:rise .45s ease both; }
+  @keyframes rise { from { opacity:0; transform:translateY(10px); } to { opacity:1; transform:none; } }
+  .brand { display:flex; gap:16px; align-items:center; min-width:0; }
+  .mark { width:56px; height:56px; flex:0 0 56px; border-radius:15px; overflow:hidden;
+          border:1px solid rgba(255,138,0,.55); background:#000;
+          box-shadow:0 8px 24px rgba(255,106,0,.35); }
+  .brand-logo { width:100%; height:100%; display:block; object-fit:cover; object-position:center 18%; }
+  .hero-mascot { height:106px; width:auto; margin-left:4px; flex:0 0 auto;
+                 filter:drop-shadow(0 12px 20px rgba(255,106,0,.35)); animation:rise .55s ease both; }
+  .kicker { display:flex; align-items:center; gap:8px; font-size:11px; font-weight:800; letter-spacing:1.7px;
+            text-transform:uppercase; color:var(--accent); }
+  .live-dot { width:8px; height:8px; border-radius:50%; background:var(--accent);
+              box-shadow:0 0 0 0 rgba(255,138,0,.6); animation:pulse 2s infinite; }
+  @keyframes pulse {
+    0% { box-shadow:0 0 0 0 rgba(255,138,0,.55); }
+    70% { box-shadow:0 0 0 9px rgba(255,138,0,0); }
+    100% { box-shadow:0 0 0 0 rgba(255,138,0,0); }
+  }
+  .hero-right { text-align:right; min-width:190px; }
+  .clock { font-family:ui-monospace, Menlo, monospace; font-size:25px; color:var(--text); }
+  .overall { margin-top:10px; display:flex; flex-direction:column; align-items:flex-end; gap:4px; }
+  .overall .bar { width:190px; }
+
+  .stats { display:grid; grid-template-columns:repeat(auto-fit,minmax(118px,1fr)); gap:9px; margin-top:22px; }
+  .stat { display:flex; gap:9px; align-items:center; min-width:0;
+          background:linear-gradient(180deg,var(--panel-2),var(--panel));
+          border:1px solid var(--line); border-radius:16px; padding:11px 13px;
+          transition:transform .18s ease, border-color .18s ease; }
+  .stat:hover { transform:translateY(-2px); border-color:rgba(255,138,0,.38); }
+  .stat .glyph { width:28px; height:28px; flex:0 0 28px; border-radius:8px; display:flex;
+                 align-items:center; justify-content:center; background:var(--panel-2); color:#a1a1aa; font-size:13px; }
+  .stat .v { display:block; font-family:var(--display); font-size:24px; font-weight:600; line-height:1.12; letter-spacing:.4px; }
+  .stat .k { display:block; font-size:10.5px; text-transform:uppercase; letter-spacing:.8px; color:var(--muted); }
+  .stat.work .glyph { color:var(--accent); background:rgba(255,138,0,0.12); }
+  .stat.work .v { color:var(--accent); }
+  .stat.ok .glyph { color:var(--ok); background:rgba(74,222,128,0.10); }
+  .stat.ok .v { color:var(--ok); }
+  .stat.bad .glyph { color:var(--bad); background:rgba(248,113,113,0.10); }
+  .stat.bad .v { color:var(--bad); }
+  .stat.mail .glyph { color:var(--warn); background:rgba(251,191,36,0.10); }
+  .stat.mail .v { color:var(--warn); }
+  .stat.wide { grid-column:span 1; }
+  .wide-body { flex:1; }
+  .swarm-load { display:flex; align-items:center; gap:8px; margin-top:3px; }
+  .swarm-load b { font-size:13px; }
+  .bar { height:6px; flex:1; background:var(--panel-2); border:1px solid var(--line);
+         border-radius:999px; overflow:hidden; }
+  .bar span { display:block; height:100%; background:linear-gradient(90deg,var(--accent-2),var(--accent));
+              transition:width .7s ease; }
+
+  .tabs { position:sticky; top:12px; z-index:20; display:flex; gap:4px; margin:20px 0 18px;
+          padding:5px; background:rgba(11,12,14,.86); border:1px solid var(--line);
+          border-radius:16px; backdrop-filter:blur(16px); box-shadow:0 12px 34px rgba(0,0,0,.45); }
+  .tab { flex:1; display:flex; align-items:center; justify-content:center; gap:8px;
+         border:0; background:transparent; color:var(--muted); font:inherit; font-size:13.5px;
+         font-weight:600; padding:9px 12px; border-radius:9px; cursor:pointer; white-space:nowrap;
+         transition:color .15s ease, background .15s ease, box-shadow .15s ease; }
+  .tab:hover { color:var(--text); background:var(--panel-2); transform:translateY(-1px); }
+  .tab.active { color:#1a1005; background:linear-gradient(90deg,var(--accent-2),var(--accent));
+               box-shadow:0 6px 18px rgba(255,106,0,.35), inset 0 0 0 1px rgba(255,138,0,.6); }
+  .tab.active .count { background:rgba(9,10,11,.16); border-color:rgba(9,10,11,.28); color:#090a0b; }
+
+  .tab-panel { display:none; }
+  .tab-panel.active { display:block; animation:fade .22s ease; }
+  @keyframes fade { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
+
+  .card { background:linear-gradient(180deg,#17191d,var(--panel)); border:1px solid var(--line); border-radius:18px;
+          padding:18px; margin-bottom:16px; box-shadow:0 12px 32px rgba(0,0,0,.35), inset 0 1px 0 rgba(255,255,255,.04); }
+  .card-head { display:flex; align-items:center; justify-content:space-between; gap:10px;
+               flex-wrap:wrap; margin-bottom:12px; min-width:0; }
+
+  .overview-layout { display:grid; grid-template-columns:1.55fr .95fr; gap:18px; align-items:start; }
+  .stack { display:flex; flex-direction:column; }
+  .pulse-grid { display:grid; grid-template-columns:1fr 1fr; gap:9px; }
+  .mini-bot { display:flex; align-items:center; gap:10px; width:100%; text-align:left;
+              background:var(--panel-2); border:1px solid var(--line-soft); border-radius:12px;
+              padding:9px 11px; color:inherit; font:inherit; cursor:pointer;
+              transition:border-color .15s ease, transform .15s ease; }
+  .mini-bot:hover { border-color:rgba(255,255,255,0.16); transform:translateY(-1px); }
+  .mini-portrait { width:44px; height:44px; flex:0 0 44px; border-radius:11px; object-fit:cover;
+                   border:1px solid var(--line); background:var(--panel-2); }
+  .mini-portrait.fallback { display:flex; align-items:center; justify-content:center;
+                            font-weight:700; color:var(--text); }
+  .mini-id { display:flex; flex-direction:column; min-width:0; flex:1; }
+  .mini-name { font-weight:650; font-size:14px; }
+  .mini-role { font-size:10.5px; color:var(--muted); white-space:nowrap; overflow:hidden;
+               text-overflow:ellipsis; }
+  .mini-state { display:flex; flex-direction:column; align-items:flex-end; gap:5px;
+                font-size:10px; text-transform:uppercase; letter-spacing:.6px; color:var(--muted); }
+  .mini-load { width:58px; height:4px; background:var(--panel-2); border:1px solid var(--line);
+               border-radius:999px; overflow:hidden; }
+  .mini-load span { display:block; height:100%; background:var(--accent); }
+  .mini-bot.idle .mini-load span { background:var(--ok); }
+  .mini-bot.light .mini-load span { background:var(--accent); }
+  .mini-bot.busy .mini-load span { background:var(--warn); }
+  .mini-bot.hot .mini-load span { background:var(--bad); }
+
+  .attention-list { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:8px; }
+  .attention-item { display:flex; gap:10px; align-items:flex-start; padding:9px 10px;
+                    background:var(--panel-2); border:1px solid var(--line-soft); border-radius:10px; }
+  .attention-item div { display:flex; flex-direction:column; }
+  .attention-item b { font-size:13px; }
+  .attention-item span:not(.dot) { font-size:11.5px; color:var(--muted); }
+  .target-mini { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:2px; }
+  .target-mini li { display:flex; align-items:center; gap:8px; padding:6px 2px;
+                    border-bottom:1px solid var(--line-soft); font-size:12.5px; }
+  .target-mini li:last-child { border-bottom:0; }
+  .t-name { flex:1; font-weight:600; }
+  .t-status { font-size:10px; text-transform:uppercase; letter-spacing:.6px; }
+  .t-ports { font-size:10px; color:var(--muted); max-width:120px; overflow:hidden;
+             white-space:nowrap; text-overflow:ellipsis; }
+
+  .group { margin-bottom:24px; }
+  .group-head { display:flex; align-items:center; gap:9px; margin:0 0 11px; }
+  .group-head h3 { font-size:13px; text-transform:uppercase; letter-spacing:1.2px; color:var(--text); }
+  .group-glyph { color:var(--accent); font-size:13px; }
+  .bots { display:grid; grid-template-columns:repeat(auto-fill,minmax(370px,1fr)); gap:14px; }
+  .bot { position:relative; background:linear-gradient(180deg,var(--panel-2),var(--panel));
+         border:1px solid var(--line); border-radius:18px; padding:16px; overflow:hidden;
+         transition:transform .18s ease, border-color .18s ease, box-shadow .18s ease; }
+  .bot:hover { transform:translateY(-3px); border-color:rgba(255,138,0,.38);
+               box-shadow:0 14px 30px rgba(0,0,0,.45), 0 0 0 1px rgba(255,138,0,.12); }
+  .bot::before { content:""; position:absolute; inset:0 auto 0 0; width:3px; background:#3f3f46; }
+  .bot.idle::before { background:var(--ok); }
+  .bot.light::before { background:var(--accent); }
+  .bot.busy::before { background:var(--warn); }
+  .bot.hot::before { background:var(--bad); }
+  .bot.activity-working { box-shadow:inset 0 0 0 1px rgba(255,138,0,.22); }
+  .bot-head { display:flex; gap:13px; align-items:flex-start; }
+  .portrait { width:76px; height:76px; border-radius:16px; flex:0 0 76px;
+              border:1px solid var(--line); background:var(--panel-2); object-fit:cover; }
+  .portrait.fallback { display:flex; align-items:center; justify-content:center;
+                       font-size:30px; font-weight:700; color:var(--text); }
+  .identity { flex:1; min-width:0; }
+  .name { font-family:var(--display); font-size:21px; font-weight:600; letter-spacing:.5px; text-transform:uppercase; }
+  .codename { font-family:ui-monospace, Menlo, monospace; font-size:12px; color:var(--accent); }
+  .role { font-size:12.5px; color:var(--muted); margin-top:2px; }
+  .state { text-align:right; }
+  .badge { display:inline-block; font-size:10.5px; text-transform:uppercase; letter-spacing:.7px;
+           border:1px solid var(--line); border-radius:999px; padding:3px 8px; white-space:nowrap; }
+  .badge.working { color:var(--accent); border-color:rgba(255,138,0,0.35); background:rgba(255,138,0,0.10); }
+  .badge.has-mail { color:var(--warn); border-color:rgba(251,191,36,0.35); background:rgba(251,191,36,0.10); }
+  .badge.idle { color:var(--ok); border-color:rgba(74,222,128,0.35); background:rgba(74,222,128,0.10); }
+  .badge.offline { color:var(--bad); border-color:rgba(248,113,113,0.35); background:rgba(248,113,113,0.10); }
+  .seen { font-size:11.5px; color:var(--muted); margin-top:5px; }
+  .load { display:flex; align-items:center; gap:14px; margin:14px 0 4px;
+          padding-top:12px; border-top:1px dashed var(--line); }
+  .gauge { width:72px; height:48px; flex:0 0 72px; }
+  .gauge .track { fill:none; stroke:rgba(255,255,255,0.08); stroke-width:8; stroke-linecap:round; }
+  .gauge .fill { fill:none; stroke:var(--accent); stroke-width:8; stroke-linecap:round;
+                 transition:stroke-dasharray .6s ease; }
+  .gauge.idle .fill { stroke:var(--ok); }
+  .gauge.light .fill { stroke:var(--accent); }
+  .gauge.busy .fill { stroke:var(--warn); }
+  .gauge.hot .fill { stroke:var(--bad); }
+  .gauge-num { fill:var(--text); font-size:14px; font-weight:700;
+               font-family:ui-monospace, Menlo, monospace; }
+  .load-label { font-weight:600; }
+  .load-label.idle { color:var(--ok); }
+  .load-label.light { color:var(--accent); }
+  .load-label.busy { color:var(--warn); }
+  .load-label.hot { color:var(--bad); }
+  .counters { margin-left:auto; display:grid; grid-template-columns:1fr 1fr; gap:2px 14px;
+              font-size:12px; color:var(--muted); }
+  .counters b { color:var(--text); }
+  .task { margin-top:11px; font-size:13.5px; }
+  .finding { margin-top:9px; padding:8px 10px; border-radius:9px; background:var(--panel-2);
+             border:1px solid var(--line); font-size:12.5px; }
+  .note { margin-top:9px; font-size:12px; color:var(--muted); }
+  .pill { display:inline-block; font-size:10.5px; padding:2px 8px; border-radius:999px;
+          background:var(--panel-2); border:1px solid var(--line); color:var(--text); }
+  .pill.in_progress { color:var(--accent); border-color:rgba(255,138,0,0.35); }
+  .pill.done { color:var(--ok); border-color:rgba(74,222,128,0.35); }
+  .pill.topic { color:var(--muted); border-color:var(--line); }
+
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%;
+         background:#71717a; margin-right:7px; vertical-align:middle; }
+  .dot.ok, .dot.local, .dot.idle, .dot.work { background:var(--ok); }
+  .dot.bad, .dot.offline { background:var(--bad); }
+  .dot.mail, .dot.has-mail { background:var(--mail); }
+  .dot.working { background:var(--work); }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .local { color:var(--accent); }
+
+  table { width:100%; border-collapse:collapse; background:var(--panel);
+          border:1px solid var(--line); border-radius:12px; overflow:hidden; }
+  th, td { text-align:left; padding:9px 11px; border-bottom:1px solid var(--line-soft); vertical-align:top; }
+  th { background:var(--panel-2); color:var(--muted); font-size:11px;
+       text-transform:uppercase; letter-spacing:.7px; }
+  tr:last-child td { border-bottom:none; }
+  tr.unread td { background:var(--panel-2); }
+  .status-chip { font-size:10.5px; text-transform:uppercase; letter-spacing:.7px;
+                 padding:2px 8px; border-radius:999px; border:1px solid var(--line); }
+  .status-chip.ok { color:var(--ok); border-color:rgba(74,222,128,0.35); background:rgba(74,222,128,0.10); }
+  .status-chip.local { color:var(--accent); border-color:rgba(255,138,0,0.35); background:rgba(255,138,0,0.10); }
+  .status-chip.bad { color:var(--bad); border-color:rgba(248,113,113,0.35); background:rgba(248,113,113,0.10); }
+  .port { display:inline-block; font-family:ui-monospace, Menlo, monospace; font-size:10.5px;
+          background:var(--panel-2); border:1px solid var(--line); border-radius:6px;
+          padding:1px 6px; margin:1px 2px 1px 0; }
+  .legend { margin-top:10px; }
+  .filters { display:flex; flex-wrap:wrap; gap:7px; margin-bottom:12px; }
+  .filter { border:1px solid var(--line); background:var(--panel-2); color:var(--muted);
+            font:inherit; font-size:12px; padding:4px 11px; border-radius:999px; cursor:pointer; }
+  .filter:hover { color:var(--text); border-color:rgba(255,255,255,0.16); }
+  .filter.active { color:#1a1005; background:linear-gradient(90deg,var(--accent-2),var(--accent)); border-color:var(--accent); }
+  footer { margin-top:26px; color:var(--muted); font-size:12.5px; }
+  .ops-banner { display:block; width:100%; height:52px; object-fit:cover; object-position:right center;
+                border:1px solid var(--line); border-radius:14px; margin-bottom:12px; opacity:.95; }
+  .table-wrap { overflow-x:auto; border-radius:12px; }
+  .table-wrap:focus-within { outline:2px solid var(--accent); outline-offset:2px; }
+
+  /* GPU Nodes tab (added; existing styles untouched) */
+  .stat.gpu .glyph { color:var(--accent); background:rgba(255,138,0,0.12); }
+  .stat.gpu .v { color:var(--text); }
+  .gpu-status-row { display:flex; flex-wrap:wrap; align-items:center; gap:8px; }
+  .gpu-status-row .sep { color:#3f3f46; }
+  .pill.ok { color:var(--ok); border-color:rgba(74,222,128,0.35); background:rgba(74,222,128,0.10); }
+  .pill.bad { color:var(--bad); border-color:rgba(248,113,113,0.35); background:rgba(248,113,113,0.10); }
+  .pill.warn { color:var(--warn); border-color:rgba(251,191,36,0.35); background:rgba(251,191,36,0.10); }
+  .pill.info { color:var(--accent); border-color:rgba(255,138,0,0.35); background:rgba(255,138,0,0.10); }
+  .gpu-form { display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; }
+  .gpu-form label { display:flex; flex-direction:column; gap:4px; font-size:11px; color:var(--muted);
+                   text-transform:uppercase; letter-spacing:.6px; }
+  .gpu-form input { font:inherit; font-size:13.5px; color:var(--text); background:var(--panel-2);
+                    border:1px solid var(--line); border-radius:9px; padding:7px 10px; min-width:190px; }
+  .gpu-form input:focus { outline:none; border-color:var(--accent); }
+  .gpu-actions { margin-bottom:0; }
+  .gpu-table-wrap { overflow-x:auto; }
+  table.gpu-pcs td { font-size:12.5px; }
+  .gpu-actions-cell { display:flex; flex-wrap:nowrap; gap:4px; }
+  .gpu-live { display:inline-flex; align-items:center; gap:7px; font-size:11.5px; color:var(--muted); }
+  .gpu-live .live-dot { margin-right:0; }
+  .live-dot.paused { background:#71717a; animation:none; }
+  .live-dot.bad { background:var(--bad); animation:none; }
+  .gpu-icon-btn { width:26px; height:26px; padding:0; display:inline-flex; align-items:center; justify-content:center;
+                  background:transparent; border:1px solid var(--line); border-radius:7px; color:var(--text);
+                  cursor:pointer; transition:background .15s ease, border-color .15s ease, color .15s ease; }
+  .gpu-icon-btn svg { width:14px; height:14px; }
+  .gpu-icon-btn:hover:not(:disabled) { background:var(--panel-2); border-color:rgba(255,255,255,0.16); color:var(--text); }
+  .gpu-icon-btn:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  .gpu-icon-btn.danger { color:var(--bad); }
+  .gpu-icon-btn.danger:hover:not(:disabled) { background:rgba(248,113,113,0.10); border-color:rgba(248,113,113,0.35); }
+  .gpu-icon-btn:disabled { opacity:.38; cursor:default; }
+  .gpu-btn { display:inline-flex; align-items:center; gap:6px; height:29px; padding:0 10px; font:inherit; font-size:12px;
+             background:transparent; border:1px solid var(--line); border-radius:8px; color:var(--text); cursor:pointer;
+             transition:background .15s ease, border-color .15s ease, color .15s ease; }
+  .gpu-btn svg { width:14px; height:14px; }
+  .gpu-btn:hover { background:var(--panel-2); border-color:rgba(255,255,255,0.16); color:var(--text); }
+  .gpu-btn:focus-visible { outline:2px solid var(--accent); outline-offset:1px; }
+  .gpu-btn.danger { color:var(--bad); }
+  .gpu-btn.danger:hover { background:rgba(248,113,113,0.10); border-color:rgba(248,113,113,0.35); }
+  .gpu-spinner { width:10px; height:10px; border:2px solid currentColor; border-right-color:transparent;
+                 border-radius:50%; display:inline-block; animation:gpu-spin .7s linear infinite; }
+  @keyframes gpu-spin { to { transform:rotate(360deg); } }
+  table.gpu-pcs { table-layout:fixed; }
+  table.gpu-pcs th, table.gpu-pcs td { height:42px; padding:4px 8px; white-space:nowrap; overflow:hidden;
+                                      text-overflow:ellipsis; vertical-align:middle; }
+  table.gpu-pcs td[data-col="actions"] { overflow:visible; text-overflow:clip; }
+  @keyframes gpu-fade { from { background:rgba(255,138,0,.16); } to { background:transparent; } }
+  table.gpu-pcs td.gpu-flash { animation:gpu-fade .9s ease; }
+  .gpu-jobs { max-height:260px; overflow:auto; display:flex; flex-direction:column; gap:8px; }
+  .gpu-job { border:1px solid var(--line-soft); border-radius:10px; background:var(--panel-2); padding:8px 10px; }
+  .gpu-job-head { display:flex; align-items:center; gap:8px; font-size:12px; }
+  .gpu-job pre { margin:6px 0 0; font-family:ui-monospace, Menlo, Consolas, monospace; font-size:11.5px;
+                white-space:pre-wrap; word-break:break-word; max-height:180px; overflow:auto; color:var(--text); }
+  .gpu-preflight { margin:6px 0 0; padding:0; list-style:none; font-size:12px; }
+  .gpu-preflight li { padding:1px 0; }
+  .gpu-preflight .mark-ok { color:var(--ok); }
+  .gpu-preflight .mark-bad { color:var(--bad); }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration:.01ms !important; animation-iteration-count:1 !important;
+                             transition-duration:.01ms !important; scroll-behavior:auto !important; }
+    .live-dot, .hero-mascot, .hero { animation:none !important; }
+    .bot:hover, .stat:hover, .tab:hover, .mini-bot:hover, .filter:hover { transform:none; }
+  }
+  @media (max-width:1120px) {
+    .overview-layout { grid-template-columns:1fr; }
+    .hero { flex-wrap:wrap; }
+  }
+  @media (max-width:760px) {
+    main { padding:18px 14px 40px; }
+    .stats { grid-template-columns:repeat(2,1fr); }
+    .tabs { overflow-x:auto; }
+    .tab { flex:0 0 auto; }
+    /* Wide data tables scroll horizontally inside their card; labels never clip. */
+    .hero { padding:18px 16px; }
+    h1 { font-size:29px; }
+    .hero-mascot { display:none; }
+    .mark { width:48px; height:48px; flex-basis:48px; }
+    .table-wrap table { min-width:600px; }
+    table.gpu-pcs { min-width:920px; }
+    .card { padding:14px; border-radius:16px; }
+    .pulse-grid { grid-template-columns:1fr; }
+    .bots { grid-template-columns:1fr; }
+    .hero { flex-direction:column; }
+    .hero-right { text-align:left; }
+    .overall { align-items:flex-start; }
+  }
+"""
+
+JS = """
+  let activeTab = sessionStorage.getItem('swarmTab') || 'overview';
+  let msgFilter = sessionStorage.getItem('swarmFilter') || 'all';
+  let isRefreshing = false;
+
+  function applyTab(name) {
+    if (!document.querySelector('.tab[data-tab="' + name + '"]')) name = 'overview';
+    document.querySelectorAll('.tab').forEach(function (t) {
+      const on = t.dataset.tab === name;
+      t.classList.toggle('active', on);
+      t.setAttribute('aria-selected', on ? 'true' : 'false');
+    });
+    document.querySelectorAll('.tab-panel').forEach(function (p) {
+      p.classList.toggle('active', p.dataset.panel === name);
+    });
+  }
+
+  function applyFilter(name) {
+    document.querySelectorAll('.filter').forEach(function (f) {
+      f.classList.toggle('active', f.dataset.topic === name);
+    });
+    document.querySelectorAll('tr[data-topic]').forEach(function (row) {
+      row.style.display = (name === 'all' || row.dataset.topic === name) ? '' : 'none';
+    });
+  }
+
+  function tick() {
+    const el = document.getElementById('clock');
+    if (el) el.textContent = new Date().toLocaleTimeString([], { hour12: false });
+  }
+
+  document.addEventListener('click', function (e) {
+    const tab = e.target.closest('.tab');
+    if (tab) {
+      activeTab = tab.dataset.tab;
+      sessionStorage.setItem('swarmTab', activeTab);
+      applyTab(activeTab);
+      return;
+    }
+    const jump = e.target.closest('[data-tab-link]');
+    if (jump) {
+      e.preventDefault();
+      activeTab = jump.dataset.tabLink;
+      sessionStorage.setItem('swarmTab', activeTab);
+      applyTab(activeTab);
+      window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      return;
+    }
+    const mini = e.target.closest('.mini-bot');
+    if (mini) {
+      activeTab = 'bots';
+      sessionStorage.setItem('swarmTab', activeTab);
+      applyTab(activeTab);
+      window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+      return;
+    }
+    const filter = e.target.closest('.filter');
+    if (filter) {
+      msgFilter = filter.dataset.topic;
+      sessionStorage.setItem('swarmFilter', msgFilter);
+      applyFilter(msgFilter);
+    }
+  });
+
+  async function refresh() {
+    if (isRefreshing) return;
+    isRefreshing = true;
+    try {
+      const res = await fetch(location.pathname + '?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) throw new Error(res.status);
+      const text = await res.text();
+      const doc = new DOMParser().parseFromString(text, 'text/html');
+      const next = doc.getElementById('app');
+      const cur = document.getElementById('app');
+      if (next && cur) {
+        // Refresh the data regions only (stats, tab bar, tab panels).
+        // The page shell (header, footer) is kept so the page does not
+        // flash on every poll.
+        const nextKids = Array.prototype.slice.call(next.children);
+        const curKids = Array.prototype.slice.call(cur.children);
+        for (let i = 0; i < nextKids.length; i++) {
+          const nk = nextKids[i];
+          if (nk.tagName === 'HEADER' || nk.tagName === 'FOOTER') continue;
+          // The GPU Nodes panel keeps its own live state (jobs, form text,
+          // scroll); it refreshes itself while visible.
+          if (nk.tagName === 'SECTION' && nk.dataset.panel === 'gpu-nodes') continue;
+          let match = null;
+          for (let j = 0; j < curKids.length; j++) {
+            const c = curKids[j];
+            if (c.tagName === nk.tagName && (nk.tagName !== 'SECTION' || nk.dataset.panel === c.dataset.panel)) { match = c; break; }
+          }
+          if (match) match.replaceWith(nk);
+        }
+        const nextStamp = next.querySelector('#refreshed');
+        const curStamp = document.getElementById('refreshed');
+        if (nextStamp && curStamp) curStamp.textContent = nextStamp.textContent;
+        applyTab(activeTab);
+        applyFilter(msgFilter);
+        tick();
+      }
+    } catch (err) {
+      const stamp = document.getElementById('refreshed');
+      if (stamp) stamp.textContent = 'refresh failed';
+    } finally {
+      isRefreshing = false;
+    }
+  }
+
+  // ---- GPU Nodes tab (added) -------------------------------------------
+  let gpuPcs = null;
+  let gpuGizmoStatus = null;
+  let gpuGizmoLoaded = false;
+  let gpuTimer = null;
+  let gpuJobs = [];
+  const gpuJobTimers = {};
+
+  function gpuEsc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function gpuPill(text, cls) {
+    return '<span class="pill ' + (cls || '') + '">' + gpuEsc(text) + '</span>';
+  }
+
+  async function gpuApi(path, method, body) {
+    const opts = { method: method || 'GET', cache: 'no-store', headers: {} };
+    if (method && method !== 'GET') {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.body = JSON.stringify(body || {});
+    }
+    const res = await fetch('/api/gpu-nodes/' + path, opts);
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = { error: 'HTTP ' + res.status }; }
+    return { status: res.status, data: data };
+  }
+
+  function gpuAgo(s) {
+    if (s == null) return '—';
+    if (s < 90) return Math.round(s) + 's ago';
+    if (s < 5400) return Math.round(s / 60) + 'm ago';
+    return (s / 3600).toFixed(1) + 'h ago';
+  }
+
+  function gpuUptime(s) {
+    if (s == null) return '—';
+    if (s < 3600) return Math.round(s / 60) + 'm';
+    if (s < 86400) return (s / 3600).toFixed(1) + 'h';
+    return (s / 86400).toFixed(1) + 'd';
+  }
+
+  function gpuRenderTiles(list) {
+    const online = document.querySelector('[data-gpu-tile="online"]');
+    const inuse = document.querySelector('[data-gpu-tile="inuse"]');
+    if (!list) {
+      if (online) online.textContent = '—';
+      if (inuse) inuse.textContent = '—';
+      return;
+    }
+    const up = list.filter(function (p) { return p.online; });
+    if (online) online.textContent = up.length + '/' + list.length;
+    if (inuse) inuse.textContent = String(up.filter(function (p) { return p.yielded; }).length);
+  }
+
+  function gpuRenderStatus(disk) {
+    const row = document.getElementById('gpu-status-row');
+    if (!row) return;
+    if (!disk) { row.innerHTML = '<span class="muted small">Fleet status unavailable.</span>'; return; }
+    const bits = [];
+    const cache = disk.cache || {};
+    if (cache.mounted) {
+      bits.push('<span class="small">Cache <span class="mono">' + gpuEsc(cache.path || disk.path) + '</span> mounted</span>');
+    } else if (cache.configured) {
+      bits.push(gpuPill('cache share not mounted, downloads paused', 'bad'));
+    }
+    bits.push('<span class="small ' + (disk.ok ? '' : 'bad') + '">Free ' + gpuEsc(disk.free_gb) +
+      ' GB (needs about ' + gpuEsc(disk.needed_gb) + ' GB)</span>');
+    const prov = disk.provision || {};
+    Object.keys(prov).forEach(function (k) {
+      const s = String(prov[k]);
+      let cls = '';
+      if (s === 'ready') cls = 'ok';
+      else if (s.indexOf('error') === 0) cls = 'bad';
+      else if (s.indexOf('skipped') === 0 || s.indexOf('cache') === 0) cls = 'warn';
+      bits.push(gpuPill(k + ': ' + s, cls));
+    });
+    row.innerHTML = bits.join(' ');
+  }
+
+  function gpuSetGizmoPill(cls, text) {
+    const pill = document.getElementById('gizmo-pill');
+    if (!pill) return;
+    pill.className = 'pill ' + cls;
+    pill.textContent = text;
+  }
+
+  function gpuRenderGizmo(st, setFields) {
+    const urlIn = document.getElementById('gizmo-url');
+    const userIn = document.getElementById('gizmo-user');
+    const extra = document.getElementById('gizmo-extra');
+    if (setFields && st && st.configured) {
+      if (urlIn && st.url) urlIn.value = st.url;
+      if (userIn && st.user) userIn.value = st.user;
+    }
+    if (!st) return;
+    let html = '';
+    if (st.connected) {
+      const used = st.fields_used || {};
+      const names = [];
+      if (used.locked) names.push('lock: ' + used.locked);
+      if (used.session && used.session.length) names.push('session: ' + used.session.join(', '));
+      gpuSetGizmoPill('ok', 'connected, ' + (st.hosts || 0) + ' hosts');
+      if (names.length) html += '<span class="small muted">fields used: ' + gpuEsc(names.join(' · ')) + '</span>';
+    } else if (st.configured && st.error) {
+      gpuSetGizmoPill('bad', 'error');
+      html += '<span class="bad small">' + gpuEsc(st.error) + '</span>';
+    } else if (st.configured) {
+      gpuSetGizmoPill('info', 'configured');
+    } else {
+      gpuSetGizmoPill('warn', 'not configured');
+    }
+    if (st.unreadable && st.unreadable.length) {
+      html += '<span class="bad small"> unreadable on ' + gpuEsc(st.unreadable.join(', ')) +
+        ' — those PCs cannot take work.</span>';
+    }
+    if (extra) extra.innerHTML = html;
+  }
+
+  function gpuStateCell(pc) {
+    let html = '';
+    if (pc.online && !pc.yielded && pc.ollama_ok === false) {
+      html += gpuPill('ollama down', 'bad');
+      if (pc.model_inventory_error) html += ' <span class="small muted">' + gpuEsc(pc.model_inventory_error) + '</span>';
+    } else if (pc.online && !pc.yielded) {
+      html += gpuPill('taking work', 'ok');
+    } else if (pc.online && pc.yielded) {
+      html += gpuPill('not available', 'warn');
+      if (pc.yield_reason) html += ' <span class="small muted">' + gpuEsc(pc.yield_reason) + '</span>';
+    } else {
+      html += gpuPill(pc.state_text || pc.status || 'unknown', '');
+    }
+    if (pc.online && pc.yielded && pc.ollama_ok === false) html += ' ' + gpuPill('ollama down', 'bad');
+    if (pc.needs_rerun) html += ' ' + gpuPill('needs re-run', 'bad');
+    if (pc.power === 'off') html += ' ' + gpuPill('off', '');
+    return html;
+  }
+
+  let gpuRequireLocked = false;
+
+  function gpuWhyNot(g, pc) {
+    if (!g.known) return 'lock/session unreadable';
+    if (!g.connected) return g.off ? 'PC off' : 'Gizmo not connected';
+    if (g.out_of_order) return 'out of order';
+    if (g.maintenance) return 'maintenance';
+    if (g.session) return 'session active';
+    if (gpuRequireLocked && !g.locked) return 'unlocked';
+    return pc.yield_reason || '';
+  }
+
+  function gpuEligibleInfo(pc, g) {
+    // Prefer an explicit API flag when the service provides one, then the
+    // service's effective yield state, then the documented cafe rule.
+    if (typeof g.eligible === 'boolean') {
+      return { ok: g.eligible, why: g.eligible ? '' : (g.eligible_reason || pc.yield_reason || '') };
+    }
+    if (typeof pc.yielded === 'boolean') {
+      return { ok: !pc.yielded, why: pc.yielded ? (pc.yield_reason || '') : '' };
+    }
+    const ok = !!(g.known && g.connected && (g.locked || !gpuRequireLocked) &&
+                  !g.session && !g.out_of_order && !g.maintenance);
+    return { ok: ok, why: ok ? '' : gpuWhyNot(g, pc) };
+  }
+
+  function gpuGizmoCell(pc) {
+    const g = pc.gizmo;
+    if (!g) return '<span class="muted">—</span>';
+    const bits = [];
+    bits.push(g.known === false ? '<span class="bad">unknown</span>' : (g.locked ? 'locked' : 'unlocked'));
+    bits.push(g.session ? 'session' : 'no session');
+    bits.push(g.connected ? 'connected' : (g.off ? 'off' : 'not connected'));
+    let html = bits.join(' · ');
+    if (g.maintenance) html += ' ' + gpuPill('maintenance', 'warn');
+    if (g.out_of_order) html += ' ' + gpuPill('out of order', 'bad');
+    const el = gpuEligibleInfo(pc, g);
+    if (el.ok) html += ' ' + gpuPill('free for AI', 'ok');
+    else html += ' ' + gpuPill('not free for AI', '') +
+      (el.why ? ' <span class="small muted">' + gpuEsc(el.why) + '</span>' : '');
+    return html;
+  }
+
+  const GPU_ICONS = {
+    preflight: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6L9 17l-5-5"/></svg>',
+    'gpu-test': '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>',
+    install: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M5 21h14"/></svg>',
+    update: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17 1l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 23l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>',
+    rerun: '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round" aria-hidden="true"><path d="M7 4l13 8-13 8z"/></svg>',
+    remove: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 15H6L5 6"/><path d="M10 11v6M14 11v6"/></svg>',
+    logs: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 2h9l5 5v15H6z"/><path d="M14 2v6h6"/><path d="M9 13h6M9 17h6"/></svg>',
+    discover: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.35-4.35"/></svg>',
+    refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>',
+    exec: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3"/><path d="M12 15h5"/></svg>',
+  };
+  const GPU_ROW_ACTIONS = [
+    ['preflight', 'Preflight'], ['gpu-test', 'Test'], ['install', 'Install'], ['update', 'Update'],
+    ['rerun', 'Re-run now'], ['remove', 'Remove'], ['logs', 'Logs'],
+  ];
+  const GPU_FLEET_ACTIONS = [
+    ['install-all', 'Install all', 'install'], ['rerun-all', 'Re-run all', 'rerun'],
+    ['remove-all', 'Remove all', 'remove'], ['discover', 'Discover', 'discover'],
+    ['provision', 'Retry', 'install'], ['exec-candidates', 'Exec', 'exec'], ['refresh', 'Refresh', 'refresh'],
+  ];
+  const GPU_COLS = ['pc', 'ip', 'state', 'gizmo', 'gpu', 'models', 'last'];
+  const gpuRowBusy = {};
+
+  function gpuIconBtn(action, label, name) {
+    const danger = action === 'remove' ? ' danger' : '';
+    const full = label + ' ' + name;
+    return '<button class="gpu-icon-btn' + danger + '" type="button" data-gpu-row-action="' + action +
+      '" data-pc="' + gpuEsc(name) + '" title="' + gpuEsc(full) + '" aria-label="' + gpuEsc(full) + '">' +
+      GPU_ICONS[action] + '</button>';
+  }
+
+  function gpuRenderFleetActions() {
+    const box = document.getElementById('gpu-fleet-actions');
+    if (!box) return;
+    box.innerHTML = GPU_FLEET_ACTIONS.map(function (a) {
+      const danger = a[0] === 'remove-all' ? ' danger' : '';
+      return '<button class="gpu-btn' + danger + '" type="button" data-gpu-action="' + a[0] +
+        '" title="' + gpuEsc(a[1]) + '" aria-label="' + gpuEsc(a[1]) + '">' + GPU_ICONS[a[2]] +
+        '<span>' + gpuEsc(a[1]) + '</span></button>';
+    }).join('');
+  }
+
+  function gpuModelsCell(pc) {
+    const prov = pc.inventory_provenance || {};
+    const verified = prov.verified === true && pc.model_inventory_status === 'verified';
+    const inv = pc.model_inventory || [];
+    const names = (verified && inv.length) ? inv.map(function (m) { return m.name; }) : (pc.models || []);
+    const busy = (pc.inflight || 0) >= 1 ? ' <span class="pill warn" title="inflight lease held">busy</span>' : '';
+    if (names.length) {
+      const tag = verified
+        ? ' <span class="pill ok" title="' + inv.length + ' models reported by this PC own Ollama (shared NAS store, Z:), digests verified, inventory age ' + (pc.model_inventory_age_s == null ? '?' : Math.round(pc.model_inventory_age_s)) + 's">verified · NAS via own Ollama</span>'
+        : ' <span class="pill warn">unverified</span>';
+      return names.map(function (m) { return gpuPill(m, ''); }).join(' ') + tag + busy;
+    }
+    const seen = pc.models_last_seen || [];
+    const label = seen.length ? (seen.length + ' in shared NAS catalog · unverified') : '— unverified';
+    return '<span class="muted" title="last seen in shared NAS catalog, not verified for this PC: ' + gpuEsc(seen.join(', ')) + '">' + gpuEsc(label) + '</span>' + busy;
+  }
+
+  function gpuRowCells(pc) {
+    const g0 = (pc.gpus && pc.gpus[0]) || {};
+    const vram = pc.vram_gb || (g0.memory_total_mb ? Math.round((g0.memory_total_mb / 1024) * 10) / 10 : 0);
+    let gpuText = gpuEsc(pc.gpu || g0.name || '—');
+    if (vram) gpuText += ' · ' + gpuEsc(vram) + ' GB';
+    if (typeof g0.temperature_c === 'number') gpuText += ' · ' + Math.round(g0.temperature_c) + '°C';
+    return {
+      pc: gpuEsc(pc.name),
+      ip: gpuEsc(pc.ip),
+      state: gpuStateCell(pc),
+      gizmo: gpuGizmoCell(pc),
+      gpu: gpuText,
+      models: gpuModelsCell(pc),
+      last: gpuAgo(pc.last_enroll_s_ago) + ' · up ' + gpuUptime(pc.uptime_s),
+    };
+  }
+
+  function gpuFlash(td) {
+    td.classList.remove('gpu-flash');
+    void td.offsetWidth;  // restart the animation
+    td.classList.add('gpu-flash');
+  }
+
+  function gpuRowByName(name) {
+    const rows = document.querySelectorAll('#gpu-pc-rows tr[data-pc]');
+    for (let i = 0; i < rows.length; i++) if (rows[i].dataset.pc === name) return rows[i];
+    return null;
+  }
+
+  function gpuPatchActions(tr, name) {
+    const td = tr.querySelector('td[data-col="actions"]');
+    if (!td) return;
+    if (!td.dataset.built) {
+      td.innerHTML = '<div class="gpu-actions-cell">' + GPU_ROW_ACTIONS.map(function (a) {
+        return gpuIconBtn(a[0], a[1], name);
+      }).join('') + '</div>';
+      td.dataset.built = '1';
+    }
+    const busy = gpuRowBusy[name];
+    Array.prototype.forEach.call(td.querySelectorAll('button'), function (btn) {
+      btn.disabled = !!busy;
+      const spinning = !!busy && busy === btn.dataset.gpuRowAction;
+      const sp = btn.querySelector('.gpu-spinner');
+      if (spinning && !sp) btn.insertAdjacentHTML('beforeend', '<span class="gpu-spinner" aria-hidden="true"></span>');
+      else if (!spinning && sp) sp.remove();
+      btn.setAttribute('aria-busy', spinning ? 'true' : 'false');
+    });
+  }
+
+  function gpuSetBusy(name, action) {
+    gpuRowBusy[name] = action;
+    const tr = gpuRowByName(name);
+    if (tr) gpuPatchActions(tr, name);
+  }
+
+  function gpuClearBusy(name) {
+    delete gpuRowBusy[name];
+    const tr = gpuRowByName(name);
+    if (tr) gpuPatchActions(tr, name);
+  }
+
+  function gpuPatchTable(list) {
+    const tbody = document.getElementById('gpu-pc-rows');
+    if (!tbody) return;
+    const sorted = (list || []).slice().sort(function (a, b) {
+      const na = String(a.ip || '').split('.').map(Number);
+      const nb = String(b.ip || '').split('.').map(Number);
+      for (let i = 0; i < 4; i++) {
+        if ((na[i] || 0) !== (nb[i] || 0)) return (na[i] || 0) - (nb[i] || 0);
+      }
+      return 0;
+    });
+    if (!sorted.length) {
+      if (!document.getElementById('gpu-empty-row')) {
+        tbody.innerHTML = '<tr id="gpu-empty-row"><td colspan="8" class="muted">No PCs.</td></tr>';
+      }
+      return;
+    }
+    const empty = document.getElementById('gpu-empty-row');
+    if (empty) empty.remove();
+    let prev = null;
+    sorted.forEach(function (pc) {
+      let tr = gpuRowByName(pc.name);
+      if (!tr) {
+        tr = document.createElement('tr');
+        tr.dataset.pc = pc.name;
+        GPU_COLS.concat(['actions']).forEach(function (c) {
+          const td = document.createElement('td');
+          td.dataset.col = c;
+          if (c === 'pc') td.className = 'mono';
+          else if (c === 'ip') td.className = 'mono small';
+          else if (c === 'actions') td.className = 'gpu-actions-td';
+          else if (c !== 'state' && c !== 'models') td.className = 'small';
+          tr.appendChild(td);
+        });
+      }
+      if (prev ? prev.nextSibling !== tr : tbody.firstChild !== tr) {
+        tbody.insertBefore(tr, prev ? prev.nextSibling : tbody.firstChild);
+      }
+      prev = tr;
+      const cells = gpuRowCells(pc);
+      GPU_COLS.forEach(function (col) {
+        const td = tr.querySelector('td[data-col="' + col + '"]');
+        if (td && td.innerHTML !== cells[col]) {
+          td.innerHTML = cells[col];
+          gpuFlash(td);
+        }
+      });
+      gpuPatchActions(tr, pc.name);
+    });
+    Array.prototype.slice.call(tbody.querySelectorAll('tr[data-pc]')).forEach(function (tr) {
+      if (!sorted.some(function (p) { return p.name === tr.dataset.pc; })) {
+        delete gpuRowBusy[tr.dataset.pc];
+        tr.remove();
+      }
+    });
+  }
+
+  function gpuRenderJobs() {
+    const box = document.getElementById('gpu-jobs');
+    if (!box) return;
+    const top = box.scrollTop;
+    if (!gpuJobs.length) { box.innerHTML = '<span class="muted">No jobs yet.</span>'; return; }
+    box.innerHTML = gpuJobs.map(function (j) {
+      if (j.kind === 'preflight') {
+        const vcls = j.verdict === 'ready' ? 'ok' : (j.verdict === 'needs-gizmo-credentials' ? 'warn' : 'info');
+        const checks = (j.checks || []).map(function (c) {
+          return '<li><span class="' + (c.ok ? 'mark-ok' : 'mark-bad') + '">' + (c.ok ? '✓' : '✗') +
+            '</span> ' + gpuEsc(c.check) + ': ' + gpuEsc(c.detail) + '</li>';
+        }).join('');
+        const advice = (j.advice || []).map(function (a) { return '<div class="small muted">• ' + gpuEsc(a) + '</div>'; }).join('');
+        return '<div class="gpu-job"><div class="gpu-job-head">' + gpuPill(j.verdict || 'preflight', vcls) +
+          '<b class="mono">' + gpuEsc(j.name) + '</b><span class="muted small">preflight</span></div>' +
+          '<ul class="gpu-preflight">' + checks + '</ul>' + advice + '</div>';
+      }
+      let cls = 'info';
+      if (j.status === 'done') cls = 'ok';
+      else if (j.status === 'failed' || j.status === 'timeout') cls = 'bad';
+      return '<div class="gpu-job"><div class="gpu-job-head">' + gpuPill(j.status, cls) +
+        '<b class="mono">' + gpuEsc(j.id) + '</b>' +
+        (j.type ? '<span class="muted small">' + gpuEsc(j.type) + (j.node ? ' · ' + gpuEsc(j.node) : '') + '</span>' : '') +
+        (j.label ? '<span class="muted small">' + gpuEsc(j.label) + '</span>' : '') +
+        '</div>' + (j.result ? '<pre>' + gpuEsc(j.result) + '</pre>' : '') + '</div>';
+    }).join('');
+    box.scrollTop = top;
+  }
+
+  function gpuPushNote(label, status, text) {
+    gpuJobs.unshift({ id: 'note-' + Date.now() + '-' + gpuJobs.length, status: status, label: label,
+                      type: '', node: '', result: text || '' });
+    gpuRenderJobs();
+  }
+
+  function gpuJobEnded(entry) {
+    if (!entry.pc) return;
+    const live = gpuJobs.some(function (j) {
+      return j.pc === entry.pc && (j.status === 'queued' || j.status === 'sent');
+    });
+    if (!live) gpuClearBusy(entry.pc);
+  }
+
+  function gpuTrackJob(id, label, pc) {
+    if (!id) return;
+    if (gpuJobs.some(function (j) { return j.id === id; })) return;
+    const entry = { id: id, label: label || '', status: 'queued', result: '', type: '', node: '', pc: pc || '' };
+    gpuJobs.unshift(entry);
+    gpuRenderJobs();
+    let waited = 0;
+    const poll = async function () {
+      if (document.hidden) { gpuJobTimers[id] = setTimeout(poll, 2000); return; }  // paused while hidden
+      waited += 2000;
+      if (waited > 120000) { entry.status = 'timeout'; gpuRenderJobs(); gpuJobEnded(entry); return; }
+      let r;
+      try { r = await gpuApi('jobs/' + encodeURIComponent(id)); }
+      catch (e) { entry.status = 'failed'; entry.result = String(e); gpuRenderJobs(); gpuJobEnded(entry); return; }
+      const d = r.data || {};
+      entry.status = d.status || ('HTTP ' + r.status);
+      entry.type = d.type || entry.type;
+      entry.node = d.node || entry.node;
+      const res = d.result;
+      if (res && typeof res === 'object') {
+        entry.result = typeof res.log === 'string' ? res.log : JSON.stringify(res, null, 2);
+      } else {
+        entry.result = res == null ? '' : String(res);
+      }
+      gpuRenderJobs();
+      if (entry.status === 'done' || entry.status === 'failed' || r.status >= 400) { gpuJobEnded(entry); return; }
+      gpuJobTimers[id] = setTimeout(poll, 2000);
+    };
+    gpuJobTimers[id] = setTimeout(poll, 2000);
+  }
+
+  function gpuHandleResult(label, r, pc) {
+    const d = r.data || {};
+    if (r.status >= 400 || d.error) {
+      gpuPushNote(label, 'failed', d.error || ('HTTP ' + r.status) + (d.note ? ' — ' + d.note : ''));
+      return;
+    }
+    let any = false;
+    if (d.job) { gpuTrackJob(d.job, label, pc); any = true; }
+    if (d.jobs) { d.jobs.forEach(function (j) { gpuTrackJob(j, label, pc); }); any = true; }
+    if (d.results) {
+      d.results.forEach(function (x) {
+        if (x.job) gpuTrackJob(x.job, label + ': ' + x.name, pc);
+        else gpuPushNote(label + ': ' + x.name, 'done', x.note || ('method: ' + x.method));
+        any = true;
+      });
+    }
+    if (d.gizmo_task) { gpuPushNote(label, 'sent', 'Gizmo task: ' + JSON.stringify(d.gizmo_task)); any = true; }
+    if (!any) gpuPushNote(label, 'done', JSON.stringify(d));
+  }
+
+  let gpuLastUpdate = 0;
+
+  function gpuSetLive(state, text) {
+    const dot = document.getElementById('gpu-live-dot');
+    const age = document.getElementById('gpu-live-age');
+    if (dot) dot.className = 'live-dot' + (state === 'bad' ? ' bad' : (state === 'paused' ? ' paused' : ''));
+    if (age) age.textContent = text;
+  }
+
+  function gpuTickAge() {
+    if (!gpuActive || !gpuLastUpdate) return;
+    const age = document.getElementById('gpu-live-age');
+    if (!age) return;
+    const s = Math.max(0, Math.round((Date.now() - gpuLastUpdate) / 1000));
+    const text = s + 's ago';
+    if (age.textContent !== text) age.textContent = text;
+  }
+
+  async function gpuLoadPcs() {
+    if (document.hidden) return;
+    let r;
+    try { r = await gpuApi('pcs'); }
+    catch (e) { r = { status: 0, data: { error: String(e) } }; }
+    if (r.status === 200 && r.data && Array.isArray(r.data.pcs)) {
+      gpuPcs = r.data.pcs;
+      gpuLastUpdate = Date.now();
+      gpuRenderTiles(gpuPcs);
+      gpuPatchTable(gpuPcs);
+      gpuRenderStatus(r.data.disk);
+      const cnt = document.getElementById('gpu-status-count');
+      const cntText = gpuPcs.length + ' PCs';
+      if (cnt && cnt.textContent !== cntText) cnt.textContent = cntText;
+      gpuSetLive('ok', '0s ago');
+      gpuTickAge();
+      return;
+    }
+    const msg = r.status === 503 ? 'GPU node service is not set up on this VM yet'
+      : (r.data && r.data.error ? r.data.error : 'GPU node service not reachable');
+    gpuSetLive('bad', msg);
+    if (!gpuPcs) {
+      const tbody = document.getElementById('gpu-pc-rows');
+      if (tbody) tbody.innerHTML = '<tr id="gpu-empty-row"><td colspan="8" class="muted">' + gpuEsc(msg) + '</td></tr>';
+      gpuRenderStatus(null);
+      gpuRenderTiles(null);
+    }
+  }
+
+  async function gpuLoadGizmoStatus(force) {
+    if (gpuGizmoLoaded && !force) return;
+    let r;
+    try { r = await gpuApi('gizmo/status'); }
+    catch (e) { gpuSetGizmoPill('bad', String(e)); return; }
+    if (r.status === 200) {
+      gpuGizmoStatus = r.data;
+      gpuGizmoLoaded = true;
+      gpuRequireLocked = !!(r.data && r.data.require_locked);
+      if (gpuPcs) gpuPatchTable(gpuPcs);
+      gpuRenderGizmo(r.data, true);
+    } else if (r.status === 503) {
+      gpuSetGizmoPill('warn', 'not configured');
+    } else {
+      gpuSetGizmoPill('bad', (r.data && r.data.error) || ('HTTP ' + r.status));
+    }
+  }
+
+  async function gpuSaveGizmo() {
+    const urlEl = document.getElementById('gizmo-url');
+    const userEl = document.getElementById('gizmo-user');
+    const pwEl = document.getElementById('gizmo-password');
+    if (!urlEl || !userEl || !pwEl) return;
+    const url = urlEl.value.trim();
+    const user = userEl.value.trim();
+    const password = pwEl.value;
+    pwEl.value = '';  // clear immediately, never keep or echo it
+    if (!url || !user || !password) { gpuSetGizmoPill('warn', 'url, user and password are required'); return; }
+    let r;
+    try { r = await gpuApi('gizmo/credentials', 'PUT', { url: url, user: user, password: password }); }
+    catch (e) { gpuSetGizmoPill('bad', String(e)); return; }
+    const d = r.data || {};
+    if (r.status === 200 && d.ok) {
+      gpuGizmoStatus = Object.assign({ configured: true }, d);
+      gpuRenderGizmo(gpuGizmoStatus, false);
+    } else {
+      gpuSetGizmoPill('bad', d.error || ('HTTP ' + r.status));
+    }
+  }
+
+  async function gpuTest(name) {
+    gpuSetBusy(name, 'gpu-test');
+    let r;
+    try { r = await gpuApi('pcs/' + encodeURIComponent(name) + '/gpu-test', 'POST', {model: 'gemma3:1b', operation: 'generate', timeout_s: 180}); }
+    catch (e) { gpuClearBusy(name); gpuPushNote('gpu-test ' + name, 'failed', String(e)); return; }
+    const d = r.data || {};
+    if (r.status >= 400 || d.error) {
+      gpuPushNote('gpu-test ' + name, 'failed', (d.error && d.error.message) || d.error || ('HTTP ' + r.status));
+    } else {
+      const inf = d.inference || {};
+      const gpu0 = (d.gpu || [])[0] || {};
+      gpuPushNote('gpu-test ' + name, 'done',
+        'pc=' + (d.pc || name) + ' gpu=' + (gpu0.name || '-') + ' nas=' + d.nas_mode + ' manifests=' + d.manifests +
+        ' infer=' + inf.ok + ' tok_s=' + (inf.tokens_per_s != null ? inf.tokens_per_s : inf.tok_s));
+    }
+    gpuClearBusy(name);
+  }
+
+  async function gpuPreflight(name) {
+    gpuSetBusy(name, 'preflight');
+    let r;
+    try { r = await gpuApi('pcs/' + encodeURIComponent(name) + '/preflight', 'POST', {}); }
+    catch (e) { gpuClearBusy(name); gpuPushNote('preflight ' + name, 'failed', String(e)); return; }
+    const d = r.data || {};
+    if (r.status >= 400 || d.error) {
+      gpuPushNote('preflight ' + name, 'failed', d.error || ('HTTP ' + r.status));
+    } else {
+      gpuJobs.unshift({ id: 'preflight-' + name + '-' + Date.now(), kind: 'preflight', name: name,
+                        verdict: d.verdict, checks: d.checks || [], advice: d.advice || [],
+                        status: d.verdict, result: '' });
+      gpuRenderJobs();
+    }
+    gpuClearBusy(name);
+  }
+
+  async function gpuRowAction(kind, name) {
+    if (kind === 'gpu-test') { gpuTest(name); return; }
+    if (kind === 'remove' && !confirm('Remove the GPU node from ' + name + '?')) return;
+    gpuSetBusy(name, kind);
+    let r;
+    try { r = await gpuApi('pcs/' + encodeURIComponent(name) + '/' + kind, 'POST', {}); }
+    catch (e) { gpuClearBusy(name); gpuPushNote(kind + ' ' + name, 'failed', String(e)); return; }
+    gpuHandleResult(kind + ' ' + name, r, name);
+    const live = gpuJobs.some(function (j) { return j.pc === name && (j.status === 'queued' || j.status === 'sent'); });
+    if (!live) gpuClearBusy(name);
+    if (kind !== 'logs') gpuLoadPcs();
+  }
+
+  async function gpuFleetAction(kind) {
+    if (kind === 'refresh') { gpuLoadPcs(); gpuLoadGizmoStatus(true); return; }
+    if (kind === 'clear-jobs') { gpuJobs = []; gpuRenderJobs(); return; }
+    if (kind === 'save-gizmo') { gpuSaveGizmo(); return; }
+    if (kind === 'exec-candidates') {
+      let r;
+      try { r = await gpuApi('gizmo/exec-candidates'); }
+      catch (e) { gpuPushNote('exec candidates', 'failed', String(e)); return; }
+      const d = r.data || {};
+      if (r.status === 200 && d.candidates) gpuPushNote('exec candidates', 'done', JSON.stringify(d.candidates, null, 2));
+      else gpuPushNote('exec candidates', 'failed', d.error || ('HTTP ' + r.status));
+      return;
+    }
+    if (kind === 'remove-all' && !confirm('Remove the GPU node from every PC?')) return;
+    const paths = { 'install-all': 'pcs/install-all', 'rerun-all': 'pcs/rerun-all',
+                    'remove-all': 'pcs/remove-all', 'discover': 'discover', 'provision': 'provision' };
+    const path = paths[kind];
+    if (!path) return;
+    let r;
+    try { r = await gpuApi(path, 'POST', {}); }
+    catch (e) { gpuPushNote(kind, 'failed', String(e)); return; }
+    if (kind === 'discover' && r.status === 200 && r.data && r.data.hosts) {
+      gpuPushNote('discover', 'done', JSON.stringify(r.data.hosts, null, 2));
+      gpuLoadPcs();
+      return;
+    }
+    gpuHandleResult(kind, r);
+    if (kind !== 'discover' && kind !== 'provision') gpuLoadPcs();
+  }
+
+  let gpuActive = false;
+
+  function gpuStartTimer() {
+    if (!gpuTimer) gpuTimer = setInterval(gpuLoadPcs, 5000);
+  }
+
+  function gpuStopTimer() {
+    if (gpuTimer) { clearInterval(gpuTimer); gpuTimer = null; }
+  }
+
+  function gpuOnTabChange(name) {
+    const on = name === 'gpu-nodes';
+    if (on === gpuActive) return;
+    gpuActive = on;
+    if (on) {
+      if (!document.hidden) { gpuStartTimer(); gpuLoadPcs(); }
+      gpuLoadGizmoStatus(false);
+      if (gpuGizmoStatus) gpuRenderGizmo(gpuGizmoStatus, false);
+    } else {
+      gpuStopTimer();
+    }
+  }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) {
+      gpuStopTimer();
+    } else if (gpuActive) {
+      gpuStartTimer();
+      gpuLoadPcs();
+    }
+  });
+
+  document.addEventListener('click', function (e) {
+    const fleetBtn = e.target.closest('[data-gpu-action]');
+    if (fleetBtn) { gpuFleetAction(fleetBtn.dataset.gpuAction); return; }
+    const rowBtn = e.target.closest('[data-gpu-row-action]');
+    if (rowBtn) gpuRowAction(rowBtn.dataset.gpuRowAction, rowBtn.dataset.pc);
+  });
+
+  // Hook the tab switch and the page refresh without editing their bodies.
+  const gpuBaseApplyTab = applyTab;
+  applyTab = function (name) {
+    gpuBaseApplyTab(name);
+    gpuOnTabChange(name);
+  };
+  const gpuBaseRefresh = refresh;
+  refresh = async function () {
+    await gpuBaseRefresh();
+    if (gpuPcs) gpuRenderTiles(gpuPcs);
+  };
+
+  gpuRenderFleetActions();
+  setInterval(gpuTickAge, 1000);
+  gpuLoadPcs();  // one shot so the Overview tiles are filled before the tab is opened
+
+  tick();
+  setInterval(tick, 1000);
+  applyTab(activeTab);
+  applyFilter(msgFilter);
+  setInterval(refresh, __REFRESH_MS__);
+"""
+
+
+def page(data: dict) -> str:
+    script = JS.replace("__REFRESH_MS__", str(REFRESH_SECONDS * 1000))
+    return (
+        "<!doctype html>\n<html lang=\"en\">\n<head>\n"
+        "<meta charset=\"utf-8\">\n"
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
+        "<meta name=\"theme-color\" content=\"#0b0c0e\">\n"
+        "<meta name=\"description\" content=\"Medianet Swarm Command Center — live bots, tasks, network targets and GPU fleet.\">\n"
+        "<link rel=\"icon\" type=\"image/webp\" href=\"/assets/medianet/avatar.webp\">\n"
+        "<title>Medianet — Swarm Command Center</title>\n"
+        "<style>" + CSS + "</style>\n</head>\n<body>\n"
+        "<main id=\"app\">" + render(data) + "</main>\n"
+        "<script>" + script + "</script>\n</body>\n</html>"
+    )
+
+
+# --- GPU Nodes proxy helpers -------------------------------------------------
+
+def read_gpu_token(force: bool = False) -> str | None:
+    """Read the fleet API token. Cached for at most 60 seconds. Never logged."""
+    with _gpu_token_lock:
+        now = time.monotonic()
+        cached = _gpu_token_cache["token"]
+        if not force and cached and (now - _gpu_token_cache["at"]) < GPU_TOKEN_CACHE_SECONDS:
+            return cached
+        try:
+            token = FLEET_TOKEN_PATH.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeError):
+            _gpu_token_cache["token"] = None
+            _gpu_token_cache["at"] = 0.0
+            return None
+        if not token:
+            _gpu_token_cache["token"] = None
+            _gpu_token_cache["at"] = 0.0
+            return None
+        _gpu_token_cache["token"] = token
+        _gpu_token_cache["at"] = now
+        return token
+
+
+def gpu_route_allowed(rest: str, method: str) -> bool:
+    """Allow-list for /api/gpu-nodes/<rest>. No slash/dot inside a pc name."""
+    if not rest or "//" in rest or rest.endswith("/"):
+        return False
+    parts = rest.split("/")
+    if any((not p or p in (".", "..")) for p in parts):
+        return False
+    if rest == "pcs":
+        return method == "GET"
+    if rest in GPU_PCS_BULK:
+        return method == "POST"
+    if len(parts) == 3 and parts[0] == "pcs" and GPU_SAFE_PART.match(parts[1]) and parts[2] in GPU_PCS_ACTIONS:
+        return method == "POST"
+    if len(parts) == 2 and parts[0] == "jobs" and GPU_SAFE_PART.match(parts[1]):
+        return method == "GET"
+    if rest == "gizmo/status":
+        return method == "GET"
+    if rest == "gizmo/exec-candidates":
+        return method == "GET"
+    if rest == "gizmo/credentials":
+        return method == "PUT"
+    if rest == "settings":
+        return method in ("GET", "PUT")
+    if rest == "disk":
+        return method == "GET"
+    if rest in ("provision", "discover"):
+        return method == "POST"
+    return False
+
+
+def gpu_json(code: int, message: str) -> tuple[int, bytes, str]:
+    return code, json.dumps({"error": message}).encode("utf-8"), "application/json; charset=utf-8"
+
+
+def gpu_forward(rest: str, query: str, method: str, body: bytes, content_type: str | None,
+                token: str) -> tuple[int, bytes, str]:
+    """Forward one request to the fleet API. Returns (status, body, content type)."""
+    target = FLEET_API_BASE + rest + (("?" + query) if query else "")
+    timeout = 60 if (method == "POST" and rest == "discover") else 20
+    request = urllib.request.Request(target, data=(body or None) if method in ("POST", "PUT") else None,
+                                     method=method)
+    request.add_header("X-Fleet-Api", token)
+    if method in ("POST", "PUT") and content_type:
+        request.add_header("Content-Type", content_type)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read(), response.headers.get("Content-Type") or "application/json"
+    except urllib.error.HTTPError as exc:
+        data = exc.read()
+        return exc.code, data, exc.headers.get("Content-Type") or "application/json"
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "swarm-dashboard/3.0"
+
+    def check_dash_auth(self) -> bool:
+        """Return True if the request carries valid swarm dashboard basic auth."""
+        header = self.headers.get("Authorization", "")
+        if not header.startswith("Basic "):
+            return False
+        try:
+            decoded = base64.b64decode(header.split(" ", 1)[1]).decode("utf-8")
+        except Exception:
+            return False
+        user, sep, pwd = decoded.partition(":")
+        if not sep:
+            return False
+        return hmac.compare_digest(user, DASH_USER) and hmac.compare_digest(pwd, DASH_PASSWORD)
+
+    def _send(self, code: int, body: bytes, ctype: str, cache: str = "no-store") -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _auth_required(self) -> None:
+        self.send_response(401)
+        self.send_header("WWW-Authenticate", 'Basic realm="Swarm Command Center"')
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def handle_gpu_proxy(self, method: str) -> None:
+        """Serve /api/gpu-nodes/*. The dashboard auth check has already passed."""
+        path, _, query = self.path.partition("?")
+        if not path.startswith(GPU_PROXY_PREFIX):
+            self.send_error(501, "Unsupported method (%s)" % method)
+            return
+        rest = path[len(GPU_PROXY_PREFIX):]
+        if method not in ("GET", "POST", "PUT"):
+            self._send(*gpu_json(405, "method not allowed"))
+            return
+        if not gpu_route_allowed(rest, method):
+            self._send(*gpu_json(404, "not found"))
+            return
+        token = read_gpu_token()
+        if token is None:
+            self._send(*gpu_json(503, "token file not readable"))
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        body = self.rfile.read(length) if length > 0 else b""
+        ctype_header = self.headers.get("Content-Type")
+        try:
+            code, data, ctype = gpu_forward(rest, query, method, body, ctype_header, token)
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError):
+            code, data, ctype = gpu_json(502, "GPU node service not reachable")
+        if code == 401:
+            # Token may have rotated: re-read the file once and retry once.
+            fresh = read_gpu_token(force=True)
+            if fresh is None:
+                self._send(*gpu_json(503, "token file not readable"))
+                return
+            try:
+                code, data, ctype = gpu_forward(rest, query, method, body, ctype_header, fresh)
+            except (urllib.error.HTTPError, urllib.error.URLError, OSError, TimeoutError):
+                code, data, ctype = gpu_json(502, "GPU node service not reachable")
+        self._send(code, data, ctype)
+
+    def do_GET(self):  # noqa: N802
+        if not self.check_dash_auth():
+            self._auth_required()
+            return
+        path = self.path.split("?", 1)[0]
+        if path.startswith(GPU_PROXY_PREFIX):
+            self.handle_gpu_proxy("GET")
+            return
+        if path.startswith("/avatars/"):
+            name = path[len("/avatars/"):]
+            if SAFE_AVATAR.match(name):
+                target = (AVATAR_DIR / name).resolve()
+                if target.parent == AVATAR_DIR.resolve() and target.is_file():
+                    self._send(200, target.read_bytes(), "image/svg+xml", "public, max-age=3600")
+                    return
+            self.send_error(404)
+            return
+        if path.startswith("/assets/medianet/"):
+            name = path[len("/assets/medianet/"):]
+            if SAFE_ASSET.match(name):
+                target = (ASSET_DIR / name).resolve()
+                if target.parent in (ASSET_DIR.resolve(), (ASSET_DIR / "fonts").resolve()) and target.is_file():
+                    ctype = "image/webp" if name.endswith(".webp") else "font/woff2"
+                    self._send(200, target.read_bytes(), ctype, "public, max-age=3600")
+                    return
+            self.send_error(404)
+            return
+        if path.startswith("/api/status"):
+            payload = json.dumps(collect(), indent=2, ensure_ascii=False).encode()
+            self._send(200, payload, "application/json; charset=utf-8")
+            return
+        if path.startswith("/healthz"):
+            self._send(200, b"ok\n", "text/plain; charset=utf-8")
+            return
+        if path not in ("/", "/index.html"):
+            self.send_error(404)
+            return
+        self._send(200, page(collect()).encode("utf-8"), "text/html; charset=utf-8")
+
+    def do_POST(self):  # noqa: N802
+        if not self.check_dash_auth():
+            self._auth_required()
+            return
+        self.handle_gpu_proxy("POST")
+
+    def do_PUT(self):  # noqa: N802
+        if not self.check_dash_auth():
+            self._auth_required()
+            return
+        self.handle_gpu_proxy("PUT")
+
+    def do_DELETE(self):  # noqa: N802
+        if not self.check_dash_auth():
+            self._auth_required()
+            return
+        self.handle_gpu_proxy("DELETE")
+
+    def do_PATCH(self):  # noqa: N802
+        if not self.check_dash_auth():
+            self._auth_required()
+            return
+        self.handle_gpu_proxy("PATCH")
+
+    def do_HEAD(self):  # noqa: N802
+        if not self.check_dash_auth():
+            self._auth_required()
+            return
+        self.handle_gpu_proxy("HEAD")
+
+    def do_OPTIONS(self):  # noqa: N802
+        if not self.check_dash_auth():
+            self._auth_required()
+            return
+        self.handle_gpu_proxy("OPTIONS")
+
+    def log_message(self, fmt: str, *args) -> None:
+        sys.stderr.write("%s - %s\n" % (self.address_string(), fmt % args))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Home-lab swarm dashboard")
+    parser.add_argument("--bind", default=os.environ.get("SWARM_DASH_BIND", "0.0.0.0"))
+    parser.add_argument("--port", type=int, default=int(os.environ.get("SWARM_DASH_PORT", "8099")))
+    args = parser.parse_args()
+    server = ThreadingHTTPServer((args.bind, args.port), Handler)
+    print(f"swarm dashboard on http://{args.bind}:{args.port}/ (db={DB_PATH})", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
