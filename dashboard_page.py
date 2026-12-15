@@ -807,27 +807,27 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 @media(prefers-reduced-motion:reduce){.bk{transition:none}}
 </style>
 <style id="achievements-css">
-/* Achievements: five measured awards. Colours come from the theme tokens, so light and dark both read. */
+/* Achievements: twenty-five measured awards. Colours come from the theme tokens, so light and dark both read. */
 .ach-head{display:flex;justify-content:space-between;align-items:flex-end;gap:12px;flex-wrap:wrap;margin-bottom:16px}
 .ach-head p{margin:4px 0 0;color:var(--muted-foreground);font-size:13px}
-.ach-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,250px),1fr));gap:16px}
-.ach-card{--c:var(--primary);position:relative;overflow:hidden;border:1px solid color-mix(in srgb,var(--c) 38%,var(--border));border-radius:14px;padding:18px;background:radial-gradient(120% 90% at 100% 0%,color-mix(in srgb,var(--c) 16%,transparent),transparent 60%),var(--card);display:grid;gap:10px;align-content:start;min-width:0}
-.ach-card.zeus{--c:var(--warning)}.ach-card.hammer{--c:var(--coral)}.ach-card.aegis{--c:var(--cyan)}.ach-card.falcon{--c:var(--purple)}.ach-card.atlas{--c:var(--success)}
-.ach-top{display:flex;align-items:center;gap:12px}
-.ach-ico{flex:none;width:44px;height:44px;border-radius:12px;display:grid;place-items:center;color:var(--c);background:color-mix(in srgb,var(--c) 15%,transparent);border:1px solid color-mix(in srgb,var(--c) 40%,transparent)}
-.ach-ico svg{width:24px;height:24px}
-.ach-top h3{margin:0;font-size:17px;letter-spacing:-.01em}.ach-top small{display:block;color:var(--muted-foreground);font-size:12px}
-.ach-win{display:flex;align-items:baseline;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:10px 0 2px;border-top:1px dashed var(--border)}
-.ach-name{font-size:15px;font-weight:700;overflow-wrap:anywhere;min-width:0}
-.ach-val{font-size:30px;font-weight:800;letter-spacing:-.03em;color:var(--c);font-variant-numeric:tabular-nums;white-space:nowrap}.ach-val small{font-size:13px;font-weight:600;color:var(--muted-foreground);margin-left:4px}
-.ach-meta{font-size:12px;color:var(--muted-foreground);display:flex;flex-wrap:wrap;gap:4px 12px}.ach-meta b{color:var(--foreground);font-variant-numeric:tabular-nums}
-.ach-runners{list-style:none;margin:0;padding:0;display:grid;gap:4px;font-size:12px}.ach-runners li{display:flex;flex-wrap:wrap;justify-content:space-between;gap:0 8px;color:var(--muted-foreground)}.ach-runners li span:first-child{flex:1 1 auto;min-width:0;overflow-wrap:anywhere;color:var(--foreground)}.ach-runners li span:last-child{white-space:nowrap}
-.ach-none{padding:12px;border:1px dashed var(--border);border-radius:10px;font-size:13px;color:var(--muted-foreground)}
-.ach-def{font-size:11.5px;color:var(--muted-foreground);margin:0;line-height:1.45}
-.ach-how{margin-top:auto;font-size:12px}.ach-how>summary{cursor:pointer;color:var(--muted-foreground);list-style:none;display:inline-flex;align-items:center;gap:6px;padding:2px 0}.ach-how>summary::-webkit-details-marker{display:none}
-.ach-how>summary::before{content:"i";display:inline-grid;place-items:center;width:15px;height:15px;border-radius:50%;border:1px solid currentColor;font-size:10px;font-weight:700;font-style:normal}
-.ach-how[open]>summary{color:var(--foreground);margin-bottom:6px}.ach-how>.ach-meta{margin-bottom:6px}
-.ach-bar{height:6px;border-radius:3px;background:var(--muted);overflow:hidden}.ach-bar i{display:block;height:100%;background:var(--c)}
+.ach-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,210px),1fr));gap:12px}
+.ach-card{--c:var(--primary);position:relative;overflow:hidden;border:1px solid color-mix(in srgb,var(--c) 38%,var(--border));border-radius:14px;padding:14px;background:radial-gradient(120% 90% at 100% 0%,color-mix(in srgb,var(--c) 14%,transparent),transparent 60%),var(--card);display:grid;gap:8px;align-content:start;min-width:0;cursor:help}
+.ach-card.zeus,.ach-card.k0{--c:var(--warning)}.ach-card.hammer,.ach-card.k1{--c:var(--coral)}.ach-card.aegis,.ach-card.k2{--c:var(--cyan)}.ach-card.falcon,.ach-card.k3{--c:var(--purple)}.ach-card.atlas,.ach-card.k4{--c:var(--success)}.ach-card.k5{--c:var(--blue)}
+.ach-top{display:flex;align-items:center;gap:10px}
+.ach-ico{flex:none;width:38px;height:38px;border-radius:11px;display:grid;place-items:center;color:var(--c);background:color-mix(in srgb,var(--c) 15%,transparent);border:1px solid color-mix(in srgb,var(--c) 40%,transparent)}
+.ach-ico svg{width:21px;height:21px}
+.ach-top>div{min-width:0}.ach-top h3{margin:0;font-size:16px;letter-spacing:-.01em}.ach-top small{display:block;color:var(--muted-foreground);font-size:11.5px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ach-win{display:grid;gap:2px;padding-top:8px;border-top:1px dashed var(--border);min-width:0}
+.ach-name{font-size:14px;font-weight:700;overflow-wrap:anywhere;min-width:0}
+.ach-val{font-size:28px;font-weight:800;letter-spacing:-.03em;color:var(--c);font-variant-numeric:tabular-nums;white-space:nowrap;line-height:1.1}.ach-val small{font-size:12px;font-weight:600;color:var(--muted-foreground);margin-left:4px}
+.ach-none{padding:8px 0 0;border-top:1px dashed var(--border);font-size:12.5px;color:var(--muted-foreground)}
+.ach-card.ach-empty{padding:10px 14px;gap:4px;opacity:.72;background:var(--card)}.ach-card.ach-empty .ach-ico{width:30px;height:30px;color:var(--muted-foreground);background:transparent;border-color:var(--border)}.ach-card.ach-empty .ach-ico svg{width:17px;height:17px}.ach-card.ach-empty .ach-top h3{font-size:14px}.ach-card.ach-empty .ach-none{padding-top:4px}
+.ach-bar{height:5px;border-radius:3px;background:var(--muted);overflow:hidden}.ach-bar i{display:block;height:100%;background:var(--c)}
+.fl-bdgs{display:flex;flex-wrap:wrap;align-items:center;gap:3px;min-height:20px}
+.fl-bdg{--tc:#b87333;display:inline-grid;place-items:center;min-width:20px;height:20px;padding:0 3px;border-radius:10px;font-size:11px;line-height:1;border:1px solid var(--tc);background:color-mix(in srgb,var(--tc) 14%,transparent);cursor:help}
+.fl-bdg.t-silver{--tc:#8c98a6}.fl-bdg.t-gold{--tc:#d4a017}.fl-bdg.t-platinum{--tc:#3fa7c4}.fl-bdg.t-legendary{--tc:#a45be8}
+.fl-bdg.more{font-size:10px;font-weight:700;color:var(--muted-foreground);border-color:var(--border);background:transparent}
+.fl-card.fl-idle .fl-bdgs{min-height:0}
 .ach-foot{margin-top:14px;font-size:12px;color:var(--muted-foreground)}
 </style>
 <style id="fleet-badges-css">
@@ -2680,8 +2680,20 @@ function flUnitHTML(u,epoch){
    +'<header><h4 title="'+esc(u.name+(u.tip?' · '+u.tip:''))+'">'+esc(u.name)+'</h4>'+flDoneHTML(u.done,u.key)+flPillDot(u.S)+'</header>'
    +(big?flJobsHTML(u,epoch):flSlotsHTML(u.used,u.slots))
    +flShelf(u.slot,u.inflight.map(x=>flChipHTML(x,epoch)).join(''),u.loaded,{extra:flPadBrick(u.pad,u.padModel,u.padWhy),dim:u.dim,lock:u.lock,note:u.note,compact:FL.compact})
-   +flGpusHTML(u)
+   +flGpusHTML(u)+flBadgeChips(u.name)
    +(!big&&u.tps!=null?'<div class="fl-foot"><span title="median over the last hour">'+Math.round(u.tps)+' tok/s</span></div>':'')+'</article>';
+}
+/* Earned badges of this machine / GPU / cafe PC (GET /gpu/badges/holders): at most 5 chips, then "+N"; names are in the tooltips. */
+var FBH={map:{}};
+function flBadgeChips(name){
+  const k=String(name||'').toLowerCase().trim().replace(/\s+/g,'-'),seen=new Set(),all=[];
+  for(const t of ['gpu','device'])for(const b of (FBH.map[t+':'+k]||[]))if(!seen.has(b.id)){seen.add(b.id);all.push(b)}
+  if(!all.length)return '';
+  const order=['legendary','platinum','gold','silver','bronze'];all.sort((a,b)=>order.indexOf(a.tier)-order.indexOf(b.tier));
+  const top=all.slice(0,5),rest=all.slice(5);
+  return '<div class="fl-bdgs" aria-label="'+esc(all.length+' badges earned: '+all.map(b=>b.name).join(', '))+'">'
+    +top.map(b=>'<span class="fl-bdg t-'+esc(b.tier)+'" title="'+esc(b.name+' ('+b.tier+') — '+b.desc)+'">'+esc(b.icon)+'</span>').join('')
+    +(rest.length?'<span class="fl-bdg more" title="'+esc(rest.map(b=>b.name+' ('+b.tier+')').join(', '))+'">+'+rest.length+'</span>':'')+'</div>';
 }
 const flCardHTML=(c,epoch)=>flUnitHTML(flHostUnit(c),epoch);
 const flPcCardHTML=(p,epoch,site,taken)=>flUnitHTML(flPcUnit(p,site,taken),epoch);
@@ -3319,7 +3331,7 @@ function bxLeave(el,rect){
   a.onfinish=a.oncancel=()=>{BX.ghosts.delete(g);g.remove()};
 }
 /* FLEET-BOXES-END */
-/* ACHIEVEMENTS-BEGIN: five awards measured from events.db (GET /gpu/achievements); no number is made up here. */
+/* ACHIEVEMENTS-BEGIN: twenty-five awards measured from events.db (GET /gpu/achievements); no number is made up here. */
 const ACH={data:null,window:'7d',loading:false,err:null};
 const ACH_ICON={
   zeus:'<path d="M13 2 4 14h7l-1 8 9-12h-7z" fill="currentColor"/>',
@@ -3327,22 +3339,51 @@ const ACH_ICON={
   aegis:'<path d="M12 2 4 5v6c0 5 3.5 9 8 11 4.5-2 8-6 8-11V5z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="m8.5 12 2.5 2.5 4.5-5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
   falcon:'<path d="M2 12c6-1 9-5 12-9 0 4-1 7-3 9l10 1-11 2c-2 3-5 5-8 6 2-3 3-5 3-7z" fill="currentColor"/>',
   atlas:'<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M3 12h18M12 3c3 3 3 15 0 18M12 3c-3 3-3 15 0 18" fill="none" stroke="currentColor" stroke-width="1.6"/>'};
-function achFmt(v,unit){if(v==null)return '—';return unit==='tok/s'||unit==='req/h'?(v>=100?Math.round(v):v.toFixed(1)):v.toFixed(1)}
+const ACH_I=(d,f)=>'<path d="'+d+'" fill="'+(f?'currentColor':'none')+'" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+Object.assign(ACH_ICON,{
+  hermes:ACH_I('M3 12h12M10 6l6 6-6 6M3 7h6M3 17h6'),
+  titan:ACH_I('M5 20V8l7-5 7 5v12M9 20v-6h6v6'),
+  lazarus:ACH_I('M12 3v10M8 7l4-4 4 4M5 21c0-4 3-6 7-6s7 2 7 6'),
+  kraken:ACH_I('M12 4c-4 0-6 3-6 6 0 2 1 3 1 5l-3 4M12 4c4 0 6 3 6 6 0 2-1 3-1 5l3 4M12 4v13'),
+  leviathan:ACH_I('M2 14c3-5 6-5 9-1s6 4 11-2M5 18c2 1 4 1 6 0'),
+  odysseus:ACH_I('M12 3v18M7 8c0-3 10-3 10 0 0 4-5 5-5 9'),
+  chronos:'<circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/>'+ACH_I('M12 7v5l3 2'),
+  nyx:ACH_I('M20 14A8 8 0 1 1 10 4a6 6 0 0 0 10 10z'),
+  eos:ACH_I('M3 18h18M7 18a5 5 0 0 1 10 0M12 4v4M5 8l2 2M19 8l-2 2'),
+  heracles:ACH_I('M4 9h4v6H4zM16 9h4v6h-4zM8 12h8M2 11v2M22 11v2'),
+  sisyphus:ACH_I('M3 20 14 9M14 9a4 4 0 1 0 5-5 4 4 0 0 0-5 5z'),
+  proteus:ACH_I('M4 6h6v6H4zM14 6h6v6h-6zM9 14h6v6H9z'),
+  pantheon:ACH_I('M3 9l9-5 9 5M5 9v9M9 9v9M15 9v9M19 9v9M3 20h18'),
+  halcyon:ACH_I('M2 12c3-4 6-4 10 0s7 4 10 0M2 17c3-3 6-3 10 0s7 3 10 0'),
+  daedalus:ACH_I('M3 20 9 10l4 5 8-11M15 4h6v6'),
+  argus:'<path d="M2 12c3-5 7-7 10-7s7 2 10 7c-3 5-7 7-10 7s-7-2-10-7z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="12" r="3" fill="currentColor"/>',
+  hestia:ACH_I('M3 11 12 4l9 7M5 10v10h14V10M10 20v-5h4v5'),
+  boreas:ACH_I('M12 3v18M4 7l16 10M20 7 4 17'),
+  themis:ACH_I('M12 3v17M6 20h12M4 8h16M4 8l-2 6a3 3 0 0 0 6 0zM20 8l-2 6a3 3 0 0 0 6 0z'),
+  mercury:ACH_I('M13 2 4 14h7l-1 8 9-12h-7zM3 6h5M2 10h4')});
+/* Holder kinds that show as a model chip, as "model on worker", or as plain text. */
+const ACH_MODEL=new Set(['zeus','atlas','kraken','odysseus','heracles','pantheon']),ACH_PAIR=new Set(['falcon','daedalus']);
+const ACH_INT=new Set(['titan','lazarus','kraken','leviathan','nyx','eos','heracles','sisyphus','proteus','pantheon','argus','hestia','hermes']);
+function achFmt(v,unit,id){if(v==null)return '—';if(ACH_INT.has(id))return fmtN(v);return unit==='tok/s'||unit==='req/h'?(v>=100?Math.round(v):v.toFixed(1)):v.toFixed(1)}
 function achRange(a){const f=t=>new Date(t*1000).toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});return f(a.since)+' → '+f(a.until)}
 /* A worker that history knows only by its old address is shown as a retired host, never as a raw URL. */
 const achName=n=>/^\w+:\/\/|^\d{1,3}(\.\d{1,3}){3}/.test(String(n||''))?'retired host':String(n==null?'':n);
-function achCardHTML(a){
-  const w=a.winner,isModel=a.id==='zeus'||a.id==='atlas',pct=a.unit.startsWith('%');
-  const nm=w?(isModel?modelBadge(w.name):a.id==='falcon'?modelBadge(w.model)+' <span class="muted">on '+esc(achName(w.worker))+'</span>':esc(achName(w.name))):'';
-  const n=w?(a.id==='aegis'?fmtN(w.available)+' of '+fmtN(w.samples)+' samples available':a.id==='falcon'?fmtN(w.samples)+' speed readings':a.id==='atlas'?fmtN(w.requests)+' requests':fmtN(w.ok)+' ok · '+fmtN(w.fail)+' failed'+(w.neutral?' · '+fmtN(w.neutral)+' not counted':'')):'';
-  return '<article class="ach-card '+esc(a.id)+'" data-k="'+esc(a.id)+'"><div class="ach-top"><span class="ach-ico"><svg viewBox="0 0 24 24" aria-hidden="true">'+(ACH_ICON[a.id]||'')+'</svg></span><div><h3>'+esc(a.title)+'</h3><small>'+esc(a.metric)+'</small></div></div>'
-   +(w?'<div class="ach-win"><span class="ach-name">'+nm+'</span><span class="ach-val">'+achFmt(w.value,a.unit)+'<small>'+esc(a.unit)+'</small></span></div>'
-      +(pct?'<div class="ach-bar" role="img" aria-label="'+esc(w.value+' '+a.unit)+'"><i style="width:'+Math.max(0,Math.min(100,w.value))+'%"></i></div>':'')
-      +'<div class="ach-meta"><span>'+esc(n)+'</span></div>'
-      +(a.runners_up.length?'<ol class="ach-runners" aria-label="Runners-up">'+a.runners_up.map((r,i)=>'<li><span title="'+esc(achName(r.name))+'">'+(i+2)+'. '+esc(achName(r.name))+'</span><span class="tnum" title="'+esc(a.unit)+'">'+achFmt(r.value,a.unit)+(pct?'%':' '+esc(a.unit))+' · n='+fmtN(r.samples)+'</span></li>').join('')+'</ol>':'')
-     :'<div class="ach-none">No winner in this window: no candidate reached '+fmtN(a.min_samples)+' samples ('+a.candidates+' candidate'+(a.candidates===1?'':'s')+' seen, '+fmtN(a.samples)+' samples in total).</div>')
-   +'<details class="ach-how"><summary>How it is measured</summary><div class="ach-meta"><span>Window <b>'+esc(achRange(a))+'</b></span><span>Samples <b>'+fmtN(a.samples)+'</b></span><span>Minimum <b>'+fmtN(a.min_samples)+'</b></span><span>Eligible <b>'+a.eligible+' / '+a.candidates+'</b></span></div>'
-   +'<p class="ach-def">'+esc(a.definition)+'</p></details></article>';
+/* All the explaining lives in the tooltip and aria-label: definition, window, samples, minimum, runners-up. */
+function achTip(a){
+  const w=a.winner,pct=a.unit.startsWith('%');
+  return [a.title+' — '+a.metric+(a.holder_type?' ('+a.holder_type+')':''),a.definition,
+    'Window '+achRange(a)+' · samples '+fmtN(a.samples)+' · minimum '+fmtN(a.min_samples)+' · eligible '+a.eligible+' of '+a.candidates,
+    w?'Winner: '+achName(w.name)+' '+achFmt(w.value,a.unit,a.id)+' '+a.unit+' (n='+fmtN(w.samples)+')':'No candidate reached the minimum.',
+    (a.runners_up||[]).map((r,i)=>(i+2)+'. '+achName(r.name)+' '+achFmt(r.value,a.unit,a.id)+' '+a.unit+' (n='+fmtN(r.samples)+')').join('; ')].filter(Boolean).join('\n');
+}
+function achCardHTML(a,i){
+  const w=a.winner,pct=a.unit.startsWith('%'),tip=achTip(a);
+  const nm=w?(ACH_MODEL.has(a.id)?modelBadge(w.name):ACH_PAIR.has(a.id)?modelBadge(w.model)+' <span class="muted">on '+esc(achName(w.worker))+'</span>':esc(achName(w.name))):'';
+  return '<article class="ach-card '+esc(a.id)+' k'+((i||0)%6)+(w?'':' ach-empty')+'" data-k="'+esc(a.id)+'" role="group" tabindex="0" title="'+esc(tip)+'" aria-label="'+esc(tip.replace(/\n/g,'. '))+'"><div class="ach-top"><span class="ach-ico"><svg viewBox="0 0 24 24" aria-hidden="true">'+(ACH_ICON[a.id]||'')+'</svg></span><div><h3>'+esc(a.title)+'</h3><small>'+esc(a.metric)+'</small></div></div>'
+   +(w?'<div class="ach-win"><span class="ach-name">'+nm+'</span><span class="ach-val">'+achFmt(w.value,a.unit,a.id)+'<small>'+esc(a.unit)+'</small></span></div>'
+      +(pct?'<div class="ach-bar" aria-hidden="true"><i style="width:'+Math.max(0,Math.min(100,w.value))+'%"></i></div>':'')
+     :'<div class="ach-none">No winner in this window</div>')
+   +'</article>';
 }
 function renderAchievements(){
   const box=$('#ach-grid');if(!box)return;
@@ -3350,7 +3391,7 @@ function renderAchievements(){
   if(!ACH.data){setHTML(box,'<div class="ach-none" data-k="wait">Loading measured awards…</div>');return}
   const d=ACH.data;
   if(d.available===false){setHTML(box,'<div class="ach-none" data-k="err">Events database unavailable'+(d.error?': '+esc(d.error):'')+'</div>');return}
-  setHTML(box,(d.awards||[]).map(achCardHTML).join(''));
+  setHTML(box,(d.awards||[]).map((a,i)=>achCardHTML(a,i)).join(''));
   setText($('#ach-foot'),'Measured from '+(d.source||'events')+' · '+fmtN(d.requests_counted)+' client requests in the window · refreshed '+new Date().toLocaleTimeString()+(ACH.err?' · last refresh failed: '+ACH.err:''));
 }
 async function loadAchievements(){
@@ -3500,6 +3541,8 @@ function fbReveal(a,more){
   clearTimeout(FB.t);FB.t=setTimeout(fbClose,9000);
 }
 function fbClose(){const ov=$('#fb-reveal');if(ov){ov.classList.add('hide');ov.innerHTML=''}clearTimeout(FB.t);setTimeout(fbNext,250)}
+async function fbHolders(){try{const r=await fbJSON('/gpu/badges/holders');FBH.map=r.holders||{}}catch(_){}}
+setTimeout(fbHolders,3000);setInterval(()=>{if(!document.hidden)fbHolders()},120000);
 $('#fb-window').onchange=e=>{FB.win=e.target.value;FB.lb=null;fbRender();fbLoad()};
 ['#fb-fcat','#fb-ftier','#fb-fstate'].forEach(s=>$(s).onchange=fbRender);
 $('#fb-shelves-more').onclick=()=>{FB.shelvesAll=!FB.shelvesAll;fbRender()};

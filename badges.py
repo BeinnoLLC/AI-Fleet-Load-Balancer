@@ -519,7 +519,8 @@ class BadgeEngine:
         base = 0.5 if r["min_fact"] else 0.0
         return ok, base + (1 - base) * prog, v, n, f"{_fmt(v)}/{_fmt(r['target'])} {r['unit']}"
 
-    def evaluate(self, facts: dict, now: Optional[float] = None, backfill: bool = False) -> list:
+    def evaluate(self, facts: dict, now: Optional[float] = None, backfill: bool = False,
+                 backfill_ids: frozenset = frozenset()) -> list:
         now = now if now is not None else time.time()
         new = []
         with self._db() as c:
@@ -534,7 +535,7 @@ class BadgeEngine:
                             continue
                         ev = {"fact": b["rule"]["fact"], "value": v, "target": b["rule"]["target"],
                               "unit": b["rule"]["unit"], "samples": s, "min_samples": b["rule"]["min"] or None,
-                              "backfill": backfill}
+                              "backfill": backfill or b["id"] in backfill_ids}
                         c.execute("INSERT OR IGNORE INTO awards VALUES(?,?,?,?,?)", (b["id"], h, n, now, json.dumps(ev)))
                         new.append({"badge": b["id"], "htype": h, "holder": n, "earned_at": now, "evidence": ev})
         return new
@@ -551,10 +552,16 @@ class BadgeEngine:
                 src.close()
             with self._db() as c:
                 first = self._meta(c, "evaluated_at") is None
+                known = self._meta(c, "catalogue_ids")
+            # Badges added to the catalogue after the first run find their holders in old history: mark those as
+            # backfill too, so a new catalogue never floods the screen with "unlocked just now".
+            fresh = (frozenset() if first else cat.ADDED_LATER) if known is None else \
+                frozenset(b["id"] for b in cat.BADGES) - frozenset(json.loads(known))
             facts = self.facts(now)
-            new = self.evaluate(facts, now, backfill=first)
+            new = self.evaluate(facts, now, backfill=first, backfill_ids=fresh)
             with self._db() as c:
                 self._set_meta(c, "evaluated_at", now if now is not None else time.time())
+                self._set_meta(c, "catalogue_ids", json.dumps(sorted(b["id"] for b in cat.BADGES)))
             self._facts = facts
             self.last_run = {"at": time.time(), "took_s": round(time.monotonic() - t0, 2), "events_rows": ne,
                              "health_rows": nhl, "test_rows": nt, "new_awards": len(new), "backfill": first}
@@ -612,6 +619,19 @@ class BadgeEngine:
             if b:
                 out.append({**a, "badge": self.public_badge(b, True)})
         return {"recent": out, "last_run": self.last_run}
+
+    def holders(self) -> dict:
+        """Earned badges per holder, best tier first: {"gpu:raider": [{id, name, icon, tier, desc}, ...]} (for Live cards)."""
+        rank = {t: i for i, t in enumerate(reversed(list(cat.TIERS)))}  # legendary first
+        out: dict = {}
+        for a in self.awards():
+            b = cat.BY_ID.get(a["badge"])
+            if b and a["htype"] != "fleet":
+                out.setdefault(f'{a["htype"]}:{a["holder"]}', []).append(
+                    ((rank[b["tier"]], -a["earned_at"]), {"id": b["id"], "name": b["name"], "icon": b["icon"],
+                                                          "tier": b["tier"], "desc": b["desc"]}))
+        out = {k: [x for _, x in sorted(v, key=lambda t: t[0])] for k, v in out.items()}
+        return {"holders": out, "last_run": self.last_run}
 
     def progress(self, holder: Optional[str] = None, htype: Optional[str] = None, limit: int = 12) -> dict:
         facts = getattr(self, "_facts", None) or self.facts()
@@ -792,6 +812,10 @@ def register(app, events_db: Callable[[], str], badges_db: str, live_name=None, 
     @app.get("/gpu/badges/recent")
     async def gpu_badges_recent(limit: int = 20):
         return await asyncio.to_thread(eng.recent, limit)
+
+    @app.get("/gpu/badges/holders")
+    async def gpu_badges_holders():
+        return await asyncio.to_thread(eng.holders)
 
     @app.get("/gpu/badges/progress")
     async def gpu_badges_progress(holder: str = "", htype: str = "", limit: int = 12):

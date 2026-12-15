@@ -52,6 +52,28 @@ for bid, name, icon, tier, n in (
     _b(bid, name, icon, tier, "milestone", F, "ok_all", ">=", n, "completed requests",
        f"The whole fleet completes {n:,} requests (all time).")
 
+# ---------------------------------------------------------------- milestones every holder reaches with time and use
+# Reachable by a model, a GPU worker, a machine and a Medianet cafe PC alike (W). A quiet PC earns these slowly,
+# never by being compared with a busier one. "First" badges need one measured event.
+_b("ten-up", "Ten Up", "🔟", "bronze", "milestone", W, "ok_all", ">=", 10, "completed requests",
+   "Complete 10 requests with a 2xx answer (all time).")
+_b("first-hour", "First Hour", "⏳", "bronze", "milestone", W, "busy_h_all", ">=", 1, "busy hours",
+   "One hour of successful generation time in total (parallel requests add up).")
+_b("ten-hours", "Ten Hours", "⌛", "silver", "milestone", W, "busy_h_all", ">=", 10, "busy hours",
+   "Ten hours of successful generation time in total.")
+_b("hundred-hours", "Hundred Hours", "🕰️", "gold", "milestone", W, "busy_h_all", ">=", 100, "busy hours",
+   "One hundred hours of successful generation time in total.")
+_b("century-days", "Hundred Days", "🗿", "platinum", "milestone", W, "days_active", ">=", 100, "active days",
+   "Completed requests on one hundred different days.")
+_b("ironclad", "Ironclad", "⛓️", "gold", "milestone", W, "best_streak", ">=", 500, "successes in a row",
+   "500 completed requests in a row without a failure (best run ever).")
+_b("first-night-job", "First Night Job", "🌃", "bronze", "milestone", W, "night_ok", ">=", 1, "requests 00-05h",
+   "A first completed request between midnight and 5 am.")
+_b("first-weekend-job", "First Weekend Job", "🎈", "bronze", "milestone", W, "weekend_ok", ">=", 1, "weekend requests",
+   "A first completed request on a Saturday or Sunday.")
+_b("on-the-grid", "On the Grid", "🔌", "bronze", "milestone", HW, "avail_run_h", ">=", 1, "hours in a row",
+   "One measured hour at least 95% available (online, ready, no user). Earned by machines and PCs that report health.")
+
 # ---------------------------------------------------------------- accuracy (success rate, min samples)
 _b("steady-hand", "Steady Hand", "🎯", "bronze", "accuracy", W, "acc_all", ">=", 90, "% success",
    "At least 90% success over all time (completed ÷ completed + failed).", "n_all", 50, "counted requests")
@@ -262,5 +284,8 @@ _b("night-and-day", "Night and Day", "☯️", "silver", "surprise", W, "night_d
    "requests at night and at dawn", "At least 50 completed requests between 00-05h and 50 between 05-08h.",
    hidden=True)
 
+# Added after the first release: databases that never recorded a catalogue snapshot treat these as backfill.
+ADDED_LATER = frozenset(("ten-up", "first-hour", "ten-hours", "hundred-hours", "century-days", "ironclad",
+                         "first-night-job", "first-weekend-job", "on-the-grid"))
 BY_ID = {b["id"]: b for b in BADGES}
 assert len(BY_ID) == len(BADGES), "duplicate badge id"

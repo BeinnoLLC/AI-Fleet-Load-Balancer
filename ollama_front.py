@@ -2422,7 +2422,7 @@ def _build_app() -> FastAPI:
 
     @app.get("/gpu/achievements")
     async def gpu_achievements(window: str = "7d"):
-        """Five measured awards (achievements.py). Staging reads the production events DB read-only."""
+        """Twenty-five measured awards (achievements.py). Staging reads the production events DB read-only."""
         import achievements
         if window not in achievements.WINDOWS:
             return JSONResponse({"error": "window must be one of " + ", ".join(achievements.WINDOWS)}, status_code=400)
