@@ -406,6 +406,73 @@ def cmd_pull(a, log=print):
     return cmd_seed(argparse.Namespace(from_store=stage, refs=a.refs, dry_run=False), log)
 
 
+# ----------------------------------------------------------------------------------------------- config file + nightly run
+def load_config(path):
+    """hub.yaml -> {"models": [...], "hosts": {name: {node, vram_gb, models, ports}}, "hub": ..., "logs": ...}. Needs PyYAML."""
+    try:
+        import yaml
+    except ImportError:
+        raise SystemExit("hub.yaml needs PyYAML (python3 -m pip install pyyaml)")
+    raw = yaml.safe_load(Path(path).read_text()) or {}
+    d = raw.get("defaults") or {}
+    if d.get("delete"):
+        raise SystemExit("defaults.delete must be false: the hub never deletes on a host")
+    hosts = {}
+    for name, h in (raw.get("hosts") or {}).items():
+        mp = h.get("models_path") or d.get("models_path")
+        if not mp or not h.get("ssh"):
+            continue                                        # incomplete host (e.g. sonic without a path): skipped, reported by the run
+        if h.get("delete"):
+            raise SystemExit(f"host {name}: delete must be false")
+        models = h.get("models", "all-that-fit")
+        hosts[name] = {"spec": f"{h['ssh']}:{mp}", "vram_gb": h.get("vram_gb"), "models": models, "ports": h.get("ports") or [11434]}
+    for name, h in (raw.get("hosts") or {}).items():
+        hosts.setdefault(name, None)
+    return {"models": list(raw.get("models") or []), "hosts": hosts, "hub": (raw.get("hub") or {}).get("store"),
+            "logs": (raw.get("hub") or {}).get("logs")}
+
+
+def host_busy_models(host_ip, ports):
+    """Model names currently loaded on a host's daemons (/api/ps): replacing a loaded model is deferred."""
+    busy = set()
+    for port in ports:
+        try:
+            with urllib.request.urlopen(f"http://{host_ip}:{port}/api/ps", timeout=4) as r:
+                busy |= {m.get("name") for m in json.load(r).get("models", [])}
+        except Exception:  # noqa: BLE001
+            pass
+    return busy
+
+
+def cmd_run(a, log=print):
+    """Nightly: pull listed models into the hub (staging download, only changed blobs are new), then deploy per host."""
+    cfg = load_config(a.config)
+    hub = Node(cfg["hub"] if (":" in str(cfg["hub"]) or not os.environ.get("FLEET_MODEL_HUB")) else os.environ["FLEET_MODEL_HUB"], ssh_opts()) \
+        if not os.environ.get("FLEET_MODEL_HUB") else hub_node()
+    rc = 0
+    if not a.no_download and cfg["models"]:
+        rc |= cmd_pull(argparse.Namespace(staging=a.staging, refs=cfg["models"]), log) if not a.dry_run else 0
+    for name, h in cfg["hosts"].items():
+        if h is None:
+            log(f"[{name}] skipped: no ssh/models_path in hub.yaml")
+            continue
+        refs = cfg["models"] if h["models"] == "all-that-fit" else list(h["models"] or [])
+        if not refs:
+            log(f"[{name}] no models listed")
+            continue
+        host = Node(h["spec"], ssh_opts())
+        ip = h["spec"].split("@")[-1].split(":")[0]
+        busy = host_busy_models(ip, h["ports"])
+        plan = plan_models(hub, host, refs, float(h["vram_gb"]) if h.get("vram_gb") else None)
+        for p in plan:
+            if p["state"] in ("copy", "manifest-only") and any(p["ref"] == b or p["ref"].split("/")[-1] == b for b in busy):
+                p["state"], p["reason"] = "deferred", "loaded on the host right now: next run"
+            log(f"[{name}] {p['ref']}: {p['state']}" + (f" - {p['reason']}" if p.get("reason") else ""))
+        res = apply_plan(hub, host, [p for p in plan if p["state"] != "deferred"], dry=a.dry_run, log=lambda s, n=name: log(f"[{n}]{s}"))
+        rc |= 1 if res["failed"] else 0
+    return rc
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -423,6 +490,11 @@ def main(argv=None):
     ft = sub.add_parser("fits")
     ft.add_argument("host")
     ft.add_argument("ref")
+    rn = sub.add_parser("run", help="nightly: download changes into the hub, deploy to hosts per hub.yaml")
+    rn.add_argument("--config", required=True)
+    rn.add_argument("--dry-run", action="store_true")
+    rn.add_argument("--no-download", action="store_true")
+    rn.add_argument("--staging", default="~/.cache/model-hub-staging")
     st = sub.add_parser("status")
     st.add_argument("host", nargs="?")
     a, rest = ap.parse_known_args(argv)
@@ -430,7 +502,7 @@ def main(argv=None):
         if not hasattr(a, "refs") or any(r.startswith("-") for r in rest):
             ap.error("unrecognized arguments: " + " ".join(rest))
         a.refs = list(a.refs) + rest
-    return {"seed": cmd_seed, "pull": cmd_pull, "sync": cmd_sync, "status": cmd_status, "fits": cmd_fits}[a.cmd](a)
+    return {"seed": cmd_seed, "pull": cmd_pull, "sync": cmd_sync, "status": cmd_status, "fits": cmd_fits, "run": cmd_run}[a.cmd](a)
 
 
 if __name__ == "__main__":
