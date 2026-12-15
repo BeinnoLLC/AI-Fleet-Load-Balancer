@@ -1990,7 +1990,7 @@ function testPresentation(r){
   if(!r)return {state:'idle',label:'Not tested',reason:'Run a test to check this model on this device.'};
   if(r.queued)return {state:'queued',label:'Queued',reason:'Waiting for an execution slot.'};
   if(r.running)return {state:'running',label:'Running',reason:r.pending?'Waiting for the server result.':'Test in progress.'};
-  const skipped=['skipped','cancelled','interrupted'].includes(r.status)||['cancelled','interrupted'].includes(r.error?.code);
+  const skipped=['skipped','cancelled','interrupted'].includes(r.status)||['cancelled','interrupted','not_applicable'].includes(r.error?.code);
   const reason=typeof r.error==='string'?r.error:r.error?.message||r.error?.code;
   if(skipped)return {state:'skipped',label:'Skipped',reason:reason||'This test did not complete.'};
   if(r.ok)return {state:'ok',label:'Passed',reason:r.operation==='embed'?'Embedding request completed.':'Model request completed.'};
