@@ -217,3 +217,54 @@ def test_upstream_4xx_reason_is_logged_and_passed_on(monkeypatch, tmp_path):
     assert r[0] == 400 and why in r[2].decode()
     assert any(e[3] == 400 and e[4] == f"upstream 400: {why}" for e in F.events(db, "request"))
 
+
+# ------------------------------------------------------------------ early first byte for editor streams
+
+def test_interactive_first_wait_knob(monkeypatch):
+    import cf_keepalive
+    monkeypatch.delenv("FLEET_INTERACTIVE_FIRST_BYTE_S", raising=False)
+    assert cf_keepalive.interactive_first_wait() == 5.0
+    monkeypatch.setenv("FLEET_INTERACTIVE_FIRST_BYTE_S", "0.5")
+    assert cf_keepalive.interactive_first_wait() == 0.5
+    monkeypatch.setenv("FLEET_INTERACTIVE_FIRST_BYTE_S", "junk")
+    assert cf_keepalive.interactive_first_wait() == 5.0
+
+
+def test_zed_stream_gets_first_byte_early_while_the_host_is_slow(monkeypatch, tmp_path):
+    """Keepalive interval 20 s (live default), editor first byte 0.3 s: an editor's stream is committed
+    after 0.3 s of silence; its non-streaming call and automation keep the 20 s interval.
+    (httpx's ASGITransport buffers whole responses, so the wait handed to cf_keepalive.run is checked.)"""
+    import cf_keepalive
+    from tests.test_cf_keepalive import M, SlowHost
+    seen = []
+    real_run = cf_keepalive.run
+
+    async def spy(make, k, **kw):
+        seen.append((k.fmt, kw.get("first_wait")))
+        return await real_run(make, k, **kw)
+    monkeypatch.setattr(cf_keepalive, "run", spy)
+    host = SlowHost(delay=0.6)
+    app, state, db = F.build(monkeypatch, tmp_path, [{"name": "sonic", "url": host.url, "slots": 1}],
+                             env={"FLEET_CF_KEEPALIVE_S": "20", "FLEET_INTERACTIVE_FIRST_BYTE_S": "0.3"})
+
+    async def go():
+        await F.start(app, state, wait_for=("sonic",))
+        try:
+            async with F.client(app) as c:
+                out = []
+                for body in ({"model": M, "messages": MSG, "stream": True}, {"model": M, "messages": MSG, "stream": False}):
+                    r = await c.post("/v1/chat/completions", headers=ZED, json=body)
+                    out.append((r.status_code, r.content))
+                r = await c.post("/v1/chat/completions", headers={"user-agent": "hermes-agent/1.0"},
+                                 json={"model": M, "messages": MSG, "stream": True})
+                out.append((r.status_code, r.content))
+                return out
+        finally:
+            await F.stop(state)
+    try:
+        (stream, nonstream, hermes) = asyncio.run(go())
+    finally:
+        host.close()
+    assert stream[0] == 200 and stream[1].startswith(b": keepalive\n\n"), stream[1][:200]   # committed at 0.3 s
+    assert nonstream[0] == 200 and hermes[0] == 200
+    assert seen == [("sse", 0.3), ("json", None)]   # Hermes never takes the keepalive path

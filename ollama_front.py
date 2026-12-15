@@ -3017,7 +3017,12 @@ def _build_app() -> FastAPI:
             return None
 
         request.state.cf_keepalive = True
-        return await cf_keepalive.run(lambda: _proxy(request), k, on_error=on_error, backend_down=backend_down)
+        first_wait = None
+        if k.fmt != "json" and fleet_lb.is_interactive(request.headers):
+            # an editor's stream: headers + a no-op chunk early, before its own first-byte timer fires
+            first_wait = min(cf_keepalive.interval(), cf_keepalive.interactive_first_wait())
+        return await cf_keepalive.run(lambda: _proxy(request), k, on_error=on_error, backend_down=backend_down,
+                                      first_wait=first_wait)
 
     async def _proxy(request: Request) -> StreamingResponse | Response:
         """_proxy_once with ONE failover retry on another host.

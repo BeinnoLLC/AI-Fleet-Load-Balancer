@@ -72,6 +72,18 @@ def interval() -> float:
         return 20.0
 
 
+def interactive_first_wait() -> float:
+    """Seconds of silence before an interactive editor's STREAMING request gets its 200 + first no-op
+    chunk (FLEET_INTERACTIVE_FIRST_BYTE_S, default 5). Editors and HTTP stacks run a first-byte /
+    headers timer that the 20 s Cloudflare interval could exceed while the request queues or a model
+    cold-loads; the validation errors that matter (unknown model, unsupported tools, cloud sign-in)
+    normally answer well within it and keep their real status. Non-streaming JSON keeps interval()."""
+    try:
+        return max(0.01, float(os.environ.get("FLEET_INTERACTIVE_FIRST_BYTE_S", "5")))
+    except ValueError:
+        return 5.0
+
+
 @dataclass(frozen=True)
 class Kind:
     api: str      # "ollama" | "openai"
