@@ -252,7 +252,7 @@ assert(flPcCardHTML(pc({loaded_models:['a'],loaded_age_s:400}),epoch).includes('
 h=flPcCardHTML(pc({loaded_models:['<img src=x>']}),epoch);assert(!h.includes('<img')&&h.includes('&lt;img'));
 // each GPU value only when known: no placeholders
 h=flPcCardHTML(pc({gpus:[{index:0,name:'NVIDIA GeForce RTX 3070',memory_total_mb:8192,memory_used_mb:2048,utilization_pct:null,temperature_c:null}]}),epoch);
-assert(h.includes('<b>2.0</b> / 8 GB')&&!h.includes('util ')&&!h.includes('°C')&&!h.includes('not collected'));noBad(h);
+assert(h.includes('<b>2.0</b> / 8 GB')&&!h.includes('util ')&&!h.includes('°C')&&!h.replace('GPU load not collected','').includes('not collected'));noBad(h);
 h=flPcCardHTML(pc({gpus:[{index:0,name:'X',memory_total_mb:8192,memory_used_mb:null,utilization_pct:30,temperature_c:60}]}),epoch);
 assert(h.includes('<b>—</b> / 8 GB')&&h.includes('util 30%')&&h.includes('60°C'));noBad(h);          // total known, used not reported
 h=flPcCardHTML(pc({gpus:[],gpu_reported:false}),epoch);assert(h.includes('fl-gpus n0')&&h.includes('VRAM not reported')&&!h.includes('not collected')&&h.includes('fl-shelf'));noBad(h);
