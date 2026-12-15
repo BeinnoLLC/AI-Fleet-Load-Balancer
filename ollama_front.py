@@ -361,6 +361,14 @@ def _interactive_max_wait() -> float:
         return 180.0
 
 
+def _site_requeue_max() -> int:
+    """How often one request may go back into the queue after a site's "all PCs busy" answer (FLEET_SITE_REQUEUE_MAX)."""
+    try:
+        return max(0, int(os.environ.get("FLEET_SITE_REQUEUE_MAX", "20")))
+    except ValueError:
+        return 20
+
+
 def _proxy_busy_retry_after() -> int:
     """Retry-After seconds advertised when the proxy sheds due to full capacity."""
     try:
@@ -1021,6 +1029,14 @@ def _build_app() -> FastAPI:
 
         def why(self):
             return f"fleet planner error ({self.error}); host capability could not be determined"
+
+    def _site_back_soon(plan):
+        """URL of a site controller that answered "all PCs busy" for this model moments ago (the short per-model
+        memory is still on), else None. Such a site is worth waiting for in the queue: it is not gone."""
+        for url, row in (getattr(plan, "report", None) or {}).items():
+            if "site refused this model recently" in str((row or {}).get("reason") or ""):
+                return url
+        return None
 
     def _fleet_fallback(model, hint, hermes, wait_s=20.0):
         """(url or None, plan) for a request no host can start right now.
@@ -2978,7 +2994,8 @@ def _build_app() -> FastAPI:
         request.state.failover_url = None
         request.state.site_refused_url = None
         failover_used = False
-        for attempt in (0, 1, 2):
+        attempt = requeues = 0
+        while True:
             tok = _EXCLUDE_URLS.set(frozenset(getattr(request.state, "tried", ())))
             try:
                 resp = await _proxy_once(request)
@@ -2988,6 +3005,7 @@ def _build_app() -> FastAPI:
                 bad = getattr(request.state, "chosen_url", None)
                 if not failover_used and attempt < 2 and bad:
                     failover_used = True
+                    attempt += 1
                     request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
                     events.log("routing", chosen_upstream="failover", model=None,
                                why=f"{bad} unreachable ({type(exc).__name__}); retrying on another host")
@@ -2996,22 +3014,35 @@ def _build_app() -> FastAPI:
             finally:
                 _EXCLUDE_URLS.reset(tok)
             refused = getattr(request.state, "site_refused_url", None)
-            if refused and attempt < 2:
-                # A site controller had no PC for this model: re-pick at once (next band);
-                # its health is untouched and its other models stay routable.
+            if refused:
                 request.state.site_refused_url = None
-                request.state.tried = set(getattr(request.state, "tried", ())) | {refused}
-                continue
+                left = (getattr(request.state, "queue_deadline", None) or 0.0) - time.monotonic()
+                if getattr(request.state, "site_requeue", False) and requeues < _site_requeue_max() and left > 0:
+                    # "Every PC is busy" is a capacity answer, not a failure: the request goes back into THIS queue
+                    # (the only one; the site holds nothing) for the rest of its normal wait. The site is not excluded
+                    # for this request: the short per-model memory (FLEET_SITE_MODEL_REFUSAL_TTL_S) keeps it out for a
+                    # moment, then it is a candidate again next to every other host.
+                    request.state.site_requeue = False
+                    request.state.requeued = True
+                    requeues += 1
+                    continue
+                request.state.site_requeue = False
+                if attempt < 2:
+                    # Out of queue time (or a whole-site yield): re-pick at once without that site;
+                    # its health is untouched and its other models stay routable.
+                    attempt += 1
+                    request.state.tried = set(getattr(request.state, "tried", ())) | {refused}
+                    continue
             bad = getattr(request.state, "failover_url", None)
             if bad and not failover_used and attempt < 2:
                 failover_used = True
+                attempt += 1
                 request.state.tried = set(getattr(request.state, "tried", ())) | {bad}
                 request.state.failover_url = None
                 events.log("routing", chosen_upstream="failover", model=None,
                            why=f"{bad} could not serve (peer error before first byte); retrying on another host")
                 continue
             return resp
-        return resp
 
     async def _proxy_once(request: Request) -> StreamingResponse | Response:
         pinned = getattr(request.state, "pinned_diagnostic", False)
@@ -3084,7 +3115,13 @@ def _build_app() -> FastAPI:
                     # weakest_capable marks every FULL host ineligible and returns None:
                     # all-full must queue fleet-wide, not 503 before admission runs.
                     fb, fb_plan = _fleet_fallback(model, hint, hermes_req, _proxy_queue_wait(request))
-                    if fb is not None:
+                    back = _site_back_soon(fb_plan) if fb is None else None
+                    if back is not None and (getattr(request.state, "queue_deadline", None) is None
+                                             or request.state.queue_deadline > time.monotonic()):
+                        # the only place with this model said "all PCs busy" a moment ago: wait for it in the queue
+                        target, selection_cap = back, None
+                        route_reason = "site busy a moment ago: waiting in the queue for one of its PCs"
+                    elif fb is not None:
                         target = UPSTREAM if fb == _queue_key(UPSTREAM, state["gpu"].snapshot()) else fb
                         selection_cap = None
                         route_reason = "every capable host busy: queueing fleet-wide"
@@ -3337,6 +3374,11 @@ def _build_app() -> FastAPI:
             cap = _target_cap(gpu, queue_target)
             queue = state.get("queue")
             wait_s = _proxy_queue_wait(request)
+            if getattr(request.state, "queue_deadline", None) is None:
+                request.state.queue_deadline = time.monotonic() + wait_s     # one queue budget per request
+            elif getattr(request.state, "requeued", False):
+                # back in the queue after a site's "all PCs busy": only what is left of the same budget
+                wait_s = max(0.0, min(wait_s, request.state.queue_deadline - time.monotonic()))
             prio = fleet_lb.classify_priority(request.headers, path)
             who = fleet_lb.client_key(request.headers, request.client.host if request.client else None)
             emit_route('queued')  # PASS K: entered real admission queue
@@ -3353,7 +3395,10 @@ def _build_app() -> FastAPI:
                 except Exception:
                     admit_box.pop("plan", None)
                 p0 = admit_box.get("plan")
-                if p0 is not None and not p0.candidates:
+                # A site that answered "all PCs busy" a moment ago is only out for a few seconds: wait for it in
+                # the queue instead of answering "no capable device" when it is the only place with this model.
+                site_back_soon = bool(wait_s > 0 and _site_back_soon(p0) is not None)
+                if p0 is not None and not p0.candidates and not site_back_soon:
                     # Nobody can run it at all (not merely busy): answer now instead of
                     # holding the caller for the whole queue window.
                     emit_route('error')
@@ -3514,7 +3559,15 @@ def _build_app() -> FastAPI:
                 refused_model = fleet_admission.is_site_refusal(status, text)
                 if refused_model or fleet_admission.is_site_yield(status, text):
                     gpu.end_request(queue_target, slot_token)
-                    emit_route('error')  # this attempt is over; the re-pick is a new route row
+                    if refused_model:
+                        # every PC busy: the request is still queued here, so its row goes back to "queued"
+                        # (no error row); _proxy puts it back into the admission queue
+                        route_start = route_pc = None
+                        emit_route('queued')
+                        request.state.route_previous_device = route_device
+                        request.state.site_requeue = True
+                    else:
+                        emit_route('error')  # this attempt is over; the re-pick is a new route row
                     ttl = fleet_admission.knobs()["site_refusal_ttl_s"]
                     if refused_model:
                         gpu.note_site_refusal(queue_target, model, ttl)
