@@ -135,7 +135,7 @@ def test_home_manual_uses_only_local_backend_and_maps_oom():
         return httpx.Response(500, json={"error": "CUDA out of memory"})
     out = run(body(device="server:home", controller=None), send, data, hosts)
     assert out["error"]["code"] == "insufficient_memory"
-    assert calls == ["http://home.invalid/api/tags", "http://home.invalid/api/show", "http://home.invalid/gpu/diagnostic/generate"]
+    assert calls == ["http://home.invalid/api/tags", "http://home.invalid/gpu/diagnostic/generate"]
     assert out["actual"]["device"] == "server:home"
 
 
@@ -149,7 +149,7 @@ def _caps_send(caps, calls, embed_vec=(0.1, 0.2, 0.3)):
             return httpx.Response(200, json={"embeddings": [list(embed_vec)]})
         if u.endswith("/api/tags"):
             return httpx.Response(200, json={"models": []})
-        return httpx.Response(500, json={"error": "generate must not be called"})
+        return httpx.Response(400, json={"error": "\"m\" does not support generate"})
     return send
 
 
@@ -159,7 +159,7 @@ def test_embedding_model_is_tested_with_embed_not_generate():
     calls = []
     out = run(body(device="server:home", controller=None), _caps_send(["embedding"], calls), data, hosts)
     assert out["ok"] is True and "vector length 3" in out["response"]
-    assert not any(c.endswith("/gpu/diagnostic/generate") for c in calls)
+    assert [c.rsplit("/", 1)[-1] for c in calls if not c.endswith("/api/tags")] == ["generate", "show", "embed"]
 
 
 def test_non_completion_model_is_skipped_not_failed():
@@ -168,7 +168,7 @@ def test_non_completion_model_is_skipped_not_failed():
     calls = []
     out = run(body(device="server:home", controller=None), _caps_send(["decision"], calls), data, hosts)
     assert out["error"]["code"] == "not_applicable"
-    assert not any(c.endswith("/gpu/diagnostic/generate") for c in calls)
+    assert all("home.invalid" in c for c in calls)   # only the selected endpoint is ever contacted
 
 
 def test_cloud_model_is_skipped_without_contacting_the_device():

@@ -355,26 +355,34 @@ async def run(body, data, hosts, client, upstream, staging=False, *, local_resps
                 out["digest"] = next((m.get("digest") for m in tags.json().get("models", []) if m.get("name") == body["model"]), None)
             except Exception:
                 pass
-            kind = await _model_kind(client, route[0], body["model"])
-            if kind == "embedding":
-                t_e = time.monotonic()
-                er = await client.post(route[0] + "/api/embed", headers=_DIAG_HEADERS, json={"model": body["model"], "input": "hello fleet"},
-                                       timeout=payload["timeout_s"], follow_redirects=False)
-                vec = ((er.json().get("embeddings") or [[]])[0]) if er.status_code < 400 else []
-                if not vec:
-                    return fail("diagnostic_http_error", "Embedding endpoint returned HTTP " + str(er.status_code) + " and no vector")
-                out["actual"]["model"] = body["model"]
-                out["ttft_ms"] = round((time.monotonic() - t_e) * 1000, 1)
-                out.update(ok=True, response=f"embedding vector length {len(vec)}", eval_count=None, prompt_eval_count=None)
-                return out
-            if kind == "other":
-                return fail("not_applicable", "Model does not generate text (no completion capability); nothing to test with a prompt")
+            async def not_a_text_model():
+                """Only after the selected endpoint answered 400: an embedding or 'decision' model cannot take a prompt.
+                Asks the same endpoint for the model's capabilities; returns a finished result or None (real error)."""
+                kind = await _model_kind(client, route[0], body["model"])
+                if kind == "embedding":
+                    t_e = time.monotonic()
+                    er = await client.post(route[0] + "/api/embed", headers=_DIAG_HEADERS, json={"model": body["model"], "input": "hello fleet"},
+                                           timeout=payload["timeout_s"], follow_redirects=False)
+                    vec = ((er.json().get("embeddings") or [[]])[0]) if er.status_code < 400 else []
+                    if not vec:
+                        return fail("diagnostic_http_error", "Embedding endpoint returned HTTP " + str(er.status_code) + " and no vector")
+                    out["actual"]["model"] = body["model"]
+                    out["ttft_ms"] = round((time.monotonic() - t_e) * 1000, 1)
+                    out.update(ok=True, response=f"embedding vector length {len(vec)}", eval_count=None, prompt_eval_count=None)
+                    return out
+                if kind == "other":
+                    return fail("not_applicable", "Model does not generate text (no completion capability); nothing to test with a prompt")
+                return None
             j = {}
             async with client.stream("POST", route[0] + path, headers=headers, json={
                     "manual": body.get("manual") is True, "model": body["model"], "prompt": str(body.get("prompt") or "Reply with OK")[:32000],
                     "stream": True, "options": {"num_predict": 128}}, timeout=payload["timeout_s"], follow_redirects=False) as r:
                 if 300 <= r.status_code < 400:
                     return fail("diagnostic_redirect", "Selected diagnostic endpoint returned a redirect; no alternate endpoint was contacted")
+                if r.status_code == 400:
+                    special = await not_a_text_model()
+                    if special is not None:
+                        return special
                 if r.status_code >= 400:
                     if r.status_code in (401, 403):
                         return fail("diagnostic_unauthorized", "Selected diagnostic endpoint rejected authentication (HTTP " + str(r.status_code) + ")")
