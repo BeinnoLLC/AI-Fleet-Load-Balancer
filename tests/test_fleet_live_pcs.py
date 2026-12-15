@@ -327,8 +327,8 @@ const pc=(o)=>({id:'medianet1',name:'medianet1',site:'medianet-vm',reported:true
 // --- PC card: GTX 1650 4 GB
 let h=flPcCardHTML(pc({}),epoch);
 assert(h.includes('fl-card')&&h.includes('data-k="medianet-vm/medianet1"')&&h.includes('data-anchor="medianet1"')&&h.includes('class="fl-card fl-anchor ws-'))   // the same card element as a home GPU host;
-assert(h.includes('>Ready<')&&h.includes('p-ok')&&h.includes('ws-available'));
-assert(h.includes('GPU 0 · GTX 1650')&&h.includes('<b>1.5</b> / 4 GB')&&h.includes('55°C')&&h.includes('util 40%')&&h.includes('fl-vram'));
+assert(h.includes('aria-label=\"Ready\"')&&h.includes('p-ok')&&h.includes('ws-available'));
+assert(h.includes('GTX 1650')&&h.includes('<b>1.5</b>/4 GB')&&h.includes('55°C')&&h.includes('GPU utilization 40%')&&h.includes('fl-vram'));
 assert(h.includes('fl-shelf')&&h.includes('data-slot="p:medianet-vm/medianet1"'));
 const visible=x=>x.replace(/title="[^"]*"/g,'').replace(/aria-label="[^"]*"/g,'');
 assert(!/not collected|in flight|slot capacity|waiting here|no recent route|tok\/s not|Loaded now|from route events/.test(visible(h)),h);
@@ -337,23 +337,23 @@ noBad(h);
 // --- in use: the running request is a task brick on the shelf, its model counts as loaded
 h=flPcCardHTML(pc({state:'in_use',inflight_count:1,inflight:[{request_id:'r1',short_id:'r1',model:'qwen3:4b',state:'started',gpu_index:null,elapsed_s:7,outcome:'routed',rerouted_from:null}],
   last_route:{outcome:'rerouted',model:'m',ts:1,device:'medianet1',pc:'medianet1'},models_status:'stale',models_age_s:300}),epoch);
-assert(h.includes('>Serving<')&&h.includes('ws-busy')&&h.includes('class="bk fb bk-run fb-c" data-k="r1"')&&h.includes('data-el="993.0"')&&h.includes('data-model="qwen3:4b"'));
+assert(h.includes('aria-label=\"Serving\"')&&h.includes('ws-busy')&&h.includes('class="bk fb bk-run fb-c" data-k="r1"')&&h.includes('data-el="993.0"')&&h.includes('data-model="qwen3:4b"'));
 assert(!/GPU not collected|tok\/s not collected|1 in flight/.test(visible(h)));
 assert(h.includes('stale, 5m old'));
 assert(flPcCardHTML(pc({models_status:'reported',gpus:[gpuT('X',8192,null,null,null)]}),epoch).includes('reported by controller, not verified'));
-assert(flPcCardHTML(pc({state:'online',inference_ready:false}),epoch).includes('>Online<'));
-assert(flPcCardHTML(pc({state:'user_active'}),epoch).includes('>In use by its user<'));
+assert(flPcCardHTML(pc({state:'online',inference_ready:false}),epoch).includes('aria-label=\"Online\"'));
+{const h=flPcCardHTML(pc({state:'user_active'}),epoch);assert(h.includes('fl-disabled')&&h.includes('title="In use by its user: fleet paused on this machine"')&&h.includes('aria-disabled="true"')&&!h.includes('fl-shelf')&&!h.includes('>In use by its user<')&&h.includes('data-ld="na"'));}
 // --- unreported temperature / utilisation / VRAM are left out
 h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',8192,2000,null,null)]}),epoch);
-assert(h.includes('<b>2.0</b> / 8 GB')&&h.includes('RTX 3070')&&!h.includes('°C')&&!h.includes('util '));
+assert(h.includes('<b>2.0</b>/8 GB')&&h.includes('RTX 3070')&&!h.includes('°C')&&!h.includes('util '));
 h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',null,null,null,null)]}),epoch);
 assert(h.includes('VRAM not reported')&&h.includes('fl-vram na'));noBad(h);                       // VRAM is always on the card (2026-12-15)
 // --- offline / placeholder: name, status, an empty dimmed shelf, nothing else
 h=flPcCardHTML(pc({state:'offline',online:false,gpus:[],gpu_reported:false,models_status:'offline',models_count:null}),epoch);
-assert(h.includes('>Offline<')&&h.includes('ws-offline')&&h.includes('fl-shelf dim')&&!h.includes('not collected'));noBad(h);
+assert(h.includes('aria-label=\"Offline\"')&&h.includes('ws-offline')&&h.includes('fl-shelf dim')&&!h.includes('not collected'));noBad(h);
 h=flPcCardHTML({id:'medianet11',name:'medianet11',site:'medianet-vm',reported:false,online:null,state:'not_reported',inference_ready:null,last_heartbeat:null,gpus:[],gpu_reported:false,
   models_count:null,models_status:'not_collected',models_read_at:null,models_age_s:null,slots:null,inflight_count:null,inflight:[],queue_depth:null,last_route:null},epoch);
-assert(h.includes('>No report<')&&!/not collected|In-flight/.test(visible(h)));noBad(h);
+assert(h.includes('aria-label=\"No report\"')&&!/not collected|In-flight/.test(visible(h)));noBad(h);
 // --- escaping
 h=flPcCardHTML(pc({name:'<b>x</b>',id:'a"b',site:'<i>s',gpus:[gpuT('<script>alert(1)</script>',4096,1,1,1)]}),epoch);
 assert(!h.includes('<script>')&&!h.includes('<b>x</b>')&&h.includes('&lt;b&gt;x&lt;/b&gt;')&&h.includes('&lt;script&gt;')&&!h.includes('data-k="<'));
@@ -370,15 +370,15 @@ g1.host.gpus[0].index=1;g0.host.gpus[0].index=0;
 h=flCardHTML(g0,epoch);
 assert.equal((h.match(/<article/g)||[]).length,1);
 assert(h.includes('class="fl-card fl-anchor ws-busy fl-big"')&&h.includes('data-k="Vulcan g0"')&&h.includes('<h4 title="Vulcan g0">Vulcan g0</h4>'),h);
-assert(!h.includes('fl-sec')&&h.includes('data-slot="h:Vulcan g0"')&&h.includes('GPU 0 · RTX 3060')&&h.includes('2 / 2')&&!h.includes('waiting')&&!h.includes('in flight'));
-assert((h.match(/class="bk fb /g)||[]).length===1&&h.includes('<b>5.9</b> / 12 GB')&&(h.match(/data-model="qwen3:8b"/g)||[]).length===1);noBad(h);
+assert(!h.includes('fl-sec')&&h.includes('data-slot="h:Vulcan g0"')&&h.includes('RTX 3060')&&h.includes('2/2')&&!h.includes('waiting')&&!h.includes('in flight'));
+assert((h.match(/class="bk fb /g)||[]).length===1&&h.includes('<b>5.9</b>/12 GB')&&(h.match(/data-model="qwen3:8b"/g)||[]).length===1);noBad(h);
 h=flCardHTML(g1,epoch);
-assert(h.includes('ws-available')&&h.includes('data-k="Vulcan g1"')&&h.includes('data-slot="h:Vulcan g1"')&&h.includes('GPU 1 · RTX 3060')&&h.includes('0 / 2')&&h.includes('40 tok/s'));
+assert(h.includes('ws-available')&&h.includes('data-k="Vulcan g1"')&&h.includes('data-slot="h:Vulcan g1"')&&h.includes('RTX 3060')&&h.includes('0 / 2')&&h.includes('40 tok/s'));
 // unknown slots: no slot bar, no placeholder
 const g1u={...g1,host:{...g1.host,slots:null,inflight:null,queue:{}},live:{...g1.live,slots:null,inflight_count:null,queue_depth:null}};
 h=flCardHTML(g1u,epoch);
 assert(!h.includes('not collected')&&!h.includes('class="fl-slots"'));
-assert(flCardHTML(g0,epoch,null,[]).includes('2 / 2'));
+assert(flCardHTML(g0,epoch,null,[]).includes('2/2'));
 // KPIs count every GPU host
 assert(flKpis({collected:{queue:true},queue:{depth:0,entries:[]},decisions:[]},[g0,g1]).includes('of 4 slots'));
 console.log('render ok');

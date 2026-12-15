@@ -339,7 +339,7 @@ const site={name:'medianet-vm',online:true,inflight:[],booked_count:1,slots:11};
 let h=flPcCardHTML(pc({inflight:[chip]}),epoch,site);
 assert(/class="bk fb bk-run fb-c" data-k="r1"/.test(h)&&h.includes('<span class="bk-n">gemma3:1b</span>')&&h.includes('data-el="985.0"'),h);
 assert(h.includes('data-slot="p:medianet-vm/medianet3"')&&!h.includes('bk-pad')&&!/\+\d+ running/.test(h),h);
-assert(h.includes('>Serving<')&&h.includes('ws-busy'));
+assert(h.includes('aria-label=\"Serving\"')&&h.includes('ws-busy'));
 
 // busy per the controller but the request is not named yet: a landing pad in the running colour with the model the
 // waiting requests share -- never the grey "+1 running" count, and never a second request brick

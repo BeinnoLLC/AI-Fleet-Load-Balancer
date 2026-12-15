@@ -728,12 +728,16 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-job .fl-jt b,.fl-job .fl-js b{font-size:.98rem}
 .fl-job .fl-jst{color:var(--muted-foreground)}
 .fl-jmodel{font:600 .95rem/1.3 "Geist Mono",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}.fl-nojob{font-size:.82rem;color:var(--muted-foreground)}
-.fl-stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(96px,1fr));gap:10px 16px;margin:0}
 .fl-stats>div{min-width:0}.fl-stats dt{font-size:.68rem;text-transform:uppercase;letter-spacing:.05em;color:var(--muted-foreground);margin:0}
 .fl-stats dd{margin:2px 0 0;font-size:.92rem;font-weight:600;font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fl-stats dd.fl-lr{white-space:normal;font-size:.84rem;line-height:1.35}.fl-stats dd small{font-weight:400;color:var(--muted-foreground)}
 @media(max-width:460px){.fl-job{grid-template-columns:minmax(0,1fr) auto}}
-.pill.p-info::before{background:var(--blue)}.pill.p-dim::before{background:var(--muted-foreground)}
+.pill.p-info::before{background:var(--blue)}.pill.dot{padding:0;border:0;background:none;width:14px;height:14px;justify-content:center;gap:0}.pill.dot::before{width:9px;height:9px}
+.fl-stats{display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin:0}.fl-st{display:inline-flex;align-items:center;gap:5px;font-variant-numeric:tabular-nums;white-space:nowrap}.fl-st i[aria-hidden]{font-style:normal;color:var(--muted-foreground);font-size:.78rem}.fl-st b{font-size:.92rem}.fl-st small{color:var(--muted-foreground);max-width:12ch;overflow:hidden;text-overflow:ellipsis}
+.fl-sd{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--muted-foreground)}.fl-sd-running{background:var(--success)}.fl-sd-starting,.fl-sd-cold-load{background:var(--warning)}.fl-sd-failed{background:var(--destructive)}
+/* disabled (yielded to its user) tile: shaded, desaturated, name stays readable, reason in the tooltip */
+.fl-card.fl-disabled{cursor:not-allowed;gap:6px;border-top-color:var(--line2);background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--foreground) 5%,var(--card)) 0 7px,color-mix(in srgb,var(--foreground) 9%,var(--card)) 7px 14px);filter:grayscale(.9)}
+.fl-card.fl-disabled header h4{color:var(--foreground)}.fl-card.fl-disabled .fl-gpus{opacity:.55}.pill.p-dim::before{background:var(--muted-foreground)}
 .fl-done{margin-left:auto;margin-right:8px;font-size:.7rem;font-weight:600;color:var(--muted-foreground);background:var(--muted);border-radius:999px;padding:1px 8px;white-space:nowrap;align-self:center}.fl-done.dim{opacity:.6;font-weight:400}.fl-done .bad{color:var(--destructive,#e5484d)}
 .fl-done.fire{color:#ff9a3c;background:rgba(255,120,30,.14)}.fl-done.fire-3{color:#ffb15a}
 /* Fire: a glowing halo on a ::after layer (out of flow, no layout shift); only opacity animates */
@@ -2495,26 +2499,26 @@ function flGpuHTML(g,u,label){
   g=g||{};
   const used=flNum(g.memory_used_mb),tot=flNum(g.memory_total_mb),ut=flNum(g.utilization_pct),t=flNum(g.temperature_c);
   const pct=used!=null&&tot?flClampPct(100*used/tot):null,off=flFanLoad(g,u).src==='off';
-  const name=label||((g.index!=null?'GPU '+g.index:'GPU')+(g.name?' · '+shortGpuName(g.name):''));
-  const vram=used==null&&tot==null?'<span class="fl-vt">VRAM not reported</span>':'<span class="fl-vt"><span class="fl-vk">VRAM </span><b>'+flGB(used)+'</b> / '+flGBt(tot)+' GB</span>';
+  const multi=u&&u.gpus&&u.gpus.length>1,name=label||((multi&&g.index!=null?g.index+' · ':'')+(g.name?shortGpuName(g.name):'GPU'));
+  const vram=used==null&&tot==null?'<span class="fl-vt" title="VRAM not reported">—</span>':'<span class="fl-vt" title="VRAM used / total"><b>'+flGB(used)+'</b>/'+flGBt(tot)+' GB</span>';
   const lvl=off?'na':flLoadLevel(ut),vl=flLoadLevel(pct);
-  const lp=lvl==='na'?'<span class="fl-lp" title="'+esc(off?flFanLoad(g,u).why:Object.keys(g).length?'GPU load not collected':'no GPU reported')+'">—</span>':'<span class="fl-lp" title="GPU utilization">'+Math.round(ut)+'%</span>';
+  const lp=lvl==='na'?'<span class="fl-lp" title="'+esc(off?flFanLoad(g,u).why:Object.keys(g).length?'GPU load not collected':'no GPU reported')+'">—</span>':'<span class="fl-lp" title="GPU utilization '+Math.round(ut)+'%" aria-label="GPU utilization '+Math.round(ut)+' percent">'+Math.round(ut)+'%</span>';
   return '<div class="fl-gpu '+(flTempCls(t)||'t-na')+(off?' off':'')+'" data-ld="'+lvl+'">'+'<span class="fl-gcol">'+flGfxHTML(g,u,name,pct,vl)+lp+'</span>'
    +'<span class="fl-gname"'+(g.name?' title="'+esc(g.name)+'"':'')+'>'+esc(name)+'</span>'
    +'<b>'+(t!=null?'<span class="fl-temp '+(t>=85?'bad':t>=75?'warn':'')+'">'+Math.round(t)+'°C</span>':'')+'</b>'
-   +'<span class="fl-vtxt">'+vram+(ut!=null?'<span class="fl-ut"> · util '+Math.round(ut)+'%</span>':'')+'</span>'
+   +'<span class="fl-vtxt">'+vram+'</span>'
    +'<span class="fl-vram'+(pct==null?' na':'')+'" data-vl="'+vl+'"><i style="width:'+(pct==null?0:pct.toFixed(1))+'%"></i></span></div>';
 }
 /* Every machine shows its GPUs (a placeholder card when none is reported) and, with several GPUs, the machine total. */
 function flGpusHTML(u){
   const gs=(u.gpus||[]).filter(g=>g&&typeof g==='object');
-  if(!gs.length)return '<div class="fl-gpus n0">'+flGpuHTML({},u,'GPU not reported')+'</div>';
+  if(!gs.length)return '<div class="fl-gpus n0">'+flGpuHTML({},u,'no GPU')+'</div>';
   let tot='';
   if(gs.length>1){
     const us=gs.map(g=>flNum(g.memory_used_mb)),ts=gs.map(g=>flNum(g.memory_total_mb));
     const su=us.some(v=>v!=null)?us.reduce((a,v)=>a+(v||0),0):null,st=ts.some(v=>v!=null)?ts.reduce((a,v)=>a+(v||0),0):null;
     const part=us.some(v=>v==null)||ts.some(v=>v==null),pct=su!=null&&st?flClampPct(100*su/st):null;
-    tot='<div class="fl-vtot" title="'+esc(gs.length+' GPUs'+(part?' · some GPUs do not report VRAM, the total covers the ones that do':''))+'"><span>Machine VRAM · '+gs.length+' GPUs</span><b>'+flGB(su)+' / '+flGBt(st)+' GB'+(part?'*':'')+'</b>'
+    tot='<div class="fl-vtot" title="'+esc(gs.length+' GPUs'+(part?' · some GPUs do not report VRAM, the total covers the ones that do':''))+'"><span title="Machine VRAM, '+gs.length+' GPUs">Σ</span><b>'+flGB(su)+'/'+flGBt(st)+' GB'+(part?'*':'')+'</b>'
      +'<span class="fl-vram'+(pct==null?' na':'')+'" data-vl="'+flLoadLevel(pct)+'"><i style="width:'+(pct==null?0:pct.toFixed(1))+'%"></i></span></div>';
   }
   return '<div class="fl-gpus n'+Math.min(gs.length,4)+'">'+gs.map(g=>flGpuHTML(g,u)).join('')+tot+'</div>';
@@ -2548,6 +2552,7 @@ function flMemberData(m){
   return {h,l,slots:flNum(l&&l.slots)??flNum(h&&h.slots),used:flNum(l&&l.inflight_count)??flNum(h&&h.inflight),
     q:flNum(l&&l.queue_depth)??flNum(h&&h.queue&&h.queue.depth),perf:h&&h.perf||{}};
 }
+const flPillDot=s=>'<span class="pill '+s.cls+' dot" role="img" aria-label="'+esc(s.txt)+'" title="'+esc(s.txt+(s.tip?' · '+s.tip:''))+'"></span>';
 const flPill=s=>'<span class="pill '+s.cls+'"'+(s.tip?' title="'+esc(s.tip)+'"':'')+'>'+esc(s.txt)+'</span>';
 /* Loaded models plus every model running here (a running model is resident even before /api/ps catches up). */
 const flCanon=n=>String(n||'').replace(/-ctx\d+k$/,'').replace(/:latest$/,'');
@@ -2568,8 +2573,8 @@ const flFireCls=key=>{const t=flFire.get(key);return t?' fl-fire fl-fire-'+t:''}
 function flFireMap(items){return new Map(items.filter(([k,n])=>Number.isFinite(n)&&n>=FL_FIRE_MIN).sort((a,b)=>b[1]-a[1]).slice(0,FL_FIRE_TOP).map(([k,n])=>[k,flFireTier(n)]))}
 function flDoneHTML(d,key){
   if(!d||!['today','day','failed_today','failed_day'].every(k=>Number.isFinite(d[k])))return '<span class="fl-done dim" title="completed count unavailable">✓ —</span>';
-  const f=d.failed_today>0?' <span class="bad">· '+d.failed_today+' failed</span>':'',fire=flFire.get(key),rc=Number.isFinite(d.recent)?' · '+d.recent+' in the last 15 min':'';
-  return '<span class="fl-done'+(fire?' fire fire-'+fire:'')+'" title="'+esc(d.today+' completed today · '+d.day+' in the last 24 h · '+d.failed_today+' failed today · '+d.failed_day+' failed in 24 h'+rc)+'">'+(fire?'🔥 ':'')+'✓ '+d.today+' today'+f+'</span>';
+  const fire=flFire.get(key),rc=Number.isFinite(d.recent)?' · '+d.recent+' in the last 15 min':'';
+  return '<span class="fl-done'+(fire?' fire fire-'+fire:'')+'" title="'+esc(d.today+' completed today · '+d.day+' in the last 24 h · '+d.failed_today+' failed today · '+d.failed_day+' failed in 24 h'+rc)+'">'+(fire?'🔥 ':'')+'✓ '+d.today+(d.failed_today>0?' <span class="bad">· '+d.failed_today+' ✗</span>':'')+'</span>';
 }
 function flHostUnit(c){
   const d=flMemberData(c),l=d.l,h=d.h,inflight=(l&&l.inflight)||[];
@@ -2578,7 +2583,7 @@ function flHostUnit(c){
   return {key:c.key,name:c.name,anchor:c.key,slot:'h:'+c.name,S:h?workerState(h):{key:'unknown',cls:'p-dim',txt:'No report'},
     used:d.used,slots:d.slots,inflight,pad,padModel:pad===1&&loaded.length===1?loaded[0]:null,padWhy:'its route event has not reached the feed yet',
     loaded,gpus:h?(h.gpus||[]):[],tps:flNum(d.perf.tok_s_p50),tpsNote:'median over the last hour',tip:'',dim:false,lock:null,note:'',
-    done:(l&&l.completed)||null,last:null,q:flNum(l&&l.queue_depth)};
+    done:(l&&l.completed)||null,last:null,q:flNum(l&&l.queue_depth),yieldWhy:h&&h.yield_reason?String(h.yield_reason):''};
 }
 function flPcUnit(p,site,taken){
   const S=flPcStatus(p),up=p.reported&&p.state!=='offline'&&p.state!=='unknown';
@@ -2588,9 +2593,10 @@ function flPcUnit(p,site,taken){
     loaded:flLoadedNames(p.loaded_models||[],(p.inflight||[]).map(x=>x.model)),gpus:p.gpus||[],tps:flNum(p.tokens_per_s)??tps,
     slotsRule:flNum(p.slots_rule),slotsNote:p.slots_rule_note||'',tpsNote:flNum(p.tokens_per_s)!=null?'speed of its last finished request':'median over the last hour',done:p.completed||null,last:p.last_route||null,q:flNum(p.queue_depth),
     tip:[p.site,ml==='models not collected'?null:ml,p.inflight_source?'in flight from '+p.inflight_source:null].filter(Boolean).join(' · '),
-    dim:!!locked||!up,lock:locked,note:p.loaded_models!=null&&age!=null&&age>90?'as of '+flPcAge(age):''};
+    dim:!!locked||!up,lock:locked,note:p.loaded_models!=null&&age!=null&&age>90?'as of '+flPcAge(age):'',yieldWhy:p.yield_reason?String(p.yield_reason):''};
 }
-const flJobModel=m=>'<b class="fl-jmodel" title="'+esc((m||'model not named')+' · model running now')+'">'+esc(m?modelLabel(m):'model not named')+'</b>';
+const flStDot=w=>'<span class="fl-jst" role="img" aria-label="'+esc(w)+'" title="'+esc(w)+'"><i class="fl-sd fl-sd-'+esc(w.replace(' ','-'))+'"></i></span>';
+const flJobModel=m=>'<b class="fl-jmodel" title="'+esc((m||'model not named')+' · model running now')+'">'+esc(m?modelLabel(m):'?')+'</b>';
 const flAgo=ts=>Number.isFinite(ts)?dur(Date.now()/1000-ts)+' ago':null;
 /* What a busy machine is doing right now: one row per request (model, elapsed, speed, state), then the numbers that matter. */
 function flJobsHTML(u,epoch){
@@ -2598,21 +2604,29 @@ function flJobsHTML(u,epoch){
   let rows=u.inflight.map(c=>{const el=flNum(c.elapsed_s)||0;
     return '<div class="fl-job" data-k="job-'+esc(c.request_id||c.short_id||c.started_at)+'"><span>'+flJobModel(c.model)+'</span>'
      +'<span class="fl-jt" title="time since the request started">⏱ <b data-el="'+(epoch-el).toFixed(1)+'">'+dur(el)+'</b></span><span class="fl-js">'+spd(c)+'</span>'
-     +'<span class="fl-jst">'+(c.state==='routed'?'starting':c.outcome==='cold_load'?'cold load':'running')+'</span></div>'}).join('');
-  if(u.pad>0)rows+='<div class="fl-job pad" data-k="job-pad" title="'+esc(u.padWhy)+'"><span>'+(u.padModel?flJobModel(u.padModel):'<span class="fl-nojob">A task is running here</span>')+(u.pad>1?' ×'+u.pad:'')
-     +'</span><span class="fl-jt">⏱ <b>—</b></span><span class="fl-js">'+(u.tps!=null?'<span title="'+esc(u.tpsNote||'')+'">~<b>'+Math.round(u.tps)+' tok/s</b></span>':'<b>— tok/s</b>')+'</span><span class="fl-jst">running</span></div>';
+     +flStDot(c.state==='routed'?'starting':c.outcome==='cold_load'?'cold load':'running')+'</div>'}).join('');
+  if(u.pad>0)rows+='<div class="fl-job pad" data-k="job-pad" title="'+esc(u.padWhy)+'"><span>'+(u.padModel?flJobModel(u.padModel):'<span class="fl-nojob" title="A task is running here">running</span>')+(u.pad>1?' ×'+u.pad:'')
+     +'</span><span class="fl-jt">⏱ <b>—</b></span><span class="fl-js">'+(u.tps!=null?'<span title="'+esc(u.tpsNote||'')+'">~<b>'+Math.round(u.tps)+' tok/s</b></span>':'<b>— tok/s</b>')+'</span>'+flStDot('running')+'</div>';
   const used=u.used!=null?u.used:(u.inflight.length+(u.pad||0)),q=u.q!=null?u.q:u.qLocal,last=u.last||u.lastSeen;
-  const lastTxt=last?esc(last.outcome||'route')+' · '+esc(modelLabel(last.model||''))+(Number.isFinite(last.ts)?' · <small>'+esc(flAgo(last.ts))+'</small>':''):'<small>none yet</small>';
-  const stats='<dl class="fl-stats"><div><dt>In flight</dt><dd'+(u.slots==null&&u.slotsRule!=null?' title="'+esc(u.slotsNote||'')+'"':'')+'>'+used+' / '+(u.slots!=null?u.slots:u.slotsRule!=null?u.slotsRule:'—')+'</dd></div>'
-    +'<div><dt>Queue</dt><dd title="queued for this machine'+(u.qAll!=null?' · '+u.qAll+' queued in the whole fleet':'')+'">'+(q!=null?q:'—')+(u.qAll!=null?' <small>· fleet '+u.qAll+'</small>':'')+'</dd></div>'
-    +'<div><dt>Speed</dt><dd title="'+esc(u.tpsNote||'')+'">'+(u.tps!=null?Math.round(u.tps)+' tok/s':'—')+'</dd></div>'
-    +'<div><dt>Last route</dt><dd class="fl-lr" title="the last request this machine finished or failed">'+lastTxt+'</dd></div></dl>';
+  const slotsN=u.slots!=null?u.slots:u.slotsRule!=null?u.slotsRule:null,lrOk=last&&(last.outcome==='finished'||last.outcome==='routed'||last.outcome==='ok'||last.state==='finished');
+  const stats='<div class="fl-stats">'
+    +'<span class="fl-st" title="'+esc('In flight '+used+(slotsN!=null?' of '+slotsN+' slots':'')+(u.slots==null&&u.slotsRule!=null?' · '+(u.slotsNote||''):''))+'" aria-label="'+esc('In flight '+used+(slotsN!=null?' of '+slotsN:''))+'"><i aria-hidden="true">▶</i><b>'+used+'/'+(slotsN!=null?slotsN:'—')+'</b></span>'
+    +'<span class="fl-st" title="queued for this machine'+(u.qAll!=null?' · '+u.qAll+' queued in the whole fleet':'')+'" aria-label="'+esc('Queue '+(q!=null?q:'unknown'))+'"><i aria-hidden="true">☰</i><b>'+(q!=null?q:'—')+'</b></span>'
+    +'<span class="fl-st fl-lr" title="'+esc(last?'Last route: '+(last.outcome||'route')+' · '+(last.model||'')+(Number.isFinite(last.ts)?' · '+flAgo(last.ts):''):'No route yet')+'" aria-label="'+esc(last?'Last route '+(last.outcome||'route'):'No route yet')+'"><i aria-hidden="true">↺</i>'+(last?'<i class="fl-sd fl-sd-'+(lrOk?'running':'failed')+'"></i><small>'+esc(modelLabel(last.model||''))+'</small>':'<small>—</small>')+'</span></div>';
   return '<div class="fl-jobs">'+(rows||'<div class="fl-nojob">Starting…</div>')+'</div>'+stats;
 }
+const FL_YIELD_DEFAULT='In use by its user: fleet paused on this machine';
+/* A machine yielded to its user is a disabled, shaded tile: name, neutral GPU art and the reason in a tooltip. No status text, no tasks. */
+function flDisabledHTML(u){
+  const why=u.yieldWhy?FL_YIELD_DEFAULT.split(':')[0]+' · '+u.yieldWhy:FL_YIELD_DEFAULT;
+  return '<article class="fl-card fl-anchor ws-user fl-disabled" aria-disabled="true" aria-label="'+esc(u.name+' · '+why)+'" title="'+esc(why)+'" data-k="'+esc(u.key)+'" data-anchor="'+esc(u.anchor)+'">'
+   +'<header><h4>'+esc(u.name)+'</h4></header><span class="fb-tasks" data-keep data-slot="'+esc(u.slot)+'" hidden></span>'+flGpusHTML(u)+'</article>';
+}
 function flUnitHTML(u,epoch){
+  if(u.S.key==='user')return flDisabledHTML(u);
   const big=!FL.compact&&(u.inflight.length>0||u.pad>0||u.S.key==='busy');   // a machine with work gets the big card with job details
   return '<article class="fl-card fl-anchor ws-'+u.S.key+(big?' fl-big':'')+flFireCls(u.key)+'" data-k="'+esc(u.key)+'" data-anchor="'+esc(u.anchor)+'">'
-   +'<header><h4 title="'+esc(u.name+(u.tip?' · '+u.tip:''))+'">'+esc(u.name)+'</h4>'+flDoneHTML(u.done,u.key)+flPill(u.S)+'</header>'
+   +'<header><h4 title="'+esc(u.name+(u.tip?' · '+u.tip:''))+'">'+esc(u.name)+'</h4>'+flDoneHTML(u.done,u.key)+flPillDot(u.S)+'</header>'
    +(big?flJobsHTML(u,epoch):flSlotsHTML(u.used,u.slots))
    +flShelf(u.slot,u.inflight.map(x=>flChipHTML(x,epoch)).join(''),u.loaded,{extra:flPadBrick(u.pad,u.padModel,u.padWhy),dim:u.dim,lock:u.lock,note:u.note,compact:FL.compact})
    +flGpusHTML(u)

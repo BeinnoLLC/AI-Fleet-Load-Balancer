@@ -243,7 +243,7 @@ NODE_LOADED = r"""
 // --- PC cards: loaded models are bricks on the card's shelf; unknown values are simply not shown
 let h=flPcCardHTML(pc({loaded_models:['qwen3:4b','gemma3:1b'],loaded_source:'controller report (Ollama /api/ps)',loaded_age_s:4}),epoch);
 assert(h.includes('class="fl-shelf"')&&h.includes('data-slot="p:medianet-vm/medianet1"')&&h.includes('data-model="qwen3:4b"')&&h.includes('data-model="gemma3:1b"')&&!h.includes('as of'));
-assert(h.includes('GPU 0 · GTX 1650')&&h.includes('55°C')&&h.includes('<b>1.5</b> / 4 GB')&&h.includes('util 40%')&&h.includes('fl-vram'));
+assert(h.includes('GTX 1650')&&h.includes('55°C')&&h.includes('<b>1.5</b>/4 GB')&&h.includes('GPU utilization 40%')&&h.includes('fl-vram'));
 assert(!/not collected|waiting here|Loaded now|none loaded/.test(h),h);
 noBad(h);
 h=flPcCardHTML(pc({loaded_models:[],loaded_age_s:3}),epoch);assert(!h.includes('none loaded')&&!h.includes('data-model='));
@@ -252,9 +252,9 @@ assert(flPcCardHTML(pc({loaded_models:['a'],loaded_age_s:400}),epoch).includes('
 h=flPcCardHTML(pc({loaded_models:['<img src=x>']}),epoch);assert(!h.includes('<img')&&h.includes('&lt;img'));
 // each GPU value only when known: no placeholders
 h=flPcCardHTML(pc({gpus:[{index:0,name:'NVIDIA GeForce RTX 3070',memory_total_mb:8192,memory_used_mb:2048,utilization_pct:null,temperature_c:null}]}),epoch);
-assert(h.includes('<b>2.0</b> / 8 GB')&&!h.includes('util ')&&!h.includes('°C')&&!h.replace('GPU load not collected','').includes('not collected'));noBad(h);
+assert(h.includes('<b>2.0</b>/8 GB')&&!h.includes('util ')&&!h.includes('°C')&&!h.replace('GPU load not collected','').includes('not collected'));noBad(h);
 h=flPcCardHTML(pc({gpus:[{index:0,name:'X',memory_total_mb:8192,memory_used_mb:null,utilization_pct:30,temperature_c:60}]}),epoch);
-assert(h.includes('<b>—</b> / 8 GB')&&h.includes('util 30%')&&h.includes('60°C'));noBad(h);          // total known, used not reported
+assert(h.includes('<b>—</b>/8 GB')&&h.includes('GPU utilization 30%')&&h.includes('60°C'));noBad(h);          // total known, used not reported
 h=flPcCardHTML(pc({gpus:[],gpu_reported:false}),epoch);assert(h.includes('fl-gpus n0')&&h.includes('VRAM not reported')&&!h.includes('not collected')&&h.includes('fl-shelf'));noBad(h);
 // host cards use the same model bricks
 const hostCard={key:'Sonic',name:'Sonic',host:{name:'Sonic',inflight:0,slots:2,online:true,state:'up',gpus:[gpuT('NVIDIA GeForce GTX 1660 Super',6144,1000,10,50)],loaded:[{name:'qwen3:8b'}],perf:{},queue:{depth:0}},live:null};
@@ -269,7 +269,7 @@ assert(!/in flight|No request|busy state/.test(h.replace(/title="[^"]*"/g,'')),h
 // a running model counts as loaded on the PC
 h=flPcCardHTML(pc({state:'in_use',inflight_count:1,loaded_models:[],inflight:[chip('r2',null)]}),epoch);assert(h.includes('data-model="qwen3:4b"'));
 // customer-active PC: dimmed shelf with a lock brick, no text
-h=flPcCardHTML(pc({state:'user_active'}),epoch);assert(h.includes('fl-shelf dim')&&h.includes('bk-lock'));
+h=flPcCardHTML(pc({state:'user_active'}),epoch);assert(h.includes('fl-disabled')&&h.includes('title="In use by its user: fleet paused on this machine"')&&h.includes('aria-disabled="true"')&&!h.includes('fl-shelf')&&!h.includes('>In use by its user<')&&h.includes('data-ld="na"'));
 // requests with no logged end: grey bricks, details on hover
 h=flUnrepHTML([],[{request_id:'o',model:'m6',last_state:'started',site:'medianet-vm',device_reported:false,device:'medianet-vm',age_s:900}],epoch);
 assert(h.includes('via the medianet-vm controller')&&!h.includes(' on medianet-vm')&&h.includes('outcome not reported')&&h.includes('bk-gone'));

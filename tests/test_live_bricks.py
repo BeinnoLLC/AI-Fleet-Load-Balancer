@@ -48,8 +48,8 @@ assert.equal((h.match(/data-model="glm-4\.7-flash/g)||[]).length,1,h);
 // every GPU host is its own machine with its own state: vulcan-g0 and vulcan-g1 are two cards, never a nested "vulcan" card
 const g0c={key:'vulcan-g0',name:'vulcan-g0',host:{name:'vulcan-g0',yielded:true,inflight:0,slots:2,gpus:[],loaded:[],perf:{}},live:live.hosts.find(x=>x.name==='vulcan-g0')};
 const g1c={key:'vulcan-g1',name:'vulcan-g1',host:{...host,inflight:1},live:g1};
-h=flCardHTML(g0c,epoch);assert(h.includes('data-k="vulcan-g0"')&&h.includes('>USER ACTIVE<')&&!h.includes('SERVING')&&!h.includes('fl-sec'),h);
-h=flCardHTML(g1c,epoch);assert(h.includes('data-k="vulcan-g1"')&&h.includes('>SERVING<')&&h.includes('data-slot="h:vulcan-g1"')&&!h.includes('fl-sec'),h);
+h=flCardHTML(g0c,epoch);assert(h.includes('data-k="vulcan-g0"')&&h.includes('fl-disabled')&&!h.includes('SERVING')&&!h.includes('fl-sec'),h);
+h=flCardHTML(g1c,epoch);assert(h.includes('data-k="vulcan-g1"')&&h.includes('aria-label="SERVING"')&&h.includes('data-slot="h:vulcan-g1"')&&!h.includes('fl-sec'),h);
 assert.equal(typeof flMachines,'undefined');assert.equal(typeof flMachineState,'undefined');
 // one card component: a home GPU host and a cafe PC give the same markup skeleton (tags and classes, in order)
 const pcRow={id:'medianet4',name:'medianet4',site:'medianet-vm',reported:true,online:true,state:'in_use',inference_ready:true,gpus:[{index:0,name:'NVIDIA GeForce RTX 3070',memory_total_mb:8192,memory_used_mb:4000,utilization_pct:40,temperature_c:60}],

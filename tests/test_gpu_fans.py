@@ -76,22 +76,22 @@ for(const [t,c] of [[45,'t-cool'],[60,'t-warm'],[74,'t-warm'],[75,'t-hot'],[84,'
   assert(pc({gpus:[gpu(0,'X',8192,1000,10,t)]}).includes('class="fl-gpu '+c),t+' '+c);
 
 // ---- 4. VRAM per computer: one GPU; two GPUs with a machine total; partial and missing data; idle tile
-h=pc({});assert(h.includes('<span class="fl-vk">VRAM </span><b>2.0</b> / 8 GB')&&h.includes('<i style="width:25.0%">'));
+h=pc({});assert(h.includes('<b>2.0</b>/8 GB')&&h.includes('<i style="width:25.0%">'));
 const two=host({name:'sonic',inflight:1,slots:2,gpus:[gpu(0,'NVIDIA GeForce GTX 1660 Super',6144,5120,80,79),gpu(1,'NVIDIA GeForce RTX 3060',12288,1024,9,49)]});
 assert.equal((two.match(/class="fl-gfx/g)||[]).length,2,'one board per GPU');assert.equal((two.match(/class="fl-rotor"/g)||[]).length,4,'1660 SUPER and 3060 carry two fans each');
 assert.deepEqual(rate(two),[flFanRate(80),flFanRate(9)]);
-assert(two.includes('<b>5.0</b> / 6 GB')&&two.includes('<b>1.0</b> / 12 GB'),two);
-assert(two.includes('Machine VRAM · 2 GPUs</span><b>6.0 / 18 GB</b>')&&two.includes('fl-gpus n2'),two);
-assert(two.includes('GPU 0 · GTX 1660 Super')&&two.includes('GPU 1 · RTX 3060')&&two.includes('t-hot')&&two.includes('t-cool'));noBad(two);
+assert(two.includes('<b>5.0</b>/6 GB')&&two.includes('<b>1.0</b>/12 GB'),two);
+assert(two.includes('Machine VRAM, 2 GPUs">Σ</span><b>6.0/18 GB</b>')&&two.includes('fl-gpus n2'),two);
+assert(two.includes('GTX 1660 Super')&&two.includes('RTX 3060')&&two.includes('t-hot')&&two.includes('t-cool'));noBad(two);
 const part=host({name:'p',gpus:[gpu(0,'A',8192,4096,10,50),gpu(1,'B',8192,null,10,50)]});
-assert(part.includes('<b>4.0 / 16 GB*</b>')&&part.includes('some GPUs do not report VRAM')&&part.includes('<b>—</b> / 8 GB'),part);noBad(part);
+assert(part.includes('<b>4.0/16 GB*</b>')&&part.includes('some GPUs do not report VRAM')&&part.includes('<b>—</b>/8 GB'),part);noBad(part);
 const none2=host({name:'q',gpus:[gpu(0,'A',null,null,null,null),gpu(1,'B',null,null,null,null)]});
-assert(none2.includes('<b>— / — GB*</b>')&&(none2.match(/VRAM not reported/g)||[]).length===2&&none2.includes('fl-vram na'));noBad(none2);
+assert(none2.includes('<b>—/— GB*</b>')&&(none2.match(/VRAM not reported/g)||[]).length===2&&none2.includes('fl-vram na'));noBad(none2);
 const bare=host({name:'acasia-vm',gpus:[],slots:null,inflight:null});
-assert(bare.includes('fl-gpus n0')&&bare.includes('GPU not reported')&&bare.includes('VRAM not reported')&&rate(bare)[0]===0);noBad(bare);
-h=pc({gpus:[gpu(0,'X',8192,null,null,null)]});assert(h.includes('<b>—</b> / 8 GB')&&h.includes('fl-vram na'));noBad(h);
+assert(bare.includes('fl-gpus n0')&&bare.includes('>no GPU<')&&bare.includes('VRAM not reported')&&rate(bare)[0]===0);noBad(bare);
+h=pc({gpus:[gpu(0,'X',8192,null,null,null)]});assert(h.includes('<b>—</b>/8 GB')&&h.includes('fl-vram na'));noBad(h);
 FL.compact=true;h=fqMarkIdle(pc({}),true);FL.compact=false;
-assert(h.includes('fl-card fl-idle')&&h.includes('fl-gpus n1')&&h.includes('<b>2.0</b> / 8 GB')&&h.includes('class="fl-rotor"'),h);
+assert(h.includes('fl-card fl-idle')&&h.includes('fl-gpus n1')&&h.includes('<b>2.0</b>/8 GB')&&h.includes('class="fl-rotor"'),h);
 // the home host and the cafe PC still give one markup skeleton
 const skel=x=>(x.match(/<(div|span)\b[^>]*?class="(fl-g[^"]*|fl-v[^"]*|fl-f[^"]*|fl-r[^"]*)"/g)||[]).map(t=>t.replace(/ (data-[a-z-]+|title|style|aria-label|role)="[^"]*"/g,'').replace(/ (t-\w+|off|spin)/g,'')).join('|');
 assert.equal(skel(host({name:'raider',inflight:1,gpus:[gpu(0,'X',8192,2048,40,55)]})),skel(pc({})));

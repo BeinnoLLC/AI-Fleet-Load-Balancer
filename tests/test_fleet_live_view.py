@@ -318,12 +318,12 @@ assert.equal(flQKey(E[0]),'990.5|hermes-root');
 const card=flCardHTML({key:'Sonic',name:'Sonic',
   host:{name:'Sonic',inflight:2,slots:2,gpus:[{index:0,name:'GTX',memory_used_mb:5120,memory_total_mb:6144,utilization_pct:60,temperature_c:79}],loaded:[{name:'qwen3:8b'}],perf:{tok_s_p50:31.4},queue:{depth:3}},
   live:{slots:2,inflight_count:2,queue_depth:3,inflight_unmatched:1,inflight:[{request_id:'r1',model:'qwen3:8b',elapsed_s:7,gpu_index:0,state:'started',outcome:'cold_load',rerouted_from:'Raider'}]}},epoch,{outcome:'rerouted',model:'m'},[]);
-assert(card.includes('2 / 2')&&card.includes('SATURATED')&&card.includes('data-el="993.0"')&&card.includes('data-k="r1"')&&card.includes('bk-pad')&&!card.includes('+1 running'));
+assert(card.includes('2/2')&&card.includes('SATURATED')&&card.includes('data-el="993.0"')&&card.includes('data-k="r1"')&&card.includes('bk-pad')&&!card.includes('+1 running'));
 assert(card.includes('79°C')&&card.includes('fl-temp warn')&&card.includes('31 tok/s')&&card.includes('rerouted from Raider')&&card.includes('cold load'));
 assert(!/waiting here|not collected/.test(card.replace(/title="[^"]*"/g,'')),card);
 assert.equal((card.match(/data-model="qwen3:8b"/g)||[]).length,1);                  // the running model is already in the loaded set: one brick
 const bare=flCardHTML({key:'Acasia',name:'Acasia',host:{name:'Acasia',inflight:null,slots:null,gpus:[],loaded:null,perf:{}},live:null},epoch,null,[]);
-assert(!/not collected|no recent route|none loaded|tok\/s/.test(bare)&&bare.includes('fl-shelf')&&!bare.includes('fl-slots')&&bare.includes('fl-gpus n0')&&bare.includes('GPU not reported')&&bare.includes('VRAM not reported'));   // every card shows a GPU graphic and its VRAM (2026-12-15)
+assert(!/not collected|no recent route|none loaded|tok\/s/.test(bare)&&bare.includes('fl-shelf')&&!bare.includes('fl-slots')&&bare.includes('fl-gpus n0')&&bare.includes('no GPU')&&bare.includes('VRAM not reported'));   // every card shows a GPU graphic and its VRAM (2026-12-15)
 assert(!/NaN|undefined|null/.test(bare),bare);
 const idle=flCardHTML({key:'V',name:'V',host:{name:'V',inflight:0,slots:2,gpus:[],loaded:[],perf:{}},live:{slots:2,inflight_count:0,queue_depth:0,inflight:[],inflight_unmatched:0}},epoch,null,[]);
 assert(!idle.includes('Idle ·')&&!idle.includes('none loaded')&&idle.includes('0 / 2')&&!idle.includes('class="bk fb'));

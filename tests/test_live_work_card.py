@@ -30,13 +30,13 @@ const unitOf=(p,extra)=>Object.assign(flPcUnit(p,null,0),extra||{});
 // 1) a working PC: big card, model + elapsed + tok/s + in flight / slots + queue + last route + GPU / VRAM / temperature
 let u=unitOf(pc({}),{qAll:4,qLocal:2});
 let h=flUnitHTML(u,epoch);
-assert(h.includes('fl-big')&&h.includes('ws-busy')&&h.includes('>Serving<'),h);
+assert(h.includes('fl-big')&&h.includes('ws-busy')&&h.includes('aria-label=\"Serving\"'),h);
 assert(h.includes('class="fl-job"')&&h.includes('>gemma3:1b</b>')&&h.includes('data-el="988.0"')&&h.includes('22 tok/s'),h);   // model, elapsed (ticks), speed
-assert(h.includes('<dt>In flight</dt><dd title="one request at a time per PC (controller rule)">1 / 1</dd>'),h);                  // slots from the controller rule
-assert(h.includes('<dt>Queue</dt>')&&h.includes('>2 <small>· fleet 4</small>'),h);
-assert(h.includes('<dt>Last route</dt>')&&h.includes('finished · qwen3:4b'),h);
-assert(h.includes('GPU 0 · RTX 3060')&&h.includes('<b>3.9</b> / 12 GB')&&h.includes('61°C')&&h.includes('util 70%'),h);
-assert(h.includes('✓ 41 today')&&h.includes('<span class="pill p-info">Serving</span>'),h);
+assert(h.includes('title="In flight 1 of 1 slots · one request at a time per PC (controller rule)"')&&h.includes('<b>1/1</b>'),h);                  // slots from the controller rule
+assert(h.includes('aria-label="Queue 2"')&&h.includes('<b>2</b>')&&h.includes('4 queued in the whole fleet'),h);
+assert(h.includes('aria-label="Last route finished"')&&h.includes('Last route: finished · qwen3:4b · 90s ago')&&h.includes('<small>qwen3:4b</small>'),h);
+assert(h.includes('RTX 3060')&&h.includes('<b>3.9</b>/12 GB')&&h.includes('61°C')&&h.includes('>70%<')&&!h.includes('GPU 0 ·'),h);
+assert(h.includes('✓ 41 <span class="bad">· 1 ✗</span>')&&h.includes('class="pill p-info dot"')&&!h.includes('today</span>'),h);
 
 // 2) an idle machine in the idle grid stays a compact tile: no job panel
 FL.compact=true;
@@ -50,20 +50,20 @@ assert(!lingering.includes('fl-jobs'),lingering);
 
 // 4) busy but the controller has not named the request: a dashed "running" row, never an invented model
 h=flUnitHTML(unitOf(pc({inflight:[],inflight_count:1,inflight_unmatched:1,loaded_models:null}),{qAll:0,qLocal:0}),epoch);
-assert(h.includes('fl-job pad')&&h.includes('A task is running here')&&h.includes('1 / 1'),h);
+assert(h.includes('fl-job pad')&&h.includes('title="A task is running here"')&&h.includes('<b>1/1</b>'),h);
 
 // 5) a GPU host with a job gets the same card (sonic-style): slots, queue and speed come from its own row
 const hostV=(name,inflight,slots)=>({name,inflight,slots,online:true,state:'up',gpus:[gpuT('NVIDIA GeForce RTX 3090',24576,9000,55,64)],loaded:[{name:'qwen3:8b'}],perf:{tok_s_p50:48},queue:{depth:3}});
 h=flCardHTML({key:'Sonic',name:'Sonic',host:hostV('Sonic',1,2),live:{slots:2,inflight_count:1,queue_depth:3,inflight_unmatched:0,completed:{today:9,day:9,failed_today:0,failed_day:0,recent:0},
   inflight:[{request_id:'s1',model:'qwen3:8b',elapsed_s:30,gpu_index:0,state:'started',outcome:'routed'}]}},epoch);
-assert(h.includes('fl-big')&&h.includes('>qwen3:8b</b>')&&h.includes('1 / 2')&&h.includes('<dd title="queued for this machine">3')&&h.includes('48 tok/s')&&h.includes('64°C')&&h.includes('✓ 9 today'),h);
+assert(h.includes('fl-big')&&h.includes('>qwen3:8b</b>')&&h.includes('<b>1/2</b>')&&h.includes('aria-label="Queue 3"')&&h.includes('48 tok/s')&&h.includes('64°C')&&h.includes('✓ 9')&&!h.includes('today</span>'),h);
 
 // 6) fire: the busiest recent throughput gets tier 1-3, top 3 only, at least 5 in 15 min
 const m=flFireMap([['a',40],['b',16],['c',6],['d',5],['e',4],['f',null]]);
 assert.deepEqual([...m],[['a',3],['b',2],['c',1]]);
 flFire=m;
 assert(flFireCls('a')===' fl-fire fl-fire-3'&&flFireCls('zzz')==='');
-assert(flDoneHTML({today:3,day:3,failed_today:0,failed_day:0,recent:40},'a').includes('🔥 ✓ 3 today'));
+assert(flDoneHTML({today:3,day:3,failed_today:0,failed_day:0,recent:40},'a').includes('🔥 ✓ 3'));
 assert(flDoneHTML(null,'a').includes('✓ —'));
 h=flUnitHTML(unitOf(pc({}),{key:'a'}),epoch);assert(h.includes('fl-fire fl-fire-3'));
 flFire=new Map();
