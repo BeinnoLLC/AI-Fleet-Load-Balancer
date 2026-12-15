@@ -537,3 +537,26 @@ def test_agent_accepts_enrolled_token_bearer_and_api_key_only():
     assert not a.token_ok({})
     a.token, a.api_key = "", ""
     assert not a.token_ok({"X-Fleet-Token": ""})
+
+
+def test_agent_keeps_last_inventory_when_listing_times_out_but_ollama_answers():
+    import fleet_nodeagent as na
+    from unittest.mock import patch
+    a = na.Agent.__new__(na.Agent)
+    a.cfg, a.ollama, a.yielded, a.yield_reason, a.port = {"FLEET_FAKE_GPUS": "[{}]"}, "http://x", False, None, 1
+    def ok(url, timeout=8, headers=None):
+        return {"models": [{"name": "qwen3:4b"}]}
+    with patch.object(na, "jget", side_effect=ok):
+        assert a.status()["ollama_ok"] is True
+    def slow(url, timeout=8, headers=None):
+        if url.endswith("/api/tags"):
+            raise TimeoutError()
+        return {"models": []}
+    with patch.object(na, "jget", side_effect=slow):
+        st = a.status()
+    assert st["ollama_ok"] is True and [m["name"] for m in st["models"]] == ["qwen3:4b"]
+    assert st["model_inventory_status"] == "verified" and st["model_inventory_error"]
+    def dead(url, timeout=8, headers=None):
+        raise TimeoutError()
+    with patch.object(na, "jget", side_effect=dead):
+        assert a.status()["ollama_ok"] is False

@@ -178,19 +178,27 @@ class Agent:
     def status(self) -> dict:
         collected_at, collected_mono, inventory_error = None, None, None
         try:
-            tags = jget(self.ollama + "/api/tags")["models"]
+            # NAS model store: listing can take well over 8 s while a model loads over the network
+            tags = jget(self.ollama + "/api/tags", timeout=float(self.cfg.get("FLEET_TAGS_TIMEOUT_S", "20")))["models"]
             if not isinstance(tags, list) or any(not isinstance(m, dict) or not isinstance(m.get("name"), str) or not m["name"] for m in tags):
                 raise ValueError("Invalid Ollama model inventory")
             collected_at = time.time()
             collected_mono = time.monotonic()
             ok = True
+            self._last_inventory = (tags, collected_at, collected_mono)
         except Exception as exc:
             tags, ok = [], False
             inventory_error = "Ollama /api/tags failed: " + type(exc).__name__
         try:
             loaded = jget(self.ollama + "/api/ps").get("models", [])
+            alive = True
         except Exception:
-            loaded = []
+            loaded, alive = [], False
+        last = getattr(self, "_last_inventory", None)
+        if not ok and alive and last and time.monotonic() - last[2] <= float(self.cfg.get("FLEET_TAGS_GRACE_S", "300")):
+            # Ollama answers but the listing timed out: keep the last good list, with its real age
+            tags, collected_at, collected_mono = last
+            ok = True
         local = [{"name": m["name"], "size": m.get("size"), "digest": m.get("digest")} for m in tags]
         gpus = json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus()
         return {"models": local, "model_inventory_source": "own_ollama", "model_inventory_status": "verified" if ok else "unavailable",
