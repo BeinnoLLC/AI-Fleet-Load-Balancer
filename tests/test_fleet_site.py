@@ -198,7 +198,10 @@ class SiteSim(unittest.TestCase):
         nd = [x for x in site.state_frame()["nodes"] if x["name"] == "pc-test"][0]
         for k in ("ip", "gpu", "models", "yielded", "yield_reason", "locked", "session_user", "customer_active", "agent", "last_enroll_s_ago"):
             self.assertIn(k, nd)
-        self.assertNotIn("token", json.dumps(nd).lower())
+        # no secret in the frame: neither the PC's token value nor any token-named key (pc_last_job's
+        # tokens_per_s is a speed figure, so the check is on the value and on key names, not on the substring)
+        self.assertNotIn(site.fst._read()["nodes"]["pc-test"]["token"], json.dumps(nd))
+        self.assertFalse([k for k in nd if "token" in k.lower()])
         # an in-flight request is cut the moment the PC stops being eligible
         import http.client as hc
         c = hc.HTTPConnection("127.0.0.1", 1); site.conns.setdefault("pc-test", set()).add(c)

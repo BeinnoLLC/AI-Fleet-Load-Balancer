@@ -115,6 +115,7 @@ class Agent:
         self.site = cfg["FLEET_SITE_URL"].rstrip("/")
         self.work = cfg.get("FLEET_NODE_DIR") or os.path.join(os.environ.get("TEMP", "/tmp"), "openjev-node")
         self.store = cfg.get("OLLAMA_MODELS") or os.path.join(self.work, "models")
+        self.nas_mode = bool(cfg.get("FLEET_NAS_MODELS"))
         self.ollama = cfg.get("OLLAMA_URL", "http://127.0.0.1:11435").rstrip("/")
         self.port = int(cfg.get("FLEET_SERVE_PORT", "11434"))
         self.allow = {x for x in (cfg.get("FLEET_ALLOW_FROM", "") or "").split(",") if x} | {"127.0.0.1", "::1"}
@@ -125,6 +126,7 @@ class Agent:
         self.approved = False
         self.gizmo_yield = False            # site says: not eligible (Gizmo session / unlocked / unknown / settling)
         self.inflight: set = set()
+        self.infer_active = 0               # inference requests in the proxy right now: one per PC, a second one is refused
         self.inflight_lock = threading.Lock()
         self.stop = threading.Event()
         self.kbps = int(cfg.get("FLEET_COPY_KBPS", "0") or 0)    # 0 = unlimited; set on the VM via config for slow LANs
@@ -180,7 +182,8 @@ class Agent:
                 "model_inventory_at": collected_at, "model_inventory_age_s": time.monotonic() - collected_mono if collected_mono is not None else None, "model_inventory_error": inventory_error,
                 "loaded": loaded, "gpus": gpus, "yielded": self.yielded,
                 "yield_reason": self.yield_reason, "yield_until": getattr(self, "yield_until", None), "version": VERSION, "uptime_s": uptime_s(), "ollama_ok": ok, "user": os.environ.get("USERNAME") or os.environ.get("USER"),
-                "warm": dict(getattr(self, "warm_status", {}) or {}), "node_version": dict(getattr(self, "node_version", {}) or {})}
+                "warm": dict(getattr(self, "warm_status", {}) or {}), "node_version": dict(getattr(self, "node_version", {}) or {}),
+                "nas_mode": bool(getattr(self, "nas_mode", False))}
 
     def tick_yield(self):
         if not self.ystate:
@@ -227,6 +230,11 @@ class Agent:
             time.sleep(n / (self.kbps * 1024.0))
 
     def copier(self):
+        if self.nas_mode:   # NAS-first: Ollama reads the shared store (FLEET_NAS_MODELS), nothing is copied to the PC
+            log("nas models mode: serving from NFS store, copier disabled")
+            while not self.stop.wait(60):
+                pass
+            return
         while not self.stop.is_set():
             want = list(self.config.get("models") or [])
             todo = [m for m in want if not fm.have(self.store, m)]
@@ -291,6 +299,128 @@ class Agent:
             jpost(self.ollama + "/api/embed", {"model": model, "input": "warm", "keep_alive": -1}, timeout=300)
         else:
             jpost(self.ollama + "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": int(self.config.get("ctx", 8192))}}, timeout=300)
+
+    def run_gpu_test(self, req=None):
+        """Manual exact-PC diagnostic (authenticated, site-forwarded only).
+        Bypasses yield/activity gating by design; normal scheduling untouched.
+        Read-only wrt enrollment/models: loads one model for a tiny generate."""
+        req = req if isinstance(req, dict) else {}
+        out = {"pc": getattr(self, "name", "") or socket.gethostname(), "gpu": [], "ollama_ok": False,
+               "nas_mode": bool(getattr(self, "nas_mode", False)), "store_exists": False, "manifests": -1,
+               "models": [], "store_writable_access": None, "model_size_bytes": None,
+               "operation": "generate", "capabilities": [], "inference": {"ok": False}}
+        try:
+            out["gpu"] = smi_gpus()
+        except Exception:
+            pass
+        try:
+            mp = os.path.join(self.store, "manifests")
+            out["store_exists"] = os.path.isdir(self.store)
+            out["store_writable_access"] = os.access(self.store, os.W_OK)
+            if os.path.isdir(mp):
+                cnt = 0
+                for _r, _d, _f in os.walk(mp):
+                    cnt += len(_f)
+                out["manifests"] = cnt
+        except Exception:
+            pass
+        try:
+            tags = jget(self.ollama + "/api/tags", timeout=15).get("models", [])
+            out["ollama_ok"] = True
+            out["models"] = [m.get("name") for m in tags if m.get("name")]
+        except Exception as e:
+            out["inference"] = {"ok": False, "error": type(e).__name__}
+            return out
+        want = req.get("model") or None
+        if want is not None and want not in out["models"] and (want + ":latest") in out["models"]:
+            want = want + ":latest"
+        if want is not None and want not in out["models"]:
+            out["inference"] = {"ok": False, "error": "model_not_in_store", "requested": want}
+            return out
+        model = want or next((m for m in (self.config.get("models") or []) if m in out["models"]), None)             or (min(tags, key=lambda m: m.get("size", 1 << 62)).get("name") if tags else None)
+        if not model:
+            out["inference"] = {"ok": False, "error": "no_models"}
+            return out
+        try:
+            _repo, _, _tag = model.partition(":")
+            _mp = os.path.join(self.store, "manifests", "registry.ollama.ai", "library", _repo, _tag or "latest")
+            if os.path.isfile(_mp):
+                _mj = json.loads(open(_mp).read())
+                out["model_size_bytes"] = int(_mj.get("config", {}).get("size", 0)) + sum(int(x.get("size", 0)) for x in (_mj.get("layers") or []))
+        except Exception:
+            pass
+        if out["model_size_bytes"] is not None and out["model_size_bytes"] >= 5000000000:
+            out["inference"] = {"ok": False, "model": model, "error": "model_over_5gb_limit", "size_bytes": out["model_size_bytes"]}
+            return out
+        try:
+            timeout_s = int(req.get("timeout_s") or 180)
+        except (TypeError, ValueError):
+            timeout_s = 180
+        timeout_s = max(5, min(timeout_s, 300))
+        operation = req.get("operation") or "generate"
+        if operation not in ("generate", "embed"):
+            out["inference"] = {"ok": False, "model": model, "error": "unsupported_operation", "operation": str(operation)[:40]}
+            return out
+        out["operation"] = operation
+        embed_input = req.get("input") if isinstance(req.get("input"), str) else None
+        gen_prompt = req.get("prompt") if isinstance(req.get("prompt"), str) else None
+        if operation == "embed":
+            if not embed_input:
+                embed_input = gen_prompt
+            if not embed_input or len(embed_input) > 2000:
+                out["inference"] = {"ok": False, "model": model, "error": "input_required"}
+                return out
+        if not gen_prompt:
+            gen_prompt = "Reply with exactly: OK"
+        # capability evidence from /api/show (bounded, best-effort)
+        try:
+            show = jpost(self.ollama + "/api/show", {"name": model}, timeout=15)
+            caps = show.get("capabilities") or []
+            if isinstance(caps, list):
+                out["capabilities"] = [str(c) for c in caps]
+            det = show.get("details") or {}
+            if isinstance(det, dict):
+                md = {k: det.get(k) for k in ("parameter_size", "quantization_level", "family", "format") if det.get(k) is not None}
+                if md:
+                    out["model_details"] = md
+        except Exception:
+            pass
+        if operation == "embed" and out["capabilities"] and "embedding" not in out["capabilities"]:
+            out["inference"] = {"ok": False, "model": model, "error": "model_lacks_embedding_capability", "capabilities": out["capabilities"]}
+            return out
+        t0 = time.time()
+        if operation == "embed":
+            try:
+                try:
+                    er = jpost(self.ollama + "/api/embed", {"model": model, "input": embed_input}, timeout=timeout_s)
+                except Exception:
+                    er = jpost(self.ollama + "/api/embeddings", {"model": model, "prompt": embed_input}, timeout=timeout_s)
+                vec = ((er.get("embeddings") or [None])[0] or er.get("embedding") or [])
+                ok = bool(vec)
+                out["inference"] = {"ok": ok, "operation": "embed", "model": model,
+                                    "embedding_count": 1 if ok else 0,
+                                    "embedding_dimensions": len(vec) if ok else 0,
+                                    "embedding_l2_norm": round(sum(float(x) * float(x) for x in vec) ** 0.5, 4) if ok else None,
+                                    "embedding_prefix": [round(float(x), 6) for x in vec[:5]] if ok else [],
+                                    "total_s": round(time.time() - t0, 2),
+                                    "error": None if ok else "empty_embedding"}
+            except Exception as e:
+                out["inference"] = {"ok": False, "operation": "embed", "model": model, "error": type(e).__name__, "total_s": round(time.time() - t0, 2)}
+            return out
+        try:
+            r = jpost(self.ollama + "/api/generate",
+                      {"model": model, "prompt": gen_prompt, "stream": False,
+                       "options": {"num_predict": 16, "temperature": 0}}, timeout=timeout_s)
+            txt = str(r.get("response") or "")
+            ed = float(r.get("eval_duration") or 0) / 1e9
+            _tps = round(float(r.get("eval_count") or 0) / ed, 1) if ed > 0 else None
+            out["inference"] = {"ok": True, "operation": "generate", "model": model, "prefix": txt[:40],
+                                "eval_count": r.get("eval_count"), "eval_duration_s": round(ed, 3) if ed > 0 else None,
+                                "tok_s": _tps, "tokens_per_s": _tps,
+                                "total_s": round(time.time() - t0, 2)}
+        except Exception as e:
+            out["inference"] = {"ok": False, "model": model, "error": type(e).__name__, "total_s": round(time.time() - t0, 2)}
+        return out
 
     def warm(self):
         """Every minute while the PC is free: keep the group default loaded (keep_alive -1). Never pinned against other
@@ -599,18 +729,40 @@ class Agent:
                     self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers(); return
                 path = self.path.split("?")[0]
                 if self.command == "POST" and path == "/gpu/test":
+                    # Two callers, two wire formats: the hub's pinned diagnostic (fleet_diagnostic, names a "device")
+                    # and the Swarm panel's exact-PC test (site API gpu-test: model/operation only, NAS store facts).
                     try:
-                        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
-                        payload = json.dumps(agent.diagnostic(body, peer=self.connection)).encode()
+                        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
                     except (ValueError, TypeError):
                         self.send_response(400); self.send_header("Content-Length", "0"); self.end_headers(); return
+                    if isinstance(body, dict) and "device" in body:
+                        try:
+                            payload = json.dumps(agent.diagnostic(body, peer=self.connection)).encode()
+                        except (ValueError, TypeError):
+                            self.send_response(400); self.send_header("Content-Length", "0"); self.end_headers(); return
+                    else:
+                        try:
+                            payload = json.dumps(agent.run_gpu_test(body if isinstance(body, dict) else {})).encode()
+                        except Exception as e:
+                            payload = json.dumps({"ok": False, "inference": {"ok": False, "error": type(e).__name__}}).encode()
                     self.send_response(200); self.send_header("Content-Type", "application/json")
                     self.send_header("Content-Length", str(len(payload))); self.end_headers(); self.wfile.write(payload); return
                 if path.startswith(BLOCKED) or agent.yielded or agent.gizmo_yield:
                     code = 503 if (agent.yielded or agent.gizmo_yield) else 403
                     self.send_response(code); self.send_header("Retry-After", "30"); self.send_header("Content-Length", "0"); self.end_headers(); return
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-                if path in TRACKED:
+                tracked = path in TRACKED
+                if tracked:
+                    # One inference at a time per PC and no waiting here: a second request is answered "busy" at once
+                    # (it would otherwise queue inside Ollama, a hidden second queue). The caller's queue holds it.
+                    with agent.inflight_lock:
+                        refuse = agent.infer_active >= 1
+                        if not refuse:
+                            agent.infer_active += 1
+                    if refuse:
+                        data = b'{"error": "pc busy", "reason": "pc_busy", "queued": false}'
+                        self.send_response(503); self.send_header("Retry-After", "1"); self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
                     agent.last_request = time.time()
                 if body and path in ("/api/chat", "/api/generate"):
                     try:
@@ -631,25 +783,37 @@ class Agent:
                 except Exception:
                     with agent.inflight_lock:
                         agent.inflight.discard(conn)
+                        if tracked:
+                            agent.infer_active = max(0, agent.infer_active - 1)
                     self.send_response(502); self.send_header("Content-Length", "0"); self.end_headers(); return
-                self.send_response(r.status)
-                self.send_header("Content-Type", r.getheader("Content-Type", "application/json"))
-                self.send_header("Transfer-Encoding", "chunked")
-                self.end_headers()
-                try:
+                freed = []
+
+                def release():
+                    with agent.inflight_lock:
+                        if freed:
+                            return
+                        freed.append(1)
+                        agent.inflight.discard(conn)
+                        if tracked:
+                            agent.infer_active = max(0, agent.infer_active - 1)
+                try:      # the reply head is sent inside the try: a caller that already left must still free the slot
+                    self.send_response(r.status)
+                    self.send_header("Content-Type", r.getheader("Content-Type", "application/json"))
+                    self.send_header("Transfer-Encoding", "chunked")
+                    self.end_headers()
                     while True:
                         c = r.read(4096)
                         if not c:
                             break
                         self.wfile.write(b"%x\r\n%s\r\n" % (len(c), c))
+                    release()      # Ollama is done: free the slot before the caller sees the end of the reply
                     self.wfile.write(b"0\r\n\r\n")
                 except OSError:
                     pass
                 finally:
-                    with agent.inflight_lock:
-                        agent.inflight.discard(conn)
+                    release()
                     conn.close()
-                    if path in TRACKED:
+                    if tracked:
                         agent.last_request = time.time()
 
             do_GET = do_POST = handle_any

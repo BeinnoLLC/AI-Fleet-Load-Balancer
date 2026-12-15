@@ -7,14 +7,23 @@ $Site = '__SITE_URL__'
 $Work = Join-Path $env:ProgramData 'OpenJevFleet'
 $null = New-Item -ItemType Directory -Force -Path $Work, "$Work\node", "$Work\idle"
 $mutex = New-Object System.Threading.Mutex($false, 'Global\OpenJevNodeEnroll')
-if (-not $mutex.WaitOne(0)) { return }          # already running
+try { $got = $mutex.WaitOne(0) } catch [System.Threading.AbandonedMutexException] { $got = $true }
+if (-not $got) { return }          # already running
 function Log($m) { Add-Content -Path "$Work\node\agent.log" -Value ("{0} {1}" -f (Get-Date -Format s), $m) }
 $vmHost = ([Uri]$Site).Host
 $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 function Get-Gpus {
   $smi = @("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
   if (-not $smi) { return @() }
-  & $smi --query-gpu=index,name,memory.total --format=csv,noheader,nounits | ForEach-Object { $p = $_ -split ',\s*'; @{ index = [int]$p[0]; name = $p[1]; memory_total_mb = [double]$p[2] } }
+  try {
+    $out = & $smi --query-gpu=index,name,memory.total --format=csv,noheader,nounits 2>$null
+    @($out | ForEach-Object {
+      $p = $_ -split ',\s*'
+      if ($p.Length -ge 3 -and $p[0] -match '^\d+$' -and $p[2] -match '^[\d\.]+$') {
+        @{ index = [int]$p[0]; name = $p[1]; memory_total_mb = [double]$p[2] }
+      }
+    })
+  } catch { @() }
 }
 function Enroll {
   $mac = (Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | Select-Object -First 1).MacAddress -replace '[-:]', ''
@@ -35,17 +44,49 @@ while ($true) {
 if (-not $elevated) { Log 'not elevated: cannot add firewall rule / run services reliably'; }
 # ---- runtime: python (embeddable), ollama (portable zip), node agent ----
 if (-not (Test-Path "$Work\python\python.exe")) { if (Fetch 'python-embed.zip' "$Work\python.zip") { Expand-Archive "$Work\python.zip" "$Work\python" -Force } }
+if ((Test-Path "$Work\python\python.exe") -and (Test-Path "$Work\python.zip")) { Remove-Item "$Work\python.zip" -Force -ErrorAction SilentlyContinue }
 if (-not (Test-Path "$Work\ollama\ollama.exe")) { if (Fetch 'ollama-windows-amd64.zip' "$Work\ollama.zip") { Expand-Archive "$Work\ollama.zip" "$Work\ollama" -Force } }
+if ((Test-Path "$Work\ollama\ollama.exe") -and (Test-Path "$Work\ollama.zip")) { Remove-Item "$Work\ollama.zip" -Force -ErrorAction SilentlyContinue }
 Invoke-WebRequest -Uri "$Site/pc/node.zip" -OutFile "$Work\node.zip" -UseBasicParsing
 Expand-Archive "$Work\node.zip" "$Work\app" -Force
+Remove-Item "$Work\node.zip" -Force -ErrorAction SilentlyContinue
+# The agent in node.zip has the NAS mode built in. Site setting legacy_nas_agent (off by default) makes the VM fill in
+# an asset name here, and only then is the bundle's agent replaced by that file from the VM's assets folder.
+$AgentAsset = '__AGENT_ASSET__'
+if ($AgentAsset -and $AgentAsset -notlike '__*') {
+  try { Invoke-WebRequest -Uri "$Site/pc/assets/$AgentAsset" -OutFile "$Work\app\fleet_nodeagent.py" -UseBasicParsing -TimeoutSec 60; Log ('agent replaced by site asset ' + $AgentAsset) } catch { Log ('agent asset fetch failed, bundle agent kept: ' + $_.Exception.GetType().Name) }
+}
 # python embeddable ignores PYTHONPATH unless _pth allows it: add the app dir
 Get-ChildItem "$Work\python\python*._pth" | ForEach-Object { if (-not (Select-String -Path $_ -Pattern 'app' -Quiet)) { Add-Content $_ "..\app" } }
+$ModelsPath = "$Work\models"; $NasOk = $false
+try {
+  $feat = Get-WindowsOptionalFeature -Online -FeatureName ServicesForNFS-ClientOnly -ErrorAction SilentlyContinue
+  if ($feat -and $feat.State -ne 'Enabled') { dism.exe /online /enable-feature /featurename:ServicesForNFS-ClientOnly /all /norestart 2>$null | Out-Null }
+  try { $fi = Get-WindowsOptionalFeature -Online -FeatureName ClientForNFS-Infrastructure -ErrorAction Stop; if ($fi.State -ne 'Enabled') { dism.exe /online /enable-feature /featurename:ClientForNFS-Infrastructure /norestart 2>$null | Out-Null } } catch {}
+  try { if ((Get-Service NfsClnt -ErrorAction Stop).Status -ne 'Running') { Start-Service NfsClnt -ErrorAction Stop } } catch {}
+  if (-not (Test-Path 'Z:\ollama\manifests')) {
+    try {
+      $mp = Start-Process -FilePath 'C:\Windows\System32\mount.exe' -ArgumentList @('-o','casesensitive=yes','\\192.168.1.100\mnt\user\ai-models','Z:') -NoNewWindow -PassThru -RedirectStandardOutput "$Work\node\mount-out.txt" -RedirectStandardError "$Work\node\mount-err.txt" -ErrorAction Stop
+      $mountDone = $mp.WaitForExit(45000); if (-not $mountDone) { $mp.Kill() }
+      Log ('nas mount waited=' + $mountDone + ' exit=' + $mp.ExitCode)
+      Start-Sleep -Seconds 2
+    } catch {}
+  }
+  Log ('nas check manifests=' + (Test-Path 'Z:\ollama\manifests') + ' modelsPath=' + $ModelsPath)
+  if (Test-Path 'Z:\ollama\manifests') { $NasOk = $true; $ModelsPath = 'Z:\ollama' }
+} catch { Log ('nas mount check failed: ' + $_.Exception.GetType().Name) }
+if ($NasOk) {
+  Log 'nas models active (Z: NFS)'
+  if (Test-Path "$Work\models") { Remove-Item -LiteralPath "$Work\models" -Recurse -Force -ErrorAction SilentlyContinue }
+  $env:OLLAMA_MODELS = $ModelsPath
+}
 @"
 FLEET_SITE_URL=$Site
 FLEET_NODE_DIR=$Work\node
-OLLAMA_MODELS=$Work\models
+OLLAMA_MODELS=$ModelsPath
 FLEET_ALLOW_FROM=$vmHost
 "@ | Set-Content "$Work\node\node.env"
+if ($NasOk) { Add-Content "$Work\node\node.env" "FLEET_NAS_MODELS=$ModelsPath" }
 if ($elevated) {
   Remove-NetFirewallRule -Name 'OpenJevNode' -ErrorAction SilentlyContinue
   New-NetFirewallRule -Name 'OpenJevNode' -DisplayName 'OpenJev node (site VM only)' -Direction Inbound -Protocol TCP -LocalPort 11434 -RemoteAddress $vmHost -Action Allow -Profile Any | Out-Null
@@ -55,10 +96,11 @@ if ($elevated) {
   Register-ScheduledTask -TaskName 'OpenJevIdle' -Action $act -Trigger (New-ScheduledTaskTrigger -AtLogOn) -Principal (New-ScheduledTaskPrincipal -GroupId 'BUILTIN\Users') -Force | Out-Null
   Start-ScheduledTask -TaskName 'OpenJevIdle'
 }
+# NAS-first: OLLAMA_MODELS is the shared NFS store (Z:\ollama) when it mounted, else the local work folder.
 # KEEP_ALIVE 10m: a model a request brought in expires after 10 idle minutes; the agent keeps the PC's group default
 # loaded itself (keep_alive -1 per load, re-checked every minute) and unloads everything when a customer arrives.
 function Start-Ollama {
-  $env:OLLAMA_HOST = '127.0.0.1:11435'; $env:OLLAMA_MODELS = "$Work\models"; $env:OLLAMA_NUM_PARALLEL = '1'; $env:OLLAMA_MAX_LOADED_MODELS = '1'
+  $env:OLLAMA_HOST = '127.0.0.1:11435'; $env:OLLAMA_MODELS = $ModelsPath; $env:OLLAMA_NUM_PARALLEL = '1'; $env:OLLAMA_MAX_LOADED_MODELS = '1'
   $env:OLLAMA_FLASH_ATTENTION = '1'; $env:OLLAMA_KV_CACHE_TYPE = 'q8_0'; $env:OLLAMA_KEEP_ALIVE = '10m'; $env:OLLAMA_CONTEXT_LENGTH = '8192'
   Start-Process -FilePath "$Work\ollama\ollama.exe" -ArgumentList 'serve' -WindowStyle Hidden -PassThru
 }

@@ -26,6 +26,7 @@ import fleet_client as fc
 import fleet_models as fm
 import fleet_node as fn
 import fleet_platform as fp
+import fleet_site_pcactivity
 import fleet_site_pcmodels
 
 log = logging.getLogger("fleet_site")
@@ -54,6 +55,9 @@ DEFAULT_PROFILES = [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "
 FORBIDDEN = re.compile(r"^(glm|clef)", re.I)   # never on these 6-8 GB cards
 NODE_FILES = ["fleet_idle.py", "fleet_nodeagent.py", "fleet_diagnostic.py", "fleet_models.py", "fleet_platform.py", "user_gpu.py", "fleet_client.py", "fleet_sign.py", "VERSION"]
 ONLINE_S = 40.0
+# Cards under 7 GB (the cafe's 6 GB PCs): these profile models are left out and the tiny one is added (cafe tuning).
+SMALL_CARD_OVERSIZE = ("qwen3:4b", "gemma3:4b", "qwen2.5:7b", "qwen3:8b", "deepseek-r1:latest", "deepseek-r1:8b", "qwen2.5-coder:7b")
+SMALL_CARD_EXTRA = "qwen3:0.6b"
 # Routing policy for model inventory (what Hermes/Open WebUI traffic may rely on):
 #   verified    own-Ollama list received within ONLINE_S            -> routable, listed
 #   stale_grace last verified own-Ollama list, heartbeat still online,
@@ -112,6 +116,10 @@ def slug(s: str) -> str:
     return SLUG.sub("-", (s or "").lower()).strip("-")[:40] or "pc"
 
 
+class _PcBusy(Exception):
+    """The picked PC answered 503: it cannot take the request now. Never waited for, never counted as a failure."""
+
+
 class _SiteResponse:
     """Own one reserved worker and its connection, even before iteration."""
 
@@ -120,6 +128,7 @@ class _SiteResponse:
         self.conn = None
         self.response = None
         self.closed = False
+        self.outcome = None          # "finished" | "error"; None when closed before the reply ended ("closed")
 
     def __iter__(self):
         return self
@@ -130,12 +139,14 @@ class _SiteResponse:
         try:
             chunk = self.response.read(4096)
         except BaseException:
+            self.outcome = "error"
             self.close()
             raise
         if chunk:
             return chunk
         with self.site.lock:
             self.worker["fails"] = 0
+        self.outcome = "finished"
         self.close()
         raise StopIteration
 
@@ -144,8 +155,10 @@ class _SiteResponse:
             if self.closed:
                 return
             self.closed = True
-            self.worker["inflight"] -= 1
+            self.worker["inflight"] = max(0, int(self.worker.get("inflight") or 1) - 1)
             self.site.conns.get(self.name, set()).discard(self.conn)
+        fleet_site_pcactivity.on_end(self.site, self.name, self, self.outcome or "closed")   # outside the lock; never raises
+        self.site.busy_changed()
         for resource in (self.response, self.conn):
             if resource is not None:
                 try:
@@ -219,7 +232,8 @@ class Site:
         with self.lock:
             fp.write_private(self.meta_path, json.dumps(self.meta, indent=1))
 
-    SETTING_DEFAULTS = {"require_gizmo": True, "settle_s": 60, "gpu_check": False, "require_locked": False, "minutes": 15, "ctx": None, "gizmo_stale_s": 15}
+    SETTING_DEFAULTS = {"require_gizmo": True, "settle_s": 60, "gpu_check": False, "require_locked": False, "minutes": 15, "ctx": None, "gizmo_stale_s": 15, "legacy_nas_agent": False}
+    LEGACY_NAS_AGENT_ASSET = "fleet_nodeagent-nas.py"   # in the assets folder; used only while setting legacy_nas_agent is on
 
     def setting(self, k, d=None):
         v = self.meta.get("settings", {}).get(k)
@@ -326,6 +340,10 @@ class Site:
         for p in self.profiles():
             if vram_gb >= p["min_vram_gb"]:
                 models = [m for m in p["models"] if not FORBIDDEN.match(m)]
+                if vram_gb < 7:
+                    models = [m for m in models if m not in SMALL_CARD_OVERSIZE]
+                    if SMALL_CARD_EXTRA not in models and self._have(SMALL_CARD_EXTRA):   # only when the site's store holds it
+                        models.append(SMALL_CARD_EXTRA)
                 models.sort(key=self._model_size)   # smallest first: the node is useful as early as possible
                 return {"models": models, "ctx": int(self.setting("ctx") or p.get("ctx", 8192)), "parallel": 1, "kv": "q8_0"}
         return {"models": [], "ctx": 8192, "parallel": 1, "kv": "q8_0"}
@@ -340,6 +358,12 @@ class Site:
             models += [m for m in warm if m not in models]
             models.sort(key=self._model_size)
         return {**cfg, "models": models, "warm": warm}
+
+    def _have(self, name) -> bool:
+        try:
+            return bool(fm.have(self.store, name))
+        except (OSError, ValueError):
+            return False
 
     def _model_size(self, name):
         try:
@@ -365,12 +389,14 @@ class Site:
         name = slug(body.get("hostname", ""))
         mac = (body.get("mac") or "").lower()
         info = {k: body.get(k) for k in ("hostname", "mac", "user", "os", "edition", "gpus", "persistent", "agent_version", "elevated")}
+        info["mac"] = mac  # normalized lowercase; body mac may be uppercase
         vram = max([g.get("memory_total_mb", 0) for g in (body.get("gpus") or [])] + [0]) / 1024.0
         tok = ""
         def f(d):
             nonlocal tok
             n = d["nodes"].get(name)
-            if n and n.get("info", {}).get("mac") not in (None, "", mac) and mac:
+            stored_mac = ((n or {}).get("info", {}).get("mac") or "").lower()
+            if n and stored_mac not in ("", mac) and mac:
                 raise fn.FleetError("hostname already enrolled from another MAC", 409)
             tok = "fnt-" + fn.secrets.token_urlsafe(24)   # new token every boot (Shadow Defender wipes the old one)
             st = (n or {}).get("status") or ("approved" if self.install_wanted(name, ip) else "pending")
@@ -382,7 +408,10 @@ class Site:
         v = self.fst._read()["nodes"][name]
         with self.lock:
             p = self.pcs.setdefault(name, {})
-            p.update(ip=ip, port=int(body.get("serve_port") or 11434), vram_gb=round(vram, 1), enrolled=time.time(), inflight=0, fails=0, open_until=0)
+            p.update(ip=ip, port=int(body.get("serve_port") or 11434), vram_gb=round(vram, 1), enrolled=time.time(), inflight=0, fails=0, open_until=0,
+                     # the agent restarted: its previous model list is not evidence any more (the first sync brings the new one)
+                     models=None, model_inventory_source=None, model_inventory_status=None, model_inventory_at=None,
+                     model_inventory_age_s=None, model_inventory_error=None, _model_inventory_received_monotonic=None)
         self.fst.audit("pc_enroll", name=name, ip=ip, status=v["status"], vram_gb=round(vram, 1), persistent=body.get("persistent"))
         install = self.install_wanted(name, ip)
         return {"ok": True, "name": name, "node_id": v["node_id"], "status": v["status"], "token": tok, "install": install, "config": self.node_config(vram, name)}
@@ -403,6 +432,13 @@ class Site:
             p["_model_inventory_received_monotonic"] = time.monotonic()
             vram = max([g.get("memory_total_mb", 0) for g in p["gpus"]] + [0]) / 1024.0 or p.get("vram_gb", 0)
             p["vram_gb"] = round(vram, 1)
+            if not p.get("ip"):
+                # entries created here (sync after a controller restart) have no ip until the agent enrolls again:
+                # take it from the enrolled serve_url so routing and probes can connect
+                ip, port = self._serve_addr(v)
+                if ip:
+                    p["ip"] = ip
+                    p.setdefault("port", port)
         fleet_site_pcmodels.note_sync(self, name, status)   # outside the lock: it takes site.lock itself
         jobs = [j for j in self.jobs.values() if j["node"] == name and j["status"] == "queued"]
         for j in jobs:
@@ -498,6 +534,71 @@ class Site:
                     return True
         return False
 
+    @staticmethod
+    def _serve_addr(node: dict) -> tuple:
+        """(ip, port) from a node's enrolled serve_url, ("", 11434) when it has none."""
+        try:
+            u = urllib.parse.urlparse((node or {}).get("serve_url") or "")
+            return u.hostname or "", u.port or 11434
+        except ValueError:
+            return "", 11434
+
+    def _pc_addr(self, name: str, p: dict) -> tuple:
+        if p.get("ip"):
+            return p["ip"], int(p.get("port") or 11434)
+        return self._serve_addr(self.fst._read().get("nodes", {}).get(name))
+
+    @staticmethod
+    def _finite_num(x):
+        """float(x) for a real finite number, else None (bool, str, NaN, inf and huge ints never reach arithmetic)."""
+        if isinstance(x, bool) or not isinstance(x, (int, float)):
+            return None
+        try:
+            f = float(x)
+        except (OverflowError, ValueError, TypeError):
+            return None
+        return f if math.isfinite(f) else None
+
+    @staticmethod
+    def _gpu_alias(g):
+        """A GPU row with the short key names the Swarm panel reads next to the agent's own (*_mb, *_pct, *_c)."""
+        if not isinstance(g, dict):
+            return g
+        e = dict(g)
+        e["utilization"] = g.get("utilization_pct"); e["memory_used"] = g.get("memory_used_mb")
+        e["memory_total"] = g.get("memory_total_mb"); e["temperature"] = g.get("temperature_c")
+        e["driver"] = g.get("driver")
+        return e
+
+    def _inventory_provenance(self, p: dict) -> dict:
+        """The Swarm panel's view of one PC's model list (it shows a PC as verified only when this says so).
+        Same verdicts as inventory_status / inventory_routing; nothing is decided here."""
+        status, routing = self.inventory_status(p), self.inventory_routing(p)
+        rows = p.get("models")
+        well_formed = isinstance(rows, list) and all(isinstance(m, dict) and isinstance(m.get("name"), str) and m["name"].strip() for m in rows)
+        agent_age = self._finite_num(p.get("model_inventory_age_s"))
+        received = self._finite_num(p.get("_model_inventory_received_monotonic"))
+        since = time.monotonic() - received if received is not None else None
+        own = p.get("model_inventory_source") == "own_ollama" and p.get("model_inventory_status") == "verified"
+        if rows is not None and not well_formed:
+            state = "malformed_models"
+        elif status == "verified":
+            state = "available" if rows else "empty"
+        elif status in ("stale", "unavailable", "offline"):
+            state = status
+        elif own and self.inventory_age(p) is None:
+            state = "invalid_age"
+        else:
+            state = "unverified"
+        return {"agent_age_s": agent_age if agent_age is not None and agent_age >= 0 else None,
+                "since_receipt_s": round(since, 3) if since is not None and since >= 0 else None,
+                "receipt_valid": bool(since is not None and since >= 0),
+                "invalid_age": bool(own and self.inventory_age(p) is None),
+                "malformed_models": bool(rows is not None and not well_formed),
+                "state": state, "verified": status == "verified", "stale": status == "stale", "routing": routing,
+                "max_age_s": ONLINE_S, "route_max_age_s": ROUTE_STALE_MAX_S, "required": True,
+                "last_seen": [m["name"] for m in rows] if well_formed else []}
+
     def pc_list(self) -> list:
         nodes = self.fst._read().get("nodes", {})
         out = []
@@ -505,12 +606,14 @@ class Site:
             if v.get("role") != "pc":
                 continue
             p = self.pcs.get(n, {})
+            prov = self._inventory_provenance(p)
             out.append({"name": n, "node_id": v.get("node_id") or n, "heartbeat_at": p.get("ts"), "inventory_at": p.get("model_inventory_at"),
                         "model_inventory_source": p.get("model_inventory_source"), "model_inventory_status": self.inventory_status(p),
                         "model_inventory_at": p.get("model_inventory_at"), "model_inventory_age_s": self.inventory_age(p), "model_inventory_error": p.get("model_inventory_error"),
                         "model_inventory_routing": self.inventory_routing(p),
                         "routable_models": (p.get("models") or []) if self.inventory_routing(p) != "blocked" else [],
-                        "gizmo_at": self.gizmo_ok_ts or None, "gpus": p.get("gpus") or [], "ollama_ok": p.get("ollama_ok") if self.online(p) else None,
+                        "gizmo_at": self.gizmo_ok_ts or None, "gpus": [self._gpu_alias(g) for g in (p.get("gpus") or []) if isinstance(g, dict)],
+                        "ts": p.get("ts"), "enrolled_id": v.get("node_id"), "inventory_provenance": prov, "models_last_seen": prov["last_seen"], "ollama_ok": p.get("ollama_ok") if self.online(p) else None,
                         "model_inventory": (p.get("models") or []) if self.inventory_status(p) == "verified" else [], "ip": p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0], "status": v["status"], "online": self.online(p),
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
@@ -525,7 +628,9 @@ class Site:
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason")
+    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
+                   "ts", "enrolled_id", "models_last_seen", "inventory_provenance")
+    PROTECTED_NODE_KEYS = frozenset(NODE_FIELDS) | {"name", "online", "yielded", "vram_gb", "locked", "session_user", "customer_active"}
 
     def _node_extra(self, n) -> dict:
         """Display fields for the hub dashboard (no tokens/secrets): what pc_list() shows plus the panel's power/needs_rerun probe."""
@@ -533,7 +638,8 @@ class Site:
         out = {k: row.get(k) for k in self.NODE_FIELDS}
         g = row.get("gizmo") or {}
         out.update(locked=g.get("locked"), session_user=g.get("user"), customer_active=g.get("session"))
-        out.update(self.row_extra.get(n, {}))
+        # the panel's reachability probe (power, needs_rerun, ...) adds display hints only, it never overwrites a field above
+        out.update({k: v for k, v in (self.row_extra.get(n) or {}).items() if k not in self.PROTECTED_NODE_KEYS})
         return out
 
     def state_frame(self) -> dict:
@@ -541,7 +647,7 @@ class Site:
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
             nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")} | self._node_extra(n)
-                         | fleet_site_pcmodels.node_fields(self, n))
+                         | fleet_site_pcmodels.node_fields(self, n) | fleet_site_pcactivity.node_fields(self, n))
             if not (on and p.get("ollama_ok") is True and self.inventory_routing(p) != "blocked"):
                 continue
             if y:
@@ -549,7 +655,7 @@ class Site:
                 continue
             slots += 1
             for g in p.get("gpus", []):
-                gp.append({**g, "name": f"{n}: {g.get('name')}", "index": len(gp)})
+                gp.append({**self._gpu_alias(g), "name": f"{n}: {g.get('name')}", "index": len(gp)})
             for m in p.get("models", []):
                 models[m["name"]] = m
         present = {r["name"] for r in nodes}
@@ -563,7 +669,11 @@ class Site:
                               "gizmo_at": self.gizmo_ok_ts or None, "online": None, "models": []})
         for row in nodes:
             row["models"] = row.pop("model_inventory", row.get("models", []))
-        return {"supports_device_targeting": True, "gpus": gp, "models": list(models.values()), "slots": max(slots, 0), "yielded": slots == 0, "yield_reason": "no PC is locked and free in Gizmo" if slots == 0 else None,
+        free, busy = self.free_now()
+        for row in nodes:
+            if isinstance(row.get("inflight"), int):
+                row["busy"] = row["inflight"] >= 1
+        return {"supports_device_targeting": True, "ts": time.time(), "slots_free": free, "slots_busy": busy, "site_queue": False, "gpus": gp, "models": list(models.values()), "slots": max(slots, 0), "yielded": slots == 0, "yield_reason": "no PC is locked and free in Gizmo" if slots == 0 else None,
                 "nodes": nodes, "version": fc.current_release().get("version")}
 
     # ---- router ----
@@ -584,6 +694,12 @@ class Site:
         except (TypeError, ValueError):
             kv, window = 131072.0, 4096
         return (gb * 1.1 + 0.5) + window * kv / 1073741824
+
+    def _pc_load(self, p: dict) -> tuple:
+        """How busy a free PC is, lowest first: requests the controller still tracks on it, its GPU utilisation
+        (quarters, so noise does not decide) and when it was last given work (least recently used first)."""
+        util = max([self._finite_num(g.get("utilization_pct")) or 0.0 for g in (p.get("gpus") or []) if isinstance(g, dict)] + [0.0])
+        return (len(p.get("_pc_jobs") or {}), int(max(0.0, min(util, 100.0)) // 25), self._finite_num(p.get("_last_pick")) or 0.0)
 
     def pick(self, model: str | None, exclude=(), num_ctx: int | None = None):
         """The WEAKEST free PC that can hold the model (smallest card whose VRAM fits the weights plus the
@@ -608,7 +724,8 @@ class Site:
             # idle model, e.g. another PC's warm default), then the weakest card that fits
             res = _resident(p, model)
             evict = 0 if res or not (p.get("loaded") or []) else 1
-            key = (p.get("inflight", 0), 0 if fits else 1, 0 if res else 1, evict, vram if fits else -vram, n)
+            # equally good PCs (same card class): the least loaded one, so the same PC is not taken every time
+            key = (p.get("inflight", 0), 0 if res else 1, 0 if fits else 1, evict, vram if fits else -vram, self._pc_load(p), n)
             if best is None or key < best[0]:
                 best = (key, n)
         return best[1] if best else None
@@ -637,7 +754,7 @@ class Site:
             return 200, {"content-type": "application/json"}, iter([json.dumps({"models": loaded}).encode()])
         if method == "GET" and pth in ("/", "/api/version"):
             return 200, {"content-type": "application/json"}, iter([b'{"version":"site-router"}'])
-        num_ctx = None
+        num_ctx, doc = None, {}
         try:
             doc = (json.loads(body or b"{}") or {}) if body else {}
             model = doc.get("model")
@@ -645,16 +762,27 @@ class Site:
             num_ctx = opts.get("num_ctx") if isinstance(opts.get("num_ctx"), int) and not isinstance(opts.get("num_ctx"), bool) else None
         except (ValueError, AttributeError):
             model = None
+        pinned = next((v.strip() for k, v in (headers or {}).items() if str(k).lower() == "x-fleet-pc" and isinstance(v, str) and v.strip()), None)
+        if pinned:      # the caller named the PC: that PC or a concrete refusal, never another one
+            refusal = self._pinned_reserve(pinned, model)
+            if refusal:
+                return refusal
         tried = set()
-        for _ in range(2):
-            n = self.pick(model, tried, num_ctx) if num_ctx else self.pick(model, tried)
-            if not n:
-                break
+        for _ in range(1 if pinned else 2):
+            if pinned:
+                n = pinned              # _pinned_reserve already took its slot
+                p = self.pcs[n]
+            else:
+                with self.lock:      # pick and take the slot in one step: two requests never land on one PC
+                    n = self.pick(model, tried, num_ctx) if num_ctx else self.pick(model, tried)
+                    if not n:
+                        break
+                    p = self.pcs[n]
+                    p["inflight"] = int(p.get("inflight") or 0) + 1
             tried.add(n)
-            p = self.pcs[n]
+            p["_last_pick"] = time.time()
+            self.busy_changed()
             tok = self.fst._read()["nodes"][n]["token"]
-            with self.lock:
-                p["inflight"] += 1
             if notify is not None:
                 try:
                     notify({"pc": _safe_pc(n)})
@@ -662,7 +790,10 @@ class Site:
                     log.debug("pick notice for %s not sent", n)
             owner = _SiteResponse(self, n, p)
             try:
-                conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=_request_max_s())
+                ip, port = self._pc_addr(n, p)
+                if not ip:
+                    raise ConnectionError("PC ip unknown")
+                conn = http.client.HTTPConnection(ip, port, timeout=_request_max_s())
                 owner.conn = conn
                 with self.lock:
                     self.conns.setdefault(n, set()).add(conn)
@@ -671,25 +802,121 @@ class Site:
                 conn.request(method, path, body=body or None, headers=hdr)
                 r = conn.getresponse()
                 owner.response = r
-                if r.status >= 500 and r.status != 503:
+                if r.status == 503:      # the PC cannot take it now (busy, or its customer just sat down): not a fault
+                    raise _PcBusy(n)
+                if r.status >= 500:
                     raise ConnectionError(f"PC answered {r.status}")
                 response_headers = {k: v for k, v in r.getheaders() if k.lower() in ("content-type",)}
                 response_headers["x-served-by"] = response_headers["x-fleet-pc"] = _safe_pc(n)   # which PC answered, for the hub's Live cards
+                fleet_site_pcactivity.on_start(self, n, owner, headers, doc, response_headers, path=pth)   # never raises
             except BaseException as e:
                 owner.close()
                 if not isinstance(e, Exception):
                     raise
+                if isinstance(e, _PcBusy):
+                    log.info("route %s: %s answered busy, not waiting for it", path, n)
+                    if pinned:
+                        return self._pinned_error(503, "pinned_pc_busy", n, "pinned PC busy (no fallback)", retry_after="3")
+                    continue
                 with self.lock:
                     p["fails"] = p.get("fails", 0) + 1
                     if p["fails"] >= 3:
                         p["open_until"] = time.time() + 30
                 log.warning("route %s via %s failed: %s", path, n, e)
+                if pinned:
+                    return self._pinned_error(502, "pinned_pc_unreachable", n, f"pinned PC unreachable ({type(e).__name__}) - no fallback")
                 continue
 
             return r.status, response_headers, owner
 
+        # Nothing can take it NOW: answer at once. The request waits in the hub's queue (the only queue), never here.
+        return self._refusal(model)
+
+    def free_now(self) -> tuple:
+        """(free, busy) among the PCs that may take work right now (online, approved, not in use, Ollama up, model
+        list usable, circuit closed): the site's real spare capacity, one request per PC."""
+        now, free, busy = time.time(), 0, 0
+        nodes = self.fst._read().get("nodes", {})
+        for n, p in list(self.pcs.items()):
+            if (not self.online(p) or self.effective_yield(n, p) or p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked"
+                    or p.get("open_until", 0) > now or nodes.get(n, {}).get("status") != "approved"):
+                continue
+            if int(p.get("inflight") or 0) >= 1:
+                busy += 1
+            else:
+                free += 1
+        return free, busy
+
+    def _refusal(self, model):
+        """503 + Retry-After, sent immediately. The wording of "error" is what the hub recognises as a capacity
+        answer (fleet_admission.SITE_REFUSAL): it keeps the request in its own queue and sends it elsewhere or
+        back here later. "reason" says why in one word; "queued": false states that nothing is held here."""
+        free, busy = self.free_now()
+        reason = "all_pcs_busy" if busy and not free else ("no_free_pc_for_model" if free else "no_eligible_pc")
         retry = "3" if model and any(self.online(p) for p in self.pcs.values()) else "10"
-        return 503, {"content-type": "application/json", "retry-after": retry}, iter([json.dumps({"error": "no PC available for this request"}).encode()])
+        doc = {"error": "no PC available for this request", "reason": reason, "pcs_free": free, "pcs_busy": busy, "queued": False}
+        return 503, {"content-type": "application/json", "retry-after": retry, "x-fleet-refusal": reason}, iter([json.dumps(doc).encode()])
+
+    def busy_changed(self):
+        """A PC became busy or free: ask the tunnel for a state frame now instead of at the next 10 s tick."""
+        cb = getattr(self, "on_busy_change", None)
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                log.debug("busy-change notice not delivered")
+
+    def _pinned_error(self, code: int, error: str, name: str, message: str, **extra):
+        hdrs = {"content-type": "application/json"}
+        if self.fst._read()["nodes"].get(name, {}).get("role") == "pc" and _safe_pc(name):
+            hdrs["x-served-by"] = hdrs["x-fleet-pc"] = _safe_pc(name)
+        hdrs.update({k.replace("_", "-"): v for k, v in extra.items() if k == "retry_after"})
+        doc = {"error": error, "device": _safe_pc(name), "message": message} | {k: v for k, v in extra.items() if k != "retry_after"}
+        return code, hdrs, iter([json.dumps(doc).encode()])
+
+    def _pinned_reserve(self, n: str, model):
+        """Request header X-Fleet-PC: check the named PC and take its one slot NOW. Returns None when reserved, else
+        the refusal to send: 409 for a PC that cannot serve this at all, 503 + Retry-After when it is only busy or
+        in use (the caller's queue holds the request; nothing ever waits here and no other PC is tried)."""
+        node = self.fst._read()["nodes"].get(n)
+        p = self.pcs.get(n)
+        if not node or node.get("role") != "pc":
+            return self._pinned_error(409, "pinned_pc_unknown", n, "pinned PC is unknown (no fallback)")
+        if not p or not self.online(p):
+            return self._pinned_error(409, "pinned_pc_offline", n, "pinned PC is offline (no fallback)")
+        if node.get("status") != "approved":
+            return self._pinned_error(409, "pinned_pc_not_approved", n, "pinned PC is not approved (no fallback)")
+        if self.effective_yield(n, p):
+            return self._pinned_error(503, "pinned_pc_yielded", n, "pinned PC is in use or not free in Gizmo (no fallback)", retry_after="30")
+        if p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked":
+            return self._pinned_error(409, "pinned_pc_not_available", n, "pinned PC inventory/ollama not available (no fallback)")
+        own = p.get("pc_models") if isinstance(p.get("pc_models"), list) else p.get("models")
+        if model and not any(isinstance(m, dict) and m.get("name") in (model, f"{model}:latest") for m in own or []):
+            return self._pinned_error(409, "pinned_pc_model_missing", n, "pinned PC does not have the requested model (no fallback)", model=model)
+        with self.lock:
+            if int(p.get("inflight") or 0) < 1:
+                p["inflight"] = int(p.get("inflight") or 0) + 1
+                return None
+        return self._pinned_error(503, "pinned_pc_busy", n, "pinned PC busy (no fallback)", retry_after="3")
+
+    @staticmethod
+    def _legacy_gpu_test(worker: dict, body: dict, name: str) -> dict:
+        """The reply of a PC agent from before fleet_diagnostic ({"pc", "gpu", "ollama_ok", "inference": {...}}, the
+        cafe's NAS agent and the panel's exact-PC test) in the hub's diagnostic shape. Identity is the agent's own
+        name, which must be the enrolled name the controller dialled."""
+        inf = worker.get("inference") if isinstance(worker.get("inference"), dict) else {}
+        same = str(worker.get("pc") or "").lower() == str(name).lower()
+        gpus = worker.get("gpu") if isinstance(worker.get("gpu"), list) else []
+        out = {"actual": {"device": body.get("device") if same else None, "host": worker.get("pc"),
+                          "gpu": (gpus[0].get("name") if gpus and isinstance(gpus[0], dict) else None),
+                          "confirmed": bool(same and worker.get("ollama_ok")), "confirmation": "worker-reported" if same else "none",
+                          "model": inf.get("model"), "digest": None},
+               "ok": bool(inf.get("ok")), "response": inf.get("prefix"), "eval_count": inf.get("eval_count"),
+               "tokens_per_s": inf.get("tokens_per_s", inf.get("tok_s")), "legacy_agent": True}
+        if not inf.get("ok"):
+            out["error"] = {"code": "model_unavailable" if inf.get("error") == "model_not_in_store" else "worker_inference_failed",
+                            "message": str(inf.get("error") or "inference not ok")[:200]}
+        return out
 
     def diagnostic(self, body):
         # Tunnel cancellation can arrive while the handler is blocked in a worker
@@ -733,7 +960,10 @@ class Site:
             return finish("model_inventory_" + inventory_status, "Selected PC model inventory is " + inventory_status)
         if not any(m.get("name") == body.get("model") for m in p.get("models", [])):
             return finish("model_unavailable", "Model is not installed on selected worker")
-        conn = http.client.HTTPConnection(p["ip"], p.get("port", 11434), timeout=timeout_s(body.get("timeout_s")))
+        ip, port = self._pc_addr(n, p)
+        if not ip:
+            return finish("controller_unreachable", "Worker address is not known yet")
+        conn = http.client.HTTPConnection(ip, port, timeout=timeout_s(body.get("timeout_s")))
         out["user_active"] = bool(self.effective_yield(n, p))
 
         manual = body.get("manual") is True
@@ -758,6 +988,8 @@ class Site:
             response = conn.getresponse()
             worker = json.loads(response.read())
             check_eligible()
+            if isinstance(worker, dict) and not worker.get("actual") and "pc" in worker and isinstance(worker.get("inference"), dict):
+                worker = self._legacy_gpu_test(worker, body, n)      # agent older than fleet_diagnostic
             actual = worker.get("actual") or {}
             if not actual:
                 return finish("targeting_unsupported", "Worker does not support pinned diagnostics")
@@ -776,7 +1008,7 @@ class Site:
         except Exception as exc:
             if not manual and (conn.fleet_cancelled or self.effective_yield(n, p)):
                 return finish("reserved_for_user", "Worker is reserved for its user")
-            return finish("controller_unreachable", f"{p['ip']}:{p.get('port', 11434)}: {type(exc).__name__}: {exc}")
+            return finish("controller_unreachable", f"{ip}:{port}: {type(exc).__name__}: {exc}")
         finally:
             if not manual:
                 with self.lock:
@@ -952,6 +1184,7 @@ def make_lan_handler(site: Site):
                 host = self.headers.get("Host", "")
                 try:
                     txt = open(p, encoding="utf-8").read().replace("__SITE_URL__", f"http://{host}")
+                    txt = txt.replace("__AGENT_ASSET__", site.LEGACY_NAS_AGENT_ASSET if site.setting("legacy_nas_agent") is True else "")
                 except OSError:
                     return self._json(404, {"error": "enroll.ps1 not packaged"})
                 return self._send(200, txt.encode(), "text/plain; charset=utf-8")
