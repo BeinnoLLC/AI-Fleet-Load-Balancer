@@ -120,6 +120,8 @@ class Agent:
         self.port = int(cfg.get("FLEET_SERVE_PORT", "11434"))
         self.allow = {x for x in (cfg.get("FLEET_ALLOW_FROM", "") or "").split(",") if x} | {"127.0.0.1", "::1"}
         self.token = ""
+        # optional second key the cafe's NAS build accepted (FLEET_API_KEY in node.env), sent as X-Fleet-Token or Bearer
+        self.api_key = str((cfg or {}).get("FLEET_API_KEY") or "").strip() if isinstance(cfg, dict) else ""
         self.config: dict = {"models": [], "ctx": 8192}
         self.yielded = False
         self.yield_reason = None
@@ -147,6 +149,19 @@ class Agent:
             log(f"yield disabled: {e}")
 
     # ---- site API ----
+
+    def token_ok(self, headers) -> bool:
+        """X-Fleet-Token, or Authorization: Bearer, must equal the enrolled token or the optional FLEET_API_KEY."""
+        import hmac
+        tok = (headers.get("X-Fleet-Token") or "").strip()
+        if not tok:
+            authz = headers.get("Authorization") or ""
+            if authz.lower().startswith("bearer "):
+                tok = authz[7:].strip()
+        if not tok:
+            return False
+        token, api_key = getattr(self, "token", "") or "", getattr(self, "api_key", "") or ""
+        return bool((token and hmac.compare_digest(tok, token)) or (api_key and hmac.compare_digest(tok, api_key)))
     def enroll(self):
         mac = "%012x" % uuid.getnode()
         body = {"hostname": socket.gethostname(), "mac": mac, "user": os.environ.get("FLEET_FAKE_USER") or os.environ.get("USERNAME") or os.environ.get("USER"),
@@ -725,7 +740,7 @@ class Agent:
 
             def handle_any(self):
                 ip = self.client_address[0]
-                if ip not in agent.allow or self.headers.get("X-Fleet-Token") != agent.token or not agent.token:
+                if ip not in agent.allow or not agent.token_ok(self.headers):
                     self.send_response(403); self.send_header("Content-Length", "0"); self.end_headers(); return
                 path = self.path.split("?")[0]
                 if self.command == "POST" and path == "/gpu/test":

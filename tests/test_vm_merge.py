@@ -523,3 +523,17 @@ def test_site_bundle_ships_the_new_module_and_builds(tmp_path):
                 if re.search(r"ollama_relay|swarm-dashboard", txt):
                     used.add(n)
     assert used == set(), used
+
+
+def test_agent_accepts_enrolled_token_bearer_and_api_key_only():
+    import fleet_nodeagent as na
+    a = na.Agent.__new__(na.Agent)
+    a.token, a.api_key = "enrolled-tok", "nas-key"
+    assert a.token_ok({"X-Fleet-Token": "enrolled-tok"})
+    assert a.token_ok({"Authorization": "Bearer enrolled-tok"})
+    assert a.token_ok({"X-Fleet-Token": "nas-key"})
+    assert a.token_ok({"Authorization": "bearer nas-key"})
+    assert not a.token_ok({"X-Fleet-Token": "wrong"})
+    assert not a.token_ok({})
+    a.token, a.api_key = "", ""
+    assert not a.token_ok({"X-Fleet-Token": ""})
