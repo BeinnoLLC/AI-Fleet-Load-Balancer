@@ -579,6 +579,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-chip{--h:200;position:relative;display:grid;grid-template-columns:minmax(0,1fr) auto;gap:1px 8px;padding:6px 9px 8px;border-radius:8px;border:1px solid color-mix(in srgb,hsl(var(--h) 70% 60%) 45%,var(--line));background:color-mix(in srgb,hsl(var(--h) 70% 60%) 9%,var(--card));overflow:hidden;font-size:11px;color:var(--muted-foreground)}
 .fl-chip .fl-cm{font-size:12px;font-weight:700;color:var(--foreground);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.fl-chip .fl-ct{font-weight:700;color:var(--foreground);font-variant-numeric:tabular-nums}
 .fl-chip .fl-cx{grid-column:1/-1;display:flex;gap:10px;flex-wrap:wrap}
+.fl-off{font-style:normal;font-size:9.5px;font-weight:700;margin-left:5px;padding:0 5px;border-radius:999px;border:1px solid color-mix(in srgb,var(--warning) 60%,var(--line2));color:var(--warning);white-space:nowrap}
 .fl-chip .fl-cold{color:var(--fl-cold);font-weight:700}.fl-chip .fl-re{color:var(--fl-rerouted);font-weight:700}
 .fl-chip::after{content:"";position:absolute;left:0;bottom:0;height:3px;width:42%;background:linear-gradient(90deg,transparent,hsl(var(--h) 75% 62%),transparent);animation:fl-sweep 1.5s linear infinite}
 .fl-chip.ghost{border-style:dashed;background:none}.fl-chip.ghost::after{display:none}
@@ -2407,7 +2408,7 @@ function flQKey(e){return String(e.queued_at)+'|'+(e.client||'')}
 function flChipTitle(c){
   const tps=flNum(c.tokens_per_s);
   return [c.state==='routed'?'starting':'running',c.gpu_index!=null?'GPU '+c.gpu_index:null,tps!=null?Math.round(tps)+' tok/s':null,
-    c.outcome==='cold_load'?'cold load':null,c.rerouted_from?'rerouted from '+c.rerouted_from:null,c.attribution_basis?'PC match: '+c.attribution_basis:null,
+    c.outcome==='cold_load'?'cold load':null,c.offload?'RAM offload (slower)':null,c.rerouted_from?'rerouted from '+c.rerouted_from:null,c.attribution_basis?'PC match: '+c.attribution_basis:null,
     c.short_id?'request '+c.short_id:null].filter(Boolean).join(' · ');
 }
 function flChipHTML(c,epoch){
@@ -2651,13 +2652,13 @@ function flPcUnit(p,site,taken){
     dim:!!locked||!up,lock:locked,note:p.loaded_models!=null&&age!=null&&age>90?'as of '+flPcAge(age):'',yieldWhy:p.yield_reason?String(p.yield_reason):''};
 }
 const flStDot=w=>'<span class="fl-jst" role="img" aria-label="'+esc(w)+'" title="'+esc(w)+'"><i class="fl-sd fl-sd-'+esc(w.replace(' ','-'))+'"></i></span>';
-const flJobModel=m=>'<b class="fl-jmodel" title="'+esc((m||'model not named')+' · model running now')+'">'+esc(m?modelLabel(m):'?')+'</b>';
+const flJobModel=(m,off)=>'<b class="fl-jmodel" title="'+esc((m||'model not named')+' · model running now'+(off?' · RAM offload: part of the model runs from system RAM, slower':''))+'">'+esc(m?modelLabel(m):'?')+'</b>'+(off?'<i class="fl-off" title="RAM offload">RAM offload</i>':'');
 const flAgo=ts=>Number.isFinite(ts)?dur(Date.now()/1000-ts)+' ago':null;
 /* What a busy machine is doing right now: one row per request (model, elapsed, speed, state), then the numbers that matter. */
 function flJobsHTML(u,epoch){
   const spd=c=>{const t=flNum(c.tokens_per_s);return t!=null?'<b>'+Math.round(t)+' tok/s</b>':u.tps!=null?'<span title="'+esc(u.tpsNote||'')+'">~<b>'+Math.round(u.tps)+' tok/s</b></span>':'<b>— tok/s</b>'};
   let rows=u.inflight.map(c=>{const el=flNum(c.elapsed_s)||0;
-    return '<div class="fl-job" data-k="job-'+esc(c.request_id||c.short_id||c.started_at)+'"><span>'+flJobModel(c.model)+'</span>'
+    return '<div class="fl-job" data-k="job-'+esc(c.request_id||c.short_id||c.started_at)+'"><span>'+flJobModel(c.model,c.offload)+'</span>'
      +'<span class="fl-jt" title="time since the request started">⏱ <b data-el="'+(epoch-el).toFixed(1)+'">'+dur(el)+'</b></span><span class="fl-js">'+spd(c)+'</span>'
      +flStDot(c.state==='routed'?'starting':c.outcome==='cold_load'?'cold load':'running')+'</div>'}).join('');
   if(u.pad>0)rows+='<div class="fl-job pad" data-k="job-pad" title="'+esc(u.padWhy)+'"><span>'+(u.padModel?flJobModel(u.padModel):'<span class="fl-nojob" title="A task is running here">running</span>')+(u.pad>1?' ×'+u.pad:'')

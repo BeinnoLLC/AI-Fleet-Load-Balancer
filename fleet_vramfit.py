@@ -25,6 +25,10 @@ MEDIANET_PC_MODEL_MAX_BYTES = 6_000_000_000   # cafe PC ceiling and its VRAM-unk
 WEIGHT_FACTOR = 1.2                 # weights x 1.2 ...
 OVERHEAD_GB = 1.5                   # ... + 1.5 GB for context / compute buffers
 ENV_CEILING = "FLEET_PC_MODEL_MAX_BYTES"
+ENV_RAM_OFFLOAD = "FLEET_RAM_OFFLOAD_MB"          # this host's reserved RAM budget for offloaded layers (0 = off)
+ENV_RAM_OFFLOAD_HOSTS = "FLEET_RAM_OFFLOAD_HOSTS"  # hub side, per host: "raider=65536,192.168.1.12=32768"
+OFFLOAD_TIMEOUT_FACTOR = 3.0                      # an offloaded model streams slower: read timeouts x3
+OFFLOAD_SCORE_PENALTY = 1                         # sort key: after every host that fits fully in VRAM
 
 
 def need_mb(size_gb) -> float:
@@ -83,3 +87,44 @@ def model_fits(size_bytes, vram_mb, pc: bool = False, env=None):
 def pick_models(models, vram_mb, pc: bool = False, env=None) -> list:
     """The test-picker filter: rows (dicts with name/size, or bare names) this device may be asked to run."""
     return [m for m in models or [] if model_fits(m.get("size") if isinstance(m, dict) else None, vram_mb, pc, env)[0]]
+
+
+def _mb(v) -> float:
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return 0.0
+    return n if n > 0 and n == n else 0.0
+
+
+def ram_offload_mb(host=None, env=None) -> float:
+    """Reserved RAM (MB) a host may spend on offloaded layers. Hub side: FLEET_RAM_OFFLOAD_HOSTS maps host name / ip /
+    url to MB. Host side (or no match): FLEET_RAM_OFFLOAD_MB. Default 0 = off, so every device stays VRAM-only."""
+    e = os.environ if env is None else env
+    if host:
+        h = str(host).lower().replace("http://", "").replace("https://", "").split("/")[0].split(":")[0]
+        for part in str(e.get(ENV_RAM_OFFLOAD_HOSTS) or "").split(","):
+            k, _, v = part.partition("=")
+            if k.strip().lower() == h and _mb(v):
+                return _mb(v)
+    return _mb(e.get(ENV_RAM_OFFLOAD))
+
+
+def fit_class(size_bytes, vram_mb, ram_mb=0, pc: bool = False, env=None) -> str:
+    """"vram" (fits the largest card, the normal rule), "offload" (needs VRAM + the reserved RAM budget) or "no".
+
+    Cafe PCs (pc=True) never offload: they stay VRAM-only and under the 6 GB ceiling. Unknown size counts as "vram"."""
+    ok, _ = model_fits(size_bytes, vram_mb, pc, env)
+    if ok:
+        return "vram"
+    ram = 0.0 if pc else _mb(ram_mb)
+    vram = _num(vram_mb)
+    if ram and vram and _num(size_bytes) and need_mb(size_bytes / 1e9) <= vram + ram:
+        return "offload"
+    return "no"
+
+
+def model_fits_offload(size_bytes, vram_mb, ram_mb=0, pc: bool = False, env=None):
+    """(ok, mode): mode is "vram", "offload" or "no"; the reason text for "no" comes from model_fits."""
+    c = fit_class(size_bytes, vram_mb, ram_mb, pc, env)
+    return c != "no", c
