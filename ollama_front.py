@@ -1308,6 +1308,8 @@ def _build_app() -> FastAPI:
         names = set(n for n in local if n)
         names.update((STRATA_TAG, JEV_TAG, "openjev:latest", "openjev", "jev:latest", "systemone:latest"))
         gpu = state.get("gpu")
+        if gpu is not None and not callable(getattr(gpu, "snapshot", None)):
+            return []  # no readable fleet view: never call a model unknown on partial data
         for h in (gpu.snapshot() if gpu is not None else []):
             for m in (h.get("models") or []):
                 n = m.get("name") if isinstance(m, dict) else m
