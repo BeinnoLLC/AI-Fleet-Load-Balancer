@@ -18,10 +18,12 @@ class FakeHost:
     """Answers GETs with a GPU/model listing and POST /api/chat with a reply naming this host.
 
     refuse: models answered 503 + Retry-After with the controller's "no PC available" body.
+    reply: optional callable(path, body) -> bytes, the NDJSON/JSON answer instead of the default one.
     """
 
-    def __init__(self, name, models, gpu=("NVIDIA GeForce RTX 3090", 24576), refuse=(), fail_body=None, served_by=None, served_header="x-served-by"):
+    def __init__(self, name, models, gpu=("NVIDIA GeForce RTX 3090", 24576), refuse=(), fail_body=None, served_by=None, served_header="x-served-by", reply=None):
         self.name, self.posts, self.refuse, self.fail_body = name, [], set(refuse), fail_body
+        self.reply = reply
         self.served_by, self.served_header = served_by, served_header
         rows = [{"name": m, "size": s, "digest": "sha256:x"} for m, s in models.items()]
         outer = self
@@ -63,6 +65,8 @@ class FakeHost:
                 if body.get("model") in outer.refuse:
                     return self._send(503, outer.fail_body or {"error": "no PC available for this request"},
                                       extra={"retry-after": "3"})
+                if outer.reply is not None:
+                    return self._send(200, outer.reply(self.path, body), "application/x-ndjson")
                 return self._send(200, json.dumps({"message": {"role": "assistant", "content": outer.name}, "done": True,
                                                          "eval_count": 20, "eval_duration": 400_000_000}).encode()
                                   + b"\n", "application/x-ndjson", extra={outer.served_header: outer.served_by} if outer.served_by else None)

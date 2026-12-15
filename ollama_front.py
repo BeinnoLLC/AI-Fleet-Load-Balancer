@@ -600,6 +600,293 @@ def _openai_to_native_generate(payload: dict, n: int, model_override: str | None
         body["keep_alive"] = payload["keep_alive"]
     return body
 
+def _oai_text(content) -> str:
+    """Flatten OpenAI message content (str | None | parts list) to plain text."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join([p["text"] for p in content
+                          if isinstance(p, dict) and p.get("type") == "text"
+                          and isinstance(p.get("text"), str)])
+    return "" if content is None else str(content)
+
+
+_B64_RE = re.compile(r"[A-Za-z0-9+/=\s]+")
+
+
+def _oai_images(content) -> list[str] | None:
+    """Base64 images of an OpenAI parts list (image_url data URLs or bare base64), as native wants.
+
+    None when a part cannot be carried natively (an http(s) URL: Ollama's own /v1 refuses those
+    too), so the caller keeps the OpenAI passthrough instead of silently dropping the picture.
+    """
+    out: list[str] = []
+    if not isinstance(content, list):
+        return out
+    for p in content:
+        if not isinstance(p, dict) or p.get("type") not in ("image_url", "input_image"):
+            continue
+        iu = p.get("image_url")
+        url = iu.get("url") if isinstance(iu, dict) else iu
+        if not isinstance(url, str) or not url.strip():
+            return None
+        url = url.strip()
+        if url.startswith("data:"):
+            head, sep, data = url.partition(",")
+            if not sep or ";base64" not in head:
+                return None
+            out.append(re.sub(r"\s+", "", data))
+        elif "://" not in url and _B64_RE.fullmatch(url):
+            out.append(re.sub(r"\s+", "", url))
+        else:
+            return None
+    return out
+
+
+def _native_tool_args(args) -> dict:
+    """OpenAI function.arguments (JSON string) -> the object native /api/chat requires."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args or "{}")
+        except ValueError:
+            return {}
+    return args if isinstance(args, dict) else {}
+
+
+def _openai_to_native_chat(payload: dict, n: int, model_override: str | None = None) -> dict | None:
+    """OpenAI chat body -> native /api/chat body carrying options.num_ctx.
+
+    Used where a fitted window must be forwarded: a site controller (served natively at the
+    per-PC window) and a host that cannot store a pinned /v1 variant. Carries what Ollama's own
+    /v1 layer carries: tools (tool_choice "none" drops them, a named function keeps only that
+    one), assistant tool_calls (arguments as objects), tool results (tool_call_id -> tool_name),
+    image parts (data URLs -> images), response_format. Returns None for a shape that cannot be
+    converted faithfully (remote image URLs), so the caller keeps the OpenAI passthrough.
+    """
+    model = payload.get("model")
+    if not isinstance(model, str) or not model:
+        return None
+    msgs = []
+    call_names: dict = {}
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        content = m.get("content")
+        nm = {"role": m.get("role") or "user", "content": _oai_text(content)}
+        imgs = _oai_images(content)
+        if imgs is None:
+            return None
+        if isinstance(m.get("images"), list):
+            imgs = imgs + [i for i in m["images"] if isinstance(i, str)]
+        if imgs:
+            nm["images"] = imgs
+        tcs = m.get("tool_calls")
+        if isinstance(tcs, list):  # native wants function.arguments as an object
+            out = []
+            for i, tc in enumerate(tcs):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+                name = fn.get("name") if isinstance(fn.get("name"), str) else ""
+                if isinstance(tc.get("id"), str):
+                    call_names[tc["id"]] = name
+                ntc = {"function": {"index": i, "name": name, "arguments": _native_tool_args(fn.get("arguments"))}}
+                if isinstance(tc.get("id"), str):
+                    ntc["id"] = tc["id"]
+                out.append(ntc)
+            if out:
+                nm["tool_calls"] = out
+        if isinstance(m.get("name"), str):
+            nm["name"] = m["name"]
+        if nm["role"] == "tool":
+            tname = m.get("tool_name") or m.get("name") or call_names.get(m.get("tool_call_id"))
+            if isinstance(tname, str) and tname:
+                nm["tool_name"] = tname
+            if isinstance(m.get("tool_call_id"), str):
+                nm["tool_call_id"] = m["tool_call_id"]
+        msgs.append(nm)
+    if not msgs:
+        return None
+    src = payload.get("options") if isinstance(payload.get("options"), dict) else {}
+    opts: dict = {}
+    for k in ("temperature", "top_p", "seed", "top_k", "repeat_penalty", "frequency_penalty", "presence_penalty"):
+        v = src.get(k, payload.get(k))
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            opts[k] = v
+    mt = src.get("num_predict", payload.get("max_tokens", payload.get("max_completion_tokens")))
+    if isinstance(mt, (int, float)) and not isinstance(mt, bool):
+        opts["num_predict"] = mt
+    st = src.get("stop", payload.get("stop"))
+    if isinstance(st, str) and st:
+        opts["stop"] = [st]
+    elif isinstance(st, list) and st:
+        opts["stop"] = st
+    opts["num_ctx"] = n
+    model_out = model_override or model
+    body = {"model": model_out, "messages": msgs,
+            "stream": bool(payload.get("stream")), "options": opts}
+    tools = [t for t in payload.get("tools") or [] if isinstance(t, dict)] if isinstance(payload.get("tools"), list) else []
+    choice = payload.get("tool_choice")
+    if tools and choice != "none":
+        if isinstance(choice, dict) and isinstance((choice.get("function") or {}).get("name"), str):
+            want = choice["function"]["name"]
+            tools = [t for t in tools if (t.get("function") or {}).get("name") == want] or tools
+        body["tools"] = tools
+    if payload.get("keep_alive") is not None:
+        body["keep_alive"] = payload["keep_alive"]
+    rf = payload.get("response_format")
+    if isinstance(rf, dict) and rf.get("type") == "json_object":
+        body["format"] = "json"
+    elif isinstance(rf, dict) and rf.get("type") == "json_schema":
+        schema = (rf.get("json_schema") or {}).get("schema") if isinstance(rf.get("json_schema"), dict) else None
+        body["format"] = schema if isinstance(schema, dict) else "json"
+    return body
+
+
+def _oai_tool_calls(tcs, start: int = 0, stream: bool = False) -> list[dict]:
+    """Native message.tool_calls -> OpenAI tool_calls: string JSON arguments, a call id each,
+    and (streaming) a running index, so calls spread over several chunks never share one."""
+    out = []
+    for i, tc in enumerate(t for t in tcs if isinstance(t, dict)):
+        fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+        args = fn.get("arguments")
+        if not isinstance(args, str):
+            args = json.dumps(args if args is not None else {})
+        cid = tc.get("id") if isinstance(tc.get("id"), str) and tc.get("id") else f"call_{os.urandom(6).hex()}"
+        row = {"id": cid, "type": "function", "function": {"name": fn.get("name") or "", "arguments": args}}
+        if stream:
+            row = {"index": start + i, **row}
+        out.append(row)
+    return out
+
+
+def _native_chat_reply_v1(d: dict, model: str) -> dict:
+    """Native /api/chat JSON -> OpenAI chat.completion shape."""
+    created = int(time.time())
+    rid = "chatcmpl-native" + str(created)
+    msg = d.get("message") or {}
+    out_msg: dict = {"role": msg.get("role", "assistant"),
+                     "content": _oai_text(msg.get("content"))}
+    # Real ollama /v1 (verified 2026-11-10 against hermes's daemon):
+    # native message.thinking is surfaced as message/delta .reasoning.
+    th = msg.get("thinking")
+    if isinstance(th, str) and th:
+        out_msg["reasoning"] = th
+    finish = "stop"
+    if d.get("done_reason") == "length":
+        finish = "length"   # num_predict truncation must not report "stop"
+    tcs = msg.get("tool_calls")
+    if isinstance(tcs, list) and tcs:
+        out_msg["tool_calls"] = _oai_tool_calls(tcs)
+        if not out_msg["content"]:
+            out_msg["content"] = None
+        finish = "tool_calls"
+    pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
+    return {"id": rid, "object": "chat.completion", "created": created, "model": model,
+            "system_fingerprint": "fp_ollama",
+            "choices": [{"index": 0, "message": out_msg, "finish_reason": finish}],
+            "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
+
+def _v1_native_relabeler(model: str, stream: bool):
+    """bytes-in / bytes-out converter: native /api/chat response -> OpenAI /v1.
+
+    One instance per request: feed raw response chunks, then call with
+    flush=True at end-of-stream. Streaming mode emits OpenAI SSE data
+    frames plus a final [DONE]; non-streaming mode buffers the whole
+    native JSON document and re-emits one chat.completion object. If the
+    native bytes do not parse, the original bytes pass through unmodified.
+    """
+    rid = f"chatcmpl-native-{int(time.time())}"
+    created = int(time.time())
+    buf = b""
+    role_sent = False
+    finish = "stop"
+    tool_index = 0
+
+    def sse(delta: dict, fr=None, usage=None) -> bytes:
+        d = {"id": rid, "object": "chat.completion.chunk", "created": created,
+             "model": model, "system_fingerprint": "fp_ollama",
+             "choices": [{"index": 0, "delta": delta, "finish_reason": fr}]}
+        if usage is not None:
+            d["usage"] = usage
+        return b"data: " + json.dumps(d, separators=(",", ":")).encode() + b"\n\n"
+
+    def feed(chunk: bytes, flush: bool = False) -> list[bytes]:
+        nonlocal buf, role_sent, finish, tool_index
+        if not stream:
+            buf += chunk
+            if not flush:
+                return []
+            try:
+                doc = json.loads(buf.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return [buf]
+            return [json.dumps(_native_chat_reply_v1(doc, model),
+                               separators=(",", ":")).encode("utf-8")]
+        buf += chunk
+        out = []
+        while True:
+            line, sep, rest = buf.partition(b"\n")
+            if not sep:
+                break
+            buf = rest
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except ValueError:
+                continue
+            msg = d.get("message") or {}
+            delta: dict = {}
+            role_seen = False
+            # Real ollama /v1 shape (verified against hermes's daemon):
+            # reasoning chunks stream as {"content": "", "reasoning": t};
+            # content chunks stream as {"content": t}; the first frame
+            # carries the role alongside.
+            th = msg.get("thinking")
+            if isinstance(th, str) and th:
+                # Real ollama reasoning frames carry content:"" alongside.
+                mc = msg.get("content")
+                delta = {"reasoning": th, "content": mc if isinstance(mc, str) else ""}
+                role_seen = True
+            elif msg.get("content"):
+                delta["content"] = msg["content"]
+                role_seen = True
+            if delta:
+                if not role_sent and role_seen:
+                    delta = {"role": msg.get("role") or "assistant", **delta}
+                    role_sent = True
+                out.append(sse(delta))
+            if isinstance(msg.get("tool_calls"), list) and msg["tool_calls"]:
+                tcs = _oai_tool_calls(msg["tool_calls"], start=tool_index, stream=True)
+                tool_index += len(tcs)
+                delta = {"tool_calls": tcs}
+                if not role_sent:
+                    delta = {"role": msg.get("role") or "assistant", "content": None, **delta}
+                    role_sent = True
+                out.append(sse(delta))
+                finish = "tool_calls"
+            if d.get("done"):
+                pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
+                # Real ollama maps native done_reason to the OpenAI finish
+                # reason: num_predict truncation reports "length", not
+                # "stop"; a tool-call turn keeps "tool_calls".
+                if d.get("done_reason") == "length" and finish != "tool_calls":
+                    finish = "length"
+                usage = None
+                if pt or ct:
+                    usage = {"prompt_tokens": pt, "completion_tokens": ct,
+                             "total_tokens": pt + ct}
+                out.append(sse({}, fr=finish, usage=usage))
+                out.append(b"data: [DONE]\n\n")
+                buf = b""
+                return out
+        return out
+
+    return feed
+
+
 def _v1_native_completions_relabeler(model: str, stream: bool):
     """bytes-in / bytes-out converter: native /api/generate response -> OpenAI /v1/completions."""
     rid = f"cmpl-native-{int(time.time())}"
@@ -2796,210 +3083,6 @@ def _build_app() -> FastAPI:
             events.log("routing", chosen_upstream=target, model=model,
                        why=f"num_ctx {n} injected dynamically (fit against free VRAM)")
         return {"options": {**opts, "num_ctx": n}}
-
-    def _oai_text(content) -> str:
-        """Flatten OpenAI message content (str | None | parts list) to plain text."""
-        if isinstance(content, str):
-            return content
-        if isinstance(content, list):
-            return "\n".join([p["text"] for p in content
-                              if isinstance(p, dict) and p.get("type") == "text"
-                              and isinstance(p.get("text"), str)])
-        return "" if content is None else str(content)
-
-    def _openai_to_native_chat(payload: dict, n: int, model_override: str | None = None) -> dict | None:
-        """OpenAI chat body -> native /api/chat body carrying options.num_ctx.
-
-        Last resort when the target host cannot store a pinned /v1 variant
-        (read-only model store): the native route honours num_ctx, so converting
-        keeps the caller's window instead of silently serving the daemon's
-        default (32k on hermes).
-        """
-        model = payload.get("model")
-        if not isinstance(model, str) or not model:
-            return None
-        msgs = []
-        for m in payload.get("messages") or []:
-            if not isinstance(m, dict):
-                continue
-            nm = {"role": m.get("role") or "user", "content": _oai_text(m.get("content"))}
-            tcs = m.get("tool_calls")
-            if isinstance(tcs, list):  # native wants function.arguments as an object
-                out = []
-                for tc in tcs:
-                    if not isinstance(tc, dict):
-                        continue
-                    fn = dict(tc.get("function") or {})
-                    if isinstance(fn.get("arguments"), str):
-                        try:
-                            fn["arguments"] = json.loads(fn["arguments"] or "{}")
-                        except ValueError:
-                            fn["arguments"] = {}
-                    out.append({"id": tc.get("id"), "type": tc.get("type", "function"), "function": fn})
-                nm["tool_calls"] = out
-            if isinstance(m.get("name"), str):
-                nm["name"] = m["name"]
-            msgs.append(nm)
-        if not msgs:
-            return None
-        src = payload.get("options") if isinstance(payload.get("options"), dict) else {}
-        opts: dict = {}
-        for k in ("temperature", "top_p", "seed", "top_k", "repeat_penalty"):
-            v = src.get(k, payload.get(k))
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                opts[k] = v
-        mt = src.get("num_predict", payload.get("max_tokens"))
-        if isinstance(mt, (int, float)) and not isinstance(mt, bool):
-            opts["num_predict"] = mt
-        st = src.get("stop", payload.get("stop"))
-        if isinstance(st, str) and st:
-            opts["stop"] = [st]
-        elif isinstance(st, list) and st:
-            opts["stop"] = st
-        opts["num_ctx"] = n
-        model_out = model_override or model
-        body = {"model": model_out, "messages": msgs,
-                "stream": bool(payload.get("stream")), "options": opts}
-        if payload.get("keep_alive") is not None:
-            body["keep_alive"] = payload["keep_alive"]
-        rf = payload.get("response_format")
-        if isinstance(rf, dict) and rf.get("type") == "json_object":
-            body["format"] = "json"
-        return body
-
-    def _native_chat_reply_v1(d: dict, model: str) -> dict:
-        """Native /api/chat JSON -> OpenAI chat.completion shape."""
-        created = int(time.time())
-        rid = "chatcmpl-native" + str(created)
-        msg = d.get("message") or {}
-        out_msg: dict = {"role": msg.get("role", "assistant"),
-                         "content": _oai_text(msg.get("content"))}
-        # Real ollama /v1 (verified 2026-11-10 against hermes's daemon):
-        # native message.thinking is surfaced as message/delta .reasoning.
-        th = msg.get("thinking")
-        if isinstance(th, str) and th:
-            out_msg["reasoning"] = th
-        finish = "stop"
-        if d.get("done_reason") == "length":
-            finish = "length"   # num_predict truncation must not report "stop"
-        tcs = msg.get("tool_calls")
-        if isinstance(tcs, list) and tcs:
-            oai = []
-            for i, tc in enumerate(tcs):
-                fn = dict(tc.get("function") or {})
-                args = fn.get("arguments")
-                if not isinstance(args, str):
-                    args = json.dumps(args or {})
-                oai.append({"id": f"call_{rid[-10:]}-{i}", "type": "function",
-                            "function": {"name": fn.get("name", ""), "arguments": args}})
-            out_msg["tool_calls"] = oai
-            out_msg["content"] = None
-            finish = "tool_calls"
-        pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
-        return {"id": rid, "object": "chat.completion", "created": created, "model": model,
-                "system_fingerprint": "fp_ollama",
-                "choices": [{"index": 0, "message": out_msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct}}
-
-    def _v1_native_relabeler(model: str, stream: bool):
-        """bytes-in / bytes-out converter: native /api/chat response -> OpenAI /v1.
-
-        One instance per request: feed raw response chunks, then call with
-        flush=True at end-of-stream. Streaming mode emits OpenAI SSE data
-        frames plus a final [DONE]; non-streaming mode buffers the whole
-        native JSON document and re-emits one chat.completion object. If the
-        native bytes do not parse, the original bytes pass through unmodified.
-        """
-        rid = f"chatcmpl-native-{int(time.time())}"
-        created = int(time.time())
-        buf = b""
-        role_sent = False
-        finish = "stop"
-
-        def sse(delta: dict, fr=None, usage=None) -> bytes:
-            d = {"id": rid, "object": "chat.completion.chunk", "created": created,
-                 "model": model, "system_fingerprint": "fp_ollama",
-                 "choices": [{"index": 0, "delta": delta, "finish_reason": fr}]}
-            if usage is not None:
-                d["usage"] = usage
-            return b"data: " + json.dumps(d, separators=(",", ":")).encode() + b"\n\n"
-
-        def feed(chunk: bytes, flush: bool = False) -> list[bytes]:
-            nonlocal buf, role_sent, finish
-            if not stream:
-                buf += chunk
-                if not flush:
-                    return []
-                try:
-                    doc = json.loads(buf.decode("utf-8"))
-                except (ValueError, UnicodeDecodeError):
-                    return [buf]
-                return [json.dumps(_native_chat_reply_v1(doc, model),
-                                   separators=(",", ":")).encode("utf-8")]
-            buf += chunk
-            out = []
-            while True:
-                line, sep, rest = buf.partition(b"\n")
-                if not sep:
-                    break
-                buf = rest
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    d = json.loads(line)
-                except ValueError:
-                    continue
-                msg = d.get("message") or {}
-                delta: dict = {}
-                role_seen = False
-                # Real ollama /v1 shape (verified against hermes's daemon):
-                # reasoning chunks stream as {"content": "", "reasoning": t};
-                # content chunks stream as {"content": t}; the first frame
-                # carries the role alongside.
-                th = msg.get("thinking")
-                if isinstance(th, str) and th:
-                    # Real ollama reasoning frames carry content:"" alongside.
-                    mc = msg.get("content")
-                    delta = {"reasoning": th, "content": mc if isinstance(mc, str) else ""}
-                    role_seen = True
-                elif msg.get("content"):
-                    delta["content"] = msg["content"]
-                    role_seen = True
-                if delta:
-                    if not role_sent and role_seen:
-                        delta = {"role": msg.get("role") or "assistant", **delta}
-                        role_sent = True
-                    out.append(sse(delta))
-                if msg.get("tool_calls"):
-                    tcs = []
-                    for i, tc in enumerate(msg["tool_calls"]):
-                        fn = dict(tc.get("function") or {})
-                        args = fn.get("arguments")
-                        if not isinstance(args, str):
-                            args = json.dumps(args or {})
-                        tcs.append({"index": i, "id": f"call_{rid[-10:]}-{i}", "type": "function",
-                                    "function": {"name": fn.get("name", ""), "arguments": args}})
-                    out.append(sse({"tool_calls": tcs}))
-                    finish = "tool_calls"
-                if d.get("done"):
-                    pt, ct = d.get("prompt_eval_count") or 0, d.get("eval_count") or 0
-                    # Real ollama maps native done_reason to the OpenAI finish
-                    # reason: num_predict truncation reports "length", not
-                    # "stop"; a tool-call turn keeps "tool_calls".
-                    if d.get("done_reason") == "length" and finish != "tool_calls":
-                        finish = "length"
-                    usage = None
-                    if pt or ct:
-                        usage = {"prompt_tokens": pt, "completion_tokens": ct,
-                                 "total_tokens": pt + ct}
-                    out.append(sse({}, fr=finish, usage=usage))
-                    out.append(b"data: [DONE]\n\n")
-                    buf = b""
-                    return out
-            return out
-
-        return feed
 
     # ------------------------- transparent passthrough ------------------------- #
     async def _proxy_cf(request: Request, k) -> StreamingResponse | Response:
