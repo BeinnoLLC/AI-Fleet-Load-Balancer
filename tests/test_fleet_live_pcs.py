@@ -347,7 +347,7 @@ assert(flPcCardHTML(pc({state:'user_active'}),epoch).includes('>In use by its us
 h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',8192,2000,null,null)]}),epoch);
 assert(h.includes('<b>2.0</b> / 8 GB')&&h.includes('RTX 3070')&&!h.includes('°C')&&!h.includes('util '));
 h=flPcCardHTML(pc({gpus:[gpuT('NVIDIA GeForce RTX 3070',null,null,null,null)]}),epoch);
-assert(!h.includes('VRAM')&&!h.includes('fl-vram'));noBad(h);
+assert(h.includes('VRAM not reported')&&h.includes('fl-vram na'));noBad(h);                       // VRAM is always on the card (2026-12-15)
 // --- offline / placeholder: name, status, an empty dimmed shelf, nothing else
 h=flPcCardHTML(pc({state:'offline',online:false,gpus:[],gpu_reported:false,models_status:'offline',models_count:null}),epoch);
 assert(h.includes('>Offline<')&&h.includes('ws-offline')&&h.includes('fl-shelf dim')&&!h.includes('not collected'));noBad(h);

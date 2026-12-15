@@ -583,8 +583,31 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-chip::after{content:"";position:absolute;left:0;bottom:0;height:3px;width:42%;background:linear-gradient(90deg,transparent,hsl(var(--h) 75% 62%),transparent);animation:fl-sweep 1.5s linear infinite}
 .fl-chip.ghost{border-style:dashed;background:none}.fl-chip.ghost::after{display:none}
 .fl-none{font-size:12px;color:var(--muted-foreground);padding:4px 0}
-.fl-gpus{display:grid;gap:6px}.fl-gpu{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;font-size:11px;color:var(--muted-foreground)}.fl-gpu b{color:var(--foreground);font-variant-numeric:tabular-nums}
-.fl-vram{grid-column:1/-1;height:5px;border-radius:3px;background:var(--muted);overflow:hidden}.fl-vram i{display:block;height:100%;background:var(--cyan)}
+.fl-gpus{display:grid;gap:8px}
+.fl-gpu{--fan:var(--cyan);display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:2px 9px;font-size:11px;color:var(--muted-foreground)}
+.fl-gpu b{color:var(--foreground);font-variant-numeric:tabular-nums}.fl-gpu>b{grid-column:3;grid-row:1}
+.fl-gpu>.fl-gfx{grid-row:1/4;grid-column:1}.fl-gname{grid-column:2;grid-row:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.fl-vtxt,.fl-gpu>.fl-vram{grid-column:2/4}.fl-vtxt{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fl-vram{grid-column:1/-1;height:5px;border-radius:3px;background:var(--muted);overflow:hidden}.fl-vram i{display:block;height:100%;background:var(--cyan)}.fl-vram.na{background:repeating-linear-gradient(90deg,var(--muted) 0 4px,transparent 4px 7px)}
+.fl-vtot{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:3px 8px;font-size:11px;color:var(--muted-foreground);border-top:1px dashed var(--line);padding-top:6px}.fl-vtot b{color:var(--foreground);font-variant-numeric:tabular-nums}.fl-vtot .fl-vram i{background:var(--blue)}
+/* GPU card graphic: a board with heatsink fins and contacts, one fan. Only the rotor moves (transform), so 30+ cards
+   stay on the compositor; colour and glow follow the temperature. */
+.fl-gfx{position:relative;display:block;width:56px;height:32px;margin-bottom:3px;border-radius:5px;border:1px solid color-mix(in srgb,var(--fan) 40%,var(--line2));background:linear-gradient(180deg,var(--card2),color-mix(in srgb,var(--card2) 70%,var(--background)))}
+.fl-gfx::before{content:"";position:absolute;right:5px;top:6px;bottom:6px;width:18px;border-radius:2px;background:repeating-linear-gradient(90deg,var(--line2) 0 1px,transparent 1px 4px);opacity:.75}
+.fl-gfx::after{content:"";position:absolute;left:14px;right:10px;bottom:-4px;height:3px;border-radius:0 0 2px 2px;background:repeating-linear-gradient(90deg,color-mix(in srgb,var(--warning) 75%,transparent) 0 2px,transparent 2px 3.5px)}
+.fl-fan{position:absolute;left:4px;top:3px;width:24px;height:24px;border-radius:50%;border:1px solid color-mix(in srgb,var(--fan) 55%,var(--line2));background:var(--card);color:var(--fan);transition:box-shadow .6s,border-color .6s,color .6s}
+.fl-rotor{position:absolute;inset:1px;display:block;animation:fl-spin 1s linear infinite;will-change:transform;backface-visibility:hidden}
+.fl-rotor svg{display:block;width:100%;height:100%;fill:currentColor}
+.fl-ring{position:absolute;left:-4px;top:-4px;width:calc(100% + 8px);height:calc(100% + 8px);display:none;transform:rotate(-90deg);overflow:visible}
+.fl-ring circle{fill:none;stroke-width:3}.fl-ring-t{stroke:var(--muted)}.fl-ring-v{stroke:var(--fan);stroke-linecap:round}
+.fl-lock{position:absolute;right:4px;top:8px;width:13px;height:15px;color:var(--warning);fill:var(--warning);filter:none}
+.fl-gpu.t-cool{--fan:var(--cyan)}.fl-gpu.t-warm{--fan:var(--success)}.fl-gpu.t-hot{--fan:var(--warning)}.fl-gpu.t-crit{--fan:var(--destructive)}
+.fl-gpu.t-hot .fl-fan{box-shadow:0 0 8px 1px color-mix(in srgb,var(--warning) 45%,transparent)}
+.fl-gpu.t-crit .fl-fan{box-shadow:0 0 10px 2px color-mix(in srgb,var(--destructive) 55%,transparent)}
+.fl-gpu.off{--fan:var(--muted-foreground)}.fl-gpu.off .fl-vram i{background:var(--muted-foreground)}.fl-gpu.off .fl-gfx{opacity:.55;filter:grayscale(1)}.fl-gpu.off .fl-gfx .fl-lock{opacity:1}
+.fl-gpus.n0 .fl-gpu{--fan:var(--muted-foreground)}.fl-gpus.n0 .fl-gfx{border-style:dashed}
+@keyframes fl-spin{to{transform:rotate(1turn)}}
+@media(prefers-reduced-motion:reduce){.fl-rotor{animation:none!important}.fl-ring{display:block}.fl-fan{transition:none}}
 .fl-temp.warn{color:var(--warning)}.fl-temp.bad{color:var(--destructive)}
 .fl-models{display:flex;flex-wrap:wrap;gap:4px}.fl-models span{font-size:11px;padding:1px 7px;border-radius:5px;border:1px solid var(--line);color:var(--foreground);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fl-foot{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--muted-foreground);border-top:1px solid var(--line);padding-top:8px}
@@ -689,7 +712,14 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 #fleet-live .fl-card h4{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #fleet-live .fl-card header .pill{flex:none;max-width:60%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #fl-svg{display:none}#fleet-live .fl-stage{padding-left:0}
-.fl-card.fl-idle .fl-gpus,.fl-card.fl-idle .fl-slots,.fl-card.fl-idle .fl-foot{display:none}
+.fl-card.fl-idle .fl-slots,.fl-card.fl-idle .fl-foot{display:none}
+/* idle tiles keep the GPU graphic and VRAM: smaller card, no GPU name or util, VRAM and temperature on one line */
+.fl-card.fl-idle .fl-gpus{gap:5px}.fl-card.fl-idle .fl-gpu{gap:2px 7px;font-size:10.5px}
+.fl-card.fl-idle .fl-gname,.fl-card.fl-idle .fl-ut,.fl-card.fl-idle .fl-vk{display:none}
+.fl-card.fl-idle .fl-gfx{width:42px;height:24px;grid-row:1/3;margin-bottom:3px}.fl-card.fl-idle .fl-gfx::before{width:12px;top:5px;bottom:5px;right:4px}.fl-card.fl-idle .fl-gfx::after{left:11px;right:8px}
+.fl-card.fl-idle .fl-fan{width:18px;height:18px;left:3px;top:2px}.fl-card.fl-idle .fl-lock{right:3px;top:5px;width:10px;height:12px}
+.fl-card.fl-idle .fl-vtxt{grid-row:1;grid-column:2}.fl-card.fl-idle .fl-gpu>.fl-vram{grid-row:2}
+.fl-card.fl-idle .fl-vtot{font-size:10.5px;padding-top:4px}
 .fl-traysec{margin-top:20px;padding-top:10px;border-top:1px dashed var(--line2);min-width:0}
 .fl-traysec h3{margin:0 0 2px;font-size:12px;letter-spacing:.06em;text-transform:uppercase;color:var(--muted-foreground)}
 .fl-tray{display:flex;flex-wrap:wrap;gap:8px 6px;padding:8px 2px 4px;align-items:flex-start;min-height:44px;min-width:0}
@@ -2270,7 +2300,7 @@ setTimeout(pollRouting,0);
 /* FLEET-LIVE-BEGIN */
 const FL_OUT={routed:{g:'→',t:'Routed',v:'--success'},rerouted:{g:'↪',t:'Rerouted',v:'--warning'},cold_load:{g:'❄',t:'Cold-load',v:'--blue'},shed:{g:'✕',t:'Shed · busy',v:'--destructive'},error:{g:'!',t:'Error',v:'--purple'},not_reported:{g:'?',t:'Outcome not reported',v:'--muted-foreground'}};
 const FL_TICKER_MAX=30,FL_TICKER_SHORT=6,FL_STACK_MAX=5;
-const FL={paused:false,live:null,fetchedAt:0,failed:false,primed:false,seen:new Set(),t:new Map(),geo:null,timer:null,busy:false,order:[],hostKey:new Map(),reqOf:new Map(),anim:new Map(),compact:false,fetchEpoch:0,lastBusy:new Map(),zoneWake:null};
+const FL={paused:false,live:null,fetchedAt:0,failed:false,primed:false,seen:new Set(),t:new Map(),geo:null,timer:null,busy:false,order:[],hostKey:new Map(),reqOf:new Map(),anim:new Map(),compact:false,fetchEpoch:0,lastBusy:new Map(),zoneWake:null,fans:[],fanRaf:0};
 const flReduced=()=>matchMedia('(prefers-reduced-motion: reduce)').matches;
 const flNum=v=>typeof v==='number'&&Number.isFinite(v)?v:null;
 const flOut=o=>FL_OUT[o]||{g:'·',t:o||'not collected',v:'--muted-foreground'};
@@ -2325,16 +2355,86 @@ function flSlotsHTML(used,slots){
   const n=Math.min(slots,16);let segs='';for(let i=0;i<n;i++)segs+='<i class="'+(i<used?'on':'')+'"></i>';
   return '<div class="fl-slots" title="'+used+' of '+slots+' slots in use"><span class="fl-seg" aria-hidden="true">'+segs+'</span><b>'+used+' / '+slots+'</b></div>';
 }
-/* GPU line: name, temperature, VRAM bar, util; each value only when known. */
-function flGpuHTML(g,label){
-  const used=flNum(g.memory_used_mb),tot=flNum(g.memory_total_mb),u=flNum(g.utilization_pct),t=flNum(g.temperature_c);
-  const pct=used!=null&&tot?Math.max(0,Math.min(100,100*used/tot)):null;
+/* GPU line: a small GPU card graphic whose fan spins with that GPU's load, then name, temperature, VRAM used / total
+   with a bar (always shown: "—" for a value that is not reported) and util when known.
+   Fan load: utilization % when the GPU reports it, else the machine's in-flight / slots, else its busy state
+   (a cafe PC without live util spins at a fixed "serving" speed). Offline, no-report, circuit-open and "in use by
+   its user" machines: fan stopped and greyed, plus a lock for the user. The speed goes out as data-rate (turns per
+   second) and flFanSync applies it through the Web Animations playbackRate, so a refresh never restarts the spin. */
+const FL_BLADES=(()=>{let s='';for(let i=0;i<7;i++)s+='<path transform="rotate('+(i*360/7).toFixed(1)+')" d="M0-2.4C2.9-3.2 5-6.6 3.1-10.4C1-9.8-.9-7-.0-2.4Z"/>';return s})();
+const FL_FAN_MAX=3.5;                                   // turns per second at 100% load
+const flClampPct=v=>Math.max(0,Math.min(100,v));
+function flFanLoad(g,u){
+  const k=u&&u.S?u.S.key:'unknown';
+  if(k==='offline'||k==='unknown'||k==='circuit')return {load:0,src:'off',why:'stopped: '+(k==='circuit'?'circuit open':k==='offline'?'offline':'no report')};
+  if(k==='user')return {load:0,src:'off',why:'stopped: in use by its user, the fleet keeps off this GPU'};
+  const ut=flNum(g&&g.utilization_pct);
+  if(ut!=null)return {load:flClampPct(ut),src:'util',why:'GPU utilization '+Math.round(ut)+'%'};
+  const used=flNum(u&&u.used),slots=flNum(u&&u.slots);
+  if(used!=null&&slots)return {load:flClampPct(100*used/slots),src:'slots',why:'utilization not reported, '+used+' of '+slots+' slots in use'};
+  if((used||0)>0||k==='busy')return {load:65,src:'busy',why:'utilization not reported, serving a request (estimated)'};
+  return {load:0,src:'idle',why:'utilization not reported, nothing running'};
+}
+/* turns per second: 0 = stopped (idle), then 0.3 at the first percent up to FL_FAN_MAX at 100% */
+const flFanRate=load=>load==null||!(load>=1)?0:+(0.3+(FL_FAN_MAX-0.3)*Math.min(100,load)/100).toFixed(2);
+const flTempCls=t=>t==null?'':t>=85?'t-crit':t>=75?'t-hot':t>=60?'t-warm':'t-cool';
+const flGB=mb=>mb==null?'—':(mb/1024).toFixed(1),flGBt=mb=>mb==null?'—':(mb/1024).toFixed(0);
+const FL_LOCK='<svg class="fl-lock" viewBox="0 0 12 14" aria-hidden="true"><path d="M3.5 6V4.2a2.5 2.5 0 0 1 5 0V6" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="1.5" y="6" width="9" height="7" rx="1.6"/></svg>';
+function flGfxHTML(g,u,name){
+  const L=flFanLoad(g,u),rate=flFanRate(L.load),lock=u&&u.S&&u.S.key==='user';
+  return '<span class="fl-gfx'+(rate>0?' spin':'')+'" role="img" aria-label="'+esc(name+' fan · '+L.why)+'" title="'+esc(name+' fan · '+L.why+(rate>0?' · '+rate+' turns/s':''))+'">'
+   +'<span class="fl-fan"><span class="fl-rotor" data-rate="'+rate+'"><svg viewBox="-11 -11 22 22" aria-hidden="true">'+FL_BLADES+'<circle r="2.6"/></svg></span>'
+   +'<svg class="fl-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="fl-ring-t" cx="18" cy="18" r="15.5"/><circle class="fl-ring-v" cx="18" cy="18" r="15.5" pathLength="100" stroke-dasharray="'+Math.round(L.load)+' 100"/></svg></span>'
+   +(lock?FL_LOCK:'')+'</span>';
+}
+function flGpuHTML(g,u,label){
+  g=g||{};
+  const used=flNum(g.memory_used_mb),tot=flNum(g.memory_total_mb),ut=flNum(g.utilization_pct),t=flNum(g.temperature_c);
+  const pct=used!=null&&tot?flClampPct(100*used/tot):null,off=flFanLoad(g,u).src==='off';
   const name=label||((g.index!=null?'GPU '+g.index:'GPU')+(g.name?' · '+shortGpuName(g.name):''));
-  const parts=[used!=null&&tot?'VRAM <b>'+(used/1024).toFixed(1)+'</b> / '+(tot/1024).toFixed(0)+' GB':null,u!=null?'util '+Math.round(u)+'%':null].filter(Boolean);
-  return '<div class="fl-gpu"><span'+(g.name?' title="'+esc(g.name)+'"':'')+'>'+esc(name)+'</span>'
+  const vram=used==null&&tot==null?'<span class="fl-vt">VRAM not reported</span>':'<span class="fl-vt"><span class="fl-vk">VRAM </span><b>'+flGB(used)+'</b> / '+flGBt(tot)+' GB</span>';
+  return '<div class="fl-gpu '+(flTempCls(t)||'t-na')+(off?' off':'')+'">'+flGfxHTML(g,u,name)
+   +'<span class="fl-gname"'+(g.name?' title="'+esc(g.name)+'"':'')+'>'+esc(name)+'</span>'
    +'<b>'+(t!=null?'<span class="fl-temp '+(t>=85?'bad':t>=75?'warn':'')+'">'+Math.round(t)+'°C</span>':'')+'</b>'
-   +(parts.length?'<span>'+parts.join(' · ')+'</span><span></span>':'')
-   +(pct!=null?'<span class="fl-vram"><i style="width:'+pct.toFixed(1)+'%"></i></span>':'')+'</div>';
+   +'<span class="fl-vtxt">'+vram+(ut!=null?'<span class="fl-ut"> · util '+Math.round(ut)+'%</span>':'')+'</span>'
+   +'<span class="fl-vram'+(pct==null?' na':'')+'"><i style="width:'+(pct==null?0:pct.toFixed(1))+'%"></i></span></div>';
+}
+/* Every machine shows its GPUs (a placeholder card when none is reported) and, with several GPUs, the machine total. */
+function flGpusHTML(u){
+  const gs=(u.gpus||[]).filter(g=>g&&typeof g==='object');
+  if(!gs.length)return '<div class="fl-gpus n0">'+flGpuHTML({},u,'GPU not reported')+'</div>';
+  let tot='';
+  if(gs.length>1){
+    const us=gs.map(g=>flNum(g.memory_used_mb)),ts=gs.map(g=>flNum(g.memory_total_mb));
+    const su=us.some(v=>v!=null)?us.reduce((a,v)=>a+(v||0),0):null,st=ts.some(v=>v!=null)?ts.reduce((a,v)=>a+(v||0),0):null;
+    const part=us.some(v=>v==null)||ts.some(v=>v==null),pct=su!=null&&st?flClampPct(100*su/st):null;
+    tot='<div class="fl-vtot" title="'+esc(gs.length+' GPUs'+(part?' · some GPUs do not report VRAM, the total covers the ones that do':''))+'"><span>Machine VRAM · '+gs.length+' GPUs</span><b>'+flGB(su)+' / '+flGBt(st)+' GB'+(part?'*':'')+'</b>'
+     +'<span class="fl-vram'+(pct==null?' na':'')+'"><i style="width:'+(pct==null?0:pct.toFixed(1))+'%"></i></span></div>';
+  }
+  return '<div class="fl-gpus n'+Math.min(gs.length,4)+'">'+gs.map(g=>flGpuHTML(g,u)).join('')+tot+'</div>';
+}
+/* Fan speed: each rotor's CSS spin runs at 1 turn/s; its playbackRate eases toward data-rate (about 1 s), which keeps
+   the current angle, so new data never makes a fan jump. Reduced motion: no spin (CSS), the ring shows the load. */
+function flFanSync(){
+  const els=FL.fans=[...document.querySelectorAll('#fleet-live .fl-rotor')];
+  if(flReduced())return;
+  let moving=false;
+  for(const el of els){
+    const a=el.getAnimations?el.getAnimations()[0]:null,t=+el.dataset.rate||0;if(!a)continue;
+    if(el._fan!==a){el._fan=a;el._rate=t;try{a.currentTime=Math.random()*1000}catch(_){}flFanSet(a,t);continue}
+    if(Math.abs(el._rate-t)>0.004)moving=true;
+  }
+  if(moving&&!FL.fanRaf)FL.fanRaf=requestAnimationFrame(flFanStep);
+}
+function flFanSet(a,r){if(a.updatePlaybackRate)a.updatePlaybackRate(r);else a.playbackRate=r}
+function flFanStep(){
+  FL.fanRaf=0;let more=false;
+  for(const el of FL.fans||[]){
+    const a=el._fan;if(!a||!el.isConnected)continue;
+    const t=+el.dataset.rate||0,d=t-el._rate;if(Math.abs(d)<=0.004)continue;
+    el._rate=Math.abs(d)<0.02?t:el._rate+d*0.07;flFanSet(a,el._rate);more=true;
+  }
+  if(more&&!document.hidden)FL.fanRaf=requestAnimationFrame(flFanStep);
 }
 const flSum=a=>a.length&&a.every(v=>v!=null)?a.reduce((x,y)=>x+y,0):null;
 function flMemberData(m){
@@ -2375,7 +2475,7 @@ function flUnitHTML(u,epoch){
    +'<header><h4 title="'+esc(u.name+(u.tip?' · '+u.tip:''))+'">'+esc(u.name)+'</h4>'+flPill(u.S)+'</header>'
    +flSlotsHTML(u.used,u.slots)
    +flShelf(u.slot,u.inflight.map(x=>flChipHTML(x,epoch)).join(''),u.loaded,{extra:flPadBrick(u.pad,u.padModel,u.padWhy),dim:u.dim,lock:u.lock,note:u.note,compact:FL.compact})
-   +(u.gpus.length?'<div class="fl-gpus">'+u.gpus.map(g=>flGpuHTML(g)).join('')+'</div>':'')
+   +flGpusHTML(u)
    +(u.tps!=null?'<div class="fl-foot"><span title="median over the last hour">'+Math.round(u.tps)+' tok/s</span></div>':'')+'</article>';
 }
 const flCardHTML=(c,epoch)=>flUnitHTML(flHostUnit(c),epoch);
@@ -2582,6 +2682,7 @@ function flRender(){
   setHTML($('#fl-kpis'),flKpis(live,hostCards,ov));
   FL.compact=false;setHTML($('#fl-grid'),workSorted.map(u=>flUnitHTML(u,epoch)).join(''));
   FL.compact=true;setHTML($('#fl-idle'),idleSorted.map(u=>fqMarkIdle(flUnitHTML(u,epoch),true)).join(''));FL.compact=false;
+  flFanSync();
   if(!units.length)setHTML($('#fl-grid'),'<p class="fl-empty" data-k="empty">'+(ov?'No machines reported':'Waiting for fleet overview')+'</p>');
   // bricks into their containers, then motion
   bxApply(plan,motion,beforeBricks);
@@ -2636,6 +2737,7 @@ setInterval(()=>{if(tab==='live'&&!document.hidden)flTick()},1000);
 $('#fl-tmore').onclick=()=>{const ol=$('#fl-ticker'),all=ol.classList.toggle('all');$('#fl-tmore').setAttribute('aria-expanded',String(all));flRenderTicker(FL.live)};
 $('#fl-pause').onclick=()=>{FL.paused=!FL.paused;$('#fl-pause').textContent=FL.paused?'▶ Resume':'Ⅱ Pause';$('#fl-pause').setAttribute('aria-pressed',String(FL.paused));if(!FL.paused){FL.primed=false;flKick()}flTick()};
 addEventListener('resize',()=>{if(tab==='live')flDrawStatic()});
+matchMedia('(prefers-reduced-motion: reduce)').addEventListener('change',()=>{if(tab==='live')flFanSync()});
 document.addEventListener('visibilitychange',()=>{if(document.hidden){bxCancelAll();return}if(tab==='live'){FL.primed=false;flKick()}});
 if(typeof ResizeObserver!=='undefined')new ResizeObserver(()=>{if(tab==='live')flDrawStatic()}).observe($('#fl-stage'));
 /* FLEET-LIVE-END */
