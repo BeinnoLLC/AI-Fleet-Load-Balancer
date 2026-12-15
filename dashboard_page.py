@@ -603,8 +603,12 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-art{position:absolute;inset:0;width:100%;height:100%;display:block;overflow:visible;shape-rendering:geometricPrecision;transition:filter .6s}
 .fl-gpu[data-ld=low] .fl-art,.fl-gpu[data-ld=mid] .fl-art,.fl-gpu[data-ld=high] .fl-art{filter:drop-shadow(0 0 3px color-mix(in srgb,var(--ld) 55%,transparent))}
 .fl-gpu[data-ld=high] .fl-art{filter:drop-shadow(0 0 5px color-mix(in srgb,var(--ld) 75%,transparent))}
-.fl-vchips rect{fill:color-mix(in srgb,var(--foreground) 22%,var(--card2));transition:fill .6s}.fl-vchips rect.on{fill:var(--vl,var(--ld))}
-.fl-fan{position:absolute;aspect-ratio:1;border-radius:50%;color:var(--fan);transition:color .6s;background:color-mix(in srgb,var(--background) 80%,transparent);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fan) 60%,var(--line2))}
+.fl-vchips rect{fill:color-mix(in srgb,var(--foreground) 14%,var(--card2));stroke:color-mix(in srgb,var(--foreground) 30%,var(--card2));stroke-width:.7;transition:fill .6s}.fl-vchips rect.on{fill:var(--vl,var(--ld));stroke:color-mix(in srgb,var(--vl,var(--ld)) 60%,#fff)}
+.fl-fan{position:absolute;aspect-ratio:1;border-radius:50%;color:var(--fan);transition:color .6s;background:radial-gradient(circle at 38% 32%,color-mix(in srgb,var(--background) 80%,transparent),color-mix(in srgb,#000 55%,var(--background)));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--fan) 60%,var(--line2)),inset 1px 2px 4px rgba(0,0,0,.55),inset -1px -1px 2px rgba(255,255,255,.12)}
+.fl-fan::after{content:"";position:absolute;left:50%;top:50%;width:26%;aspect-ratio:1;transform:translate(-50%,-50%);border-radius:50%;background:radial-gradient(circle at 34% 28%,rgba(255,255,255,.85),color-mix(in srgb,var(--fan) 40%,#555) 55%,rgba(0,0,0,.4));box-shadow:0 0 0 1px rgba(0,0,0,.3);pointer-events:none}
+.fl-shim{animation:fl-shim 1.6s ease-in-out infinite;opacity:0}
+@keyframes fl-shim{0%{transform:translateY(2px);opacity:0}30%{opacity:.75}100%{transform:translateY(-6px);opacity:0}}
+.fl-card.fl-idle .fl-fine{display:none}.fl-card.fl-idle .fl-edge{stroke-width:2.6}
 .fl-rotor{position:absolute;inset:6%;display:block;animation:fl-spin 1s linear infinite;will-change:transform;backface-visibility:hidden}
 .fl-rotor svg{display:block;width:100%;height:100%;fill:currentColor}
 .fl-ring{position:absolute;left:-6%;top:-6%;width:112%;height:112%;display:none;transform:rotate(-90deg);overflow:visible}
@@ -630,7 +634,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .tg-sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
 .tg-none{border-style:dashed;background:transparent}.tg-none .tg-n{font-weight:500;color:var(--muted-foreground)}.tg-none .tg-gfx{border-style:dashed;opacity:.6}
 @keyframes fl-spin{to{transform:rotate(1turn)}}
-@media(prefers-reduced-motion:reduce){.fl-rotor{animation:none!important}.fl-ring{display:block}.fl-fan,.fl-gpu,.fl-art,.fl-vram i,.fl-vchips rect{transition:none!important}}
+@media(prefers-reduced-motion:reduce){.fl-rotor{animation:none!important}.fl-ring{display:block}.fl-fan,.fl-gpu,.fl-art,.fl-vram i,.fl-vchips rect{transition:none!important}.fl-shim{animation:none!important;opacity:.7!important}}
 .fl-temp.warn{color:var(--warning)}.fl-temp.bad{color:var(--destructive)}
 .fl-models{display:flex;flex-wrap:wrap;gap:4px}.fl-models span{font-size:11px;padding:1px 7px;border-radius:5px;border:1px solid var(--line);color:var(--foreground);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .fl-foot{display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11px;color:var(--muted-foreground);border-top:1px solid var(--line);padding-top:8px}
@@ -2509,33 +2513,60 @@ const flBoardGeo=(p,gb)=>{
   const H=p.H,L=p.L,x0=8,y0=6,fw=p.fins*(p.H>=130?3:2.6)+6,x1=L-fw-4,Ls=x1-x0,n=p.fans;
   const d=Math.min(n>1?Ls/n-8:Ls*.55,H*.84),cy=y0+H/2,fans=[];
   for(let i=0;i<n;i++)fans.push({cx:x0+Ls*(i+.5)/n,cy,d});
-  return {L,H,x0,y0,x1,fw,Ls,fans,T:H+27,th:+(p.slot*1.9).toFixed(1),nch:flChipCount(gb)};
+  return {L,H,x0,y0,x1,fw,Ls,fans,T:H+27,th:+(p.slot*3.4).toFixed(1),nch:flChipCount(gb)};
 };
-function flBoardSVG(p,G,pct,lvl){
-  const f=n=>+n.toFixed(1),{L,H,x0,y0,x1,fw,Ls,T,th}=G,hv=y0+H;
-  let s='<svg class="fl-art" viewBox="0 0 '+L+' '+T+'" aria-hidden="true" style="--vl:var(--ld-'+(lvl==='na'?'idle':lvl)+')">';
-  s+='<rect x="0" y="2" width="4" height="'+(H+8)+'" rx="1" style="fill:var(--line2)"/>';                                   // I/O bracket
-  s+='<path d="M'+(x0+th)+' '+(y0+th*.7)+'H'+(x1-12+th)+'L'+(x1+th)+' '+(y0+14+th*.7)+'V'+(hv+th*.7)+'H'+(x0+th)+'Z" style="fill:color-mix(in srgb,var(--foreground) 6%,var(--card2))"/>';   // slot thickness
-  s+='<rect x="'+x0+'" y="'+(y0+2)+'" width="'+(L-x0-2)+'" height="'+(H-2)+'" rx="4" style="fill:color-mix(in srgb,var(--foreground) 9%,var(--card2));stroke:var(--line2);stroke-width:.9"/>';   // PCB / backplate
+let FL_UID=0;
+/* 3D board: cabinet projection. The shroud face stays flat to the viewer (so the real fans overlay it as true circles); the
+   slot thickness is extruded up and to the right (top edge lit, right edge in shade), over a back-plate sheet and a soft
+   floor shadow. Light comes from the top-left. Thickness scales with the card's slot count, so a 3-slot 3090 Ti is visibly
+   deeper than a 2-slot 3070. Detail marked .fl-fine is dropped in the small idle tile (LOD). */
+function flBoardSVG(p,G,pct,lvl,temp){
+  const f=n=>+n.toFixed(1),{L,H,x0,y0,x1,fw,Ls,T,th}=G,hv=y0+H,id='fb'+(++FL_UID),dx=th,dy=+(th*.55).toFixed(1),Lr=L-2;
+  const M=(a,b,c)=>'color-mix(in srgb,'+a+' '+c+'%,'+b+')',FACE='color-mix(in srgb,var(--foreground) 14%,var(--card))';
+  let s='<svg class="fl-art" viewBox="0 0 '+L+' '+T+'" aria-hidden="true" style="--vl:var(--ld-'+(lvl==='na'?'idle':lvl)+')"><defs>'
+   +'<linearGradient id="'+id+'s" x1="0" y1="0" x2="1" y2="1"><stop offset="0" style="stop-color:'+M('#fff',FACE,26)+'"/><stop offset=".55" style="stop-color:'+FACE+'"/><stop offset="1" style="stop-color:'+M('#000',FACE,30)+'"/></linearGradient>'
+   +'<linearGradient id="'+id+'b" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#eef1f5"/><stop offset=".35" stop-color="#a2abb5"/><stop offset=".6" stop-color="#dfe4ea"/><stop offset="1" stop-color="#76808b"/></linearGradient>'
+   +'<radialGradient id="'+id+'w" cx=".5" cy=".5" r=".5"><stop offset=".62" style="stop-color:'+M('#000','var(--background)',20)+'"/><stop offset=".92" style="stop-color:'+M('#000','var(--background)',62)+'"/><stop offset="1" style="stop-color:'+M('#000','var(--background)',72)+'"/></radialGradient>'
+   +'<linearGradient id="'+id+'r" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#000" stop-opacity=".55"/><stop offset=".5" stop-color="#000" stop-opacity="0"/><stop offset="1" stop-color="#fff" stop-opacity=".5"/></linearGradient>'
+   +'<radialGradient id="'+id+'f" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#000" stop-opacity=".42"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient></defs>';
+  s+='<ellipse cx="'+f((x0+L)/2+dx)+'" cy="'+(hv+14)+'" rx="'+f((L-x0)/2+6)+'" ry="9" fill="url(#'+id+'f)"/>';
+  s+='<rect x="0" y="'+(y0-1)+'" width="5" height="'+(H+10)+'" rx="1" fill="url(#'+id+'b)"/><path class="fl-fine" d="M0 '+(hv+8)+'h5v6h-5z" fill="#9aa3ad"/>';
+  s+='<path d="M'+(x0+dx)+' '+(y0-dy)+'H'+(Lr+dx)+'V'+(hv-dy)+'H'+(x0+dx)+'Z" style="fill:'+M('#000','var(--card2)',40)+'"/>';
+  s+='<path d="M'+x0+' '+y0+'L'+(x0+dx)+' '+(y0-dy)+'H'+(Lr+dx)+'L'+Lr+' '+y0+'Z" style="fill:'+M('#fff',FACE,34)+'"/>';
+  s+='<path d="M'+Lr+' '+y0+'L'+(Lr+dx)+' '+(y0-dy)+'V'+(hv-dy)+'L'+Lr+' '+hv+'Z" style="fill:'+M('#000',FACE,46)+'"/>';
+  s+='<path class="fl-edge" d="M'+(x0+dx)+' '+(y0-dy)+'H'+(Lr+dx)+'V'+(hv-dy)+'" style="fill:none;stroke:var(--ld);stroke-width:1.4;stroke-linejoin:round;opacity:.9"/>';
+  s+='<path d="M'+(x0+dx)+' '+(y0-dy)+'H'+(Lr+dx)+'V'+(hv-dy)+'" style="fill:none;stroke:var(--ld);stroke-width:4.5;opacity:.16"/>';
+  s+='<rect x="'+x0+'" y="'+y0+'" width="'+(Lr-x0)+'" height="'+H+'" rx="3" style="fill:'+M('#000','color-mix(in srgb,var(--foreground) 10%,var(--card2))',14)+';stroke:var(--line2);stroke-width:.9"/>';
   const ff=p.H>=130?3:2.6,fx=x1+5;
-  s+='<g style="fill:color-mix(in srgb,var(--foreground) 40%,var(--card2))">';
+  s+='<g class="fl-fine" style="fill:color-mix(in srgb,var(--foreground) 42%,var(--card2))">';
   for(let i=0;i<p.fins;i++)s+='<rect x="'+f(fx+i*ff)+'" y="'+(y0+8)+'" width="'+(p.H>=130?2.1:1.4)+'" height="'+(H-16)+'" rx=".5"/>';
-  s+='</g><path d="';
+  s+='</g><path class="fl-fine" d="';
   for(const k of [.28,.5,.72])s+='M'+f(fx-2)+' '+f(y0+H*k)+'H'+f(L-6);
-  s+='" style="fill:none;stroke:#b87333;stroke-width:'+(p.H>=130?3:2.2)+';stroke-linecap:round;opacity:.88"/>';
-  s+='<path d="M'+x0+' '+y0+'H'+(x1-12)+'L'+x1+' '+(y0+14)+'V'+hv+'H'+x0+'Z" style="fill:color-mix(in srgb,var(--foreground) 14%,var(--card));stroke:var(--ld);stroke-width:1.5;stroke-linejoin:round"/>';   // shroud
-  if(p.rtx)s+='<path d="M'+f(x1-Ls*.30)+' '+hv+'L'+f(x1-Ls*.30+H*.32)+' '+y0+'H'+f(x1-Ls*.30+H*.32+10)+'L'+f(x1-Ls*.30+10)+' '+hv+'Z" style="fill:color-mix(in srgb,var(--ld) 55%,var(--card))"/>';
-  s+='<path d="M'+(x0+6)+' '+(y0+7)+'H'+f(x1-18)+'" style="fill:none;stroke:var(--ld);stroke-width:2;stroke-linecap:round"/>';                        // LED strip
-  for(const c of G.fans)s+='<circle cx="'+f(c.cx)+'" cy="'+f(c.cy)+'" r="'+f(c.d/2+4)+'" style="fill:color-mix(in srgb,var(--background) 70%,var(--card));stroke:color-mix(in srgb,var(--ld) 70%,var(--line2));stroke-width:1.2"/>';
-  let px=L-12;                                                                                                          // power connectors on the top edge
-  for(const k of p.pins){const w=k===12?22:13;px-=w;s+='<rect x="'+px+'" y="0" width="'+w+'" height="7" rx="1.2" style="fill:var(--line2)"/><rect x="'+(px+2)+'" y="2.4" width="'+(w-4)+'" height="2.6" rx=".6" style="fill:var(--background)"/>';px-=4}
-  const cw=Math.min(9,(Ls-8)/G.nch*.7),st=(Ls-8)/G.nch,on=pct==null?0:Math.round(flClampPct(pct)/100*G.nch);                         // VRAM chips, one per ~GB
+  s+='" style="fill:none;stroke:#b87333;stroke-width:'+(p.H>=130?3:2.2)+';stroke-linecap:round;opacity:.9"/>';
+  s+='<path d="M'+x0+' '+y0+'H'+(x1-12)+'L'+x1+' '+(y0+14)+'V'+hv+'H'+x0+'Z" fill="url(#'+id+'s)" class="fl-edge" style="stroke:var(--ld);stroke-width:1.3;stroke-linejoin:round"/>';
+  s+='<path class="fl-fine" d="M'+(x0+1.5)+' '+(hv-1.5)+'V'+(y0+1.5)+'H'+(x1-12)+'" style="fill:none;stroke:#fff;stroke-opacity:.35;stroke-width:1"/>';
+  if(p.rtx)s+='<path d="M'+f(x1-Ls*.30)+' '+hv+'L'+f(x1-Ls*.30+H*.32)+' '+y0+'H'+f(x1-Ls*.30+H*.32+10)+'L'+f(x1-Ls*.30+10)+' '+hv+'Z" style="fill:color-mix(in srgb,var(--ld) 55%,var(--card));opacity:.9"/>';
+  s+='<path d="M'+(x0+6)+' '+(y0+7)+'H'+f(x1-18)+'" style="fill:none;stroke:var(--ld);stroke-width:5;stroke-linecap:round;opacity:.2"/><path d="M'+(x0+6)+' '+(y0+7)+'H'+f(x1-18)+'" style="fill:none;stroke:var(--ld);stroke-width:2;stroke-linecap:round"/>';
+  for(const c of G.fans){const r=c.d/2+4;
+    s+='<circle cx="'+f(c.cx)+'" cy="'+f(c.cy)+'" r="'+f(r)+'" fill="url(#'+id+'w)"/>'
+     +'<circle cx="'+f(c.cx)+'" cy="'+f(c.cy)+'" r="'+f(r-.6)+'" fill="none" stroke="url(#'+id+'r)" stroke-width="1.6"/>'
+     +'<circle class="fl-fine" cx="'+f(c.cx)+'" cy="'+f(c.cy)+'" r="'+f(r+.6)+'" style="fill:none;stroke:var(--ld);stroke-width:.8;opacity:.6"/>';}
+  let px=L-12;
+  for(const k of p.pins){const w=k===12?22:13;px-=w;s+='<rect x="'+px+'" y="'+(y0-6)+'" width="'+w+'" height="7" rx="1.2" style="fill:'+M('#000','var(--line2)',30)+'"/><rect x="'+(px+2)+'" y="'+(y0-3.2)+'" width="'+(w-4)+'" height="2.4" rx=".6" style="fill:var(--background)"/>';px-=4}
+  const cw=Math.min(9,(Ls-8)/G.nch*.7),st=(Ls-8)/G.nch,on=pct==null?0:Math.round(flClampPct(pct)/100*G.nch);
   s+='<g class="fl-vchips">';
   for(let i=0;i<G.nch;i++)s+='<rect x="'+f(x0+4+i*st)+'" y="'+(hv+3)+'" width="'+f(cw)+'" height="8" rx="1.2"'+(i<on?' class="on"':'')+'/>';
   s+='</g>';
-  const ey=hv+15;                                                                                                       // PCIe edge contacts
-  s+='<path d="M'+(x0+14)+' '+ey+'H'+f(x0+14+L*.13)+'M'+f(x0+22+L*.13)+' '+ey+'H'+f(x0+22+L*.34)+'" style="fill:none;stroke:#d4a93a;stroke-width:5;stroke-dasharray:1.6 1.1"/>';
-  s+='<circle cx="'+(L-12)+'" cy="'+(hv+7)+'" r="1.6" style="fill:var(--ld)"/><circle cx="'+(L-20)+'" cy="'+(hv+7)+'" r="1.6" style="fill:var(--ld);opacity:.5"/>';
+  const ey=hv+15;
+  s+='<path class="fl-fine" d="M'+(x0+14)+' '+ey+'H'+f(x0+14+L*.13)+'M'+f(x0+22+L*.13)+' '+ey+'H'+f(x0+22+L*.34)+'" style="fill:none;stroke:#d4a93a;stroke-width:5;stroke-dasharray:1.6 1.1"/>';
+  s+='<circle class="fl-fine" cx="'+(L-12)+'" cy="'+(hv+7)+'" r="1.6" style="fill:var(--ld)"/><circle class="fl-fine" cx="'+(L-20)+'" cy="'+(hv+7)+'" r="1.6" style="fill:var(--ld);opacity:.5"/>';
+  if(temp!=null&&temp>=80){
+    const hx=L-18,hy=y0+10,hh=Math.min(1,(temp-75)/20),tc=temp>=85?'var(--ld-high)':'var(--ld-mid)';
+    s+='<g class="fl-hot" data-temp="'+Math.round(temp)+'"><rect x="'+(hx-2.4)+'" y="'+hy+'" width="4.8" height="26" rx="2.4" style="fill:var(--background);stroke:'+tc+';stroke-width:1.2"/>'
+     +'<circle cx="'+hx+'" cy="'+(hy+28)+'" r="5" style="fill:'+tc+';stroke:var(--background);stroke-width:1"/><rect x="'+(hx-1.2)+'" y="'+f(hy+25-hh*21)+'" width="2.4" height="'+f(hh*21+4)+'" rx="1.2" style="fill:'+tc+'"/>';
+    for(let i=0;i<3;i++){const sx=x1+10+i*Math.max(14,fw/3.4);s+='<path class="fl-shim" style="animation-delay:'+(i*.5)+'s;fill:none;stroke:'+tc+';stroke-width:1.8;stroke-linecap:round" d="M'+f(sx)+' '+(y0-3)+'q3-5 0-9t0-9"/>';}
+    s+='</g>';
+  }
   return s+'</svg>';
 }
 function flGfxHTML(g,u,name,pct,vlvl){
@@ -2544,7 +2575,7 @@ function flGfxHTML(g,u,name,pct,vlvl){
   const fans=G.fans.map(c=>'<span class="fl-fan" style="left:'+(100*(c.cx-c.d/2)/G.L).toFixed(2)+'%;top:'+(100*(c.cy-c.d/2)/G.T).toFixed(2)+'%;width:'+(100*c.d/G.L).toFixed(2)+'%"><span class="fl-rotor" data-rate="'+rate+'"><svg viewBox="-11 -11 22 22" aria-hidden="true">'+FL_BLADES+'<circle r="2.6"/></svg></span>'
    +'<svg class="fl-ring" viewBox="0 0 36 36" aria-hidden="true"><circle class="fl-ring-t" cx="18" cy="18" r="15.5"/><circle class="fl-ring-v" cx="18" cy="18" r="15.5" pathLength="100" stroke-dasharray="'+Math.round(L.load)+' 100"/></svg></span>').join('');
   return '<span class="fl-gfx'+(rate>0?' spin':'')+'" data-board="'+P.key+'" data-fans="'+P.fans+'" style="--L:'+G.L+';--T:'+G.T+'" role="img" aria-label="'+esc(name+' fan · '+L.why)+'" title="'+esc(name+' fan · '+L.why+(rate>0?' · '+rate+' turns/s':'')+(P.known?'':' · generic board'))+'">'
-   +flBoardSVG(P,G,pct,vlvl)+fans+(lock?FL_LOCK:'')+'</span>';
+   +flBoardSVG(P,G,pct,vlvl,flNum(g&&g.temperature_c))+fans+(lock?FL_LOCK:'')+'</span>';
 }
 function flGpuHTML(g,u,label){
   g=g||{};

@@ -162,7 +162,7 @@ class GpuFanPage(unittest.TestCase):
         self.assertIn("updatePlaybackRate", _helpers())
         # the GPU graphic is inline (no external images, fonts or CDNs)
         gfx = _helpers()[_helpers().index("const FL_BLADES"):_helpers().index("function flGpusHTML(")]
-        self.assertNotRegex(gfx, r"https?://|<img|url\(")
+        self.assertNotRegex(gfx, r"https?://|<img|url\((?!#)")
 
     def test_idle_tiles_keep_the_gpu_graphic(self):
         self.assertNotRegex(STYLE, r"\.fl-card\.fl-idle \.fl-gpus[^{]*\{display:none")
