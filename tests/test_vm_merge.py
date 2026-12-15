@@ -278,8 +278,11 @@ def test_warm_groups_and_small_card_rule_together(tmp_path, monkeypatch):
                              {"min_vram_gb": 0, "models": ["qwen3:4b", "qwen3:1.7b", "gemma3:1b"], "ctx": 8192}]
     monkeypatch.setattr(site, "warm_groups", lambda: fleet_site.parse_warm_groups([{"pcs": ["MEDIANET 1"], "models": ["gemma3:1b"]},
                                                                                     {"pcs": ["medianet7"], "models": ["qwen3:4b", "glm-4.7-flash"]}]))
+    sizes = {"qwen3:4b": 2.5e9, "qwen3:1.7b": 1.4e9, "gemma3:1b": 0.82e9, "qwen3:0.6b": 0.52e9}
+    monkeypatch.setattr(site, "_model_size", lambda m: sizes.get(m, 10 ** 18))
     assert sorted(site.config_for(8)["models"]) == ["qwen3:1.7b", "qwen3:4b"]
-    assert sorted(site.config_for(6)["models"]) == ["gemma3:1b", "qwen3:1.7b"]       # 4b left out on a 6 GB card
+    assert sorted(site.config_for(6)["models"]) == ["gemma3:1b", "qwen3:1.7b", "qwen3:4b"]   # 4b (2.5 GB) fits 6 GB by the VRAM rule
+    assert sorted(site.config_for(4)["models"]) == ["gemma3:1b", "qwen3:1.7b"]       # but not a 4 GB card (2.1 GB limit)
     monkeypatch.setattr(site, "_have", lambda name: name == fleet_site.SMALL_CARD_EXTRA)
     assert fleet_site.SMALL_CARD_EXTRA in site.config_for(6)["models"]              # the tiny model only when the store has it
     assert fleet_site.SMALL_CARD_EXTRA not in site.config_for(8)["models"]
