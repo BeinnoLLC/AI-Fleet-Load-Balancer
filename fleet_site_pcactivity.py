@@ -9,7 +9,7 @@ Each node entry gains what the hub needs to show which Medianet GPU is doing wha
   pc_loaded_source "pc_ollama_ps"
   pc_loaded_error  last read failure (None after a successful read)
   pc_jobs          [{"request_id", "client", "model", "path", "started_at"}]: requests running on that PC now
-  pc_inflight      len(pc_jobs)
+  pc_inflight      the controller's booking count (routed, pinned and relay requests share it)
   pc_last_job      {"model", "request_id", "started_at", "finished_at", "outcome", "eval_count", "tokens_per_s", ...}
                    outcome "finished" | "error" | "closed" | "abandoned"; eval_count / tokens_per_s come only from the
                    final Ollama chunk (last 8 KB of the stream) and stay None when it was not seen, never estimated
@@ -275,6 +275,29 @@ def on_end(site, name: str, owner, outcome: str) -> None:
         log.warning("per-PC activity on_end: %s", exc)
 
 
+def note_relay_start(site, name: str, lease: str) -> None:
+    """A relay request booked the PC (same `inflight` booking as every other request): show it as the PC's running job."""
+    try:
+        with site.lock:
+            p = site.pcs.get(name)
+            if p is not None:
+                p.setdefault("_pc_jobs", {})["relay:" + lease] = {"job_id": "relay:" + lease, "request_id": None, "client": "relay",
+                                                                  "model": None, "path": "relay", "started_at": time.time()}
+    except Exception as exc:
+        log.warning("per-PC activity note_relay_start: %s", exc)
+
+
+def note_relay_end(site, name: str, lease: str, outcome: str = "finished") -> None:
+    try:
+        with site.lock:
+            p = site.pcs.get(name)
+            job = (p.get("_pc_jobs") or {}).pop("relay:" + lease, None) if p is not None else None
+            if job is not None:
+                p["pc_last_job"] = _last_job(job, outcome, time.time())
+    except Exception as exc:
+        log.warning("per-PC activity note_relay_end: %s", exc)
+
+
 def reap(site, name: str, now=None) -> None:
     """Jobs older than FLEET_SITE_JOB_MAX_S never closed: dropped as 'abandoned' (kept as the PC's last job)."""
     now = time.time() if now is None else now
@@ -298,7 +321,7 @@ def node_fields(site, name: str) -> dict:
                 out.update(pc_loaded=[dict(r) for r in p["pc_loaded"]], pc_loaded_at=p.get("pc_loaded_at"),
                            pc_loaded_source=p.get("pc_loaded_source"), pc_loaded_error=p.get("pc_loaded_error"))
             out.update(pc_jobs=[{k: j.get(k) for k in ("request_id", "client", "model", "path", "started_at")} for j in jobs],
-                       pc_inflight=len(jobs), pc_last_job=dict(p["pc_last_job"]) if p.get("pc_last_job") else None,
+                       pc_inflight=max(0, int(p.get("inflight") or 0)), pc_last_job=dict(p["pc_last_job"]) if p.get("pc_last_job") else None,
                        pc_activity_version=VERSION)
             return out
     except Exception as exc:

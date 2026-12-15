@@ -16,6 +16,7 @@ import os
 import re
 import socket
 import threading
+import uuid
 import time
 import urllib.parse
 import zipfile
@@ -217,6 +218,7 @@ class Site:
         self.gizmo_err = "no status received yet"
         self.elig_since: dict[str, float] = {}
         self.row_extra: dict[str, dict] = {}     # name -> {power, needs_rerun} from the panel's reachability probe
+        self.relay_leases: dict[str, tuple] = {}  # lease id -> (pc, expiry): relay-booked slots on the shared `inflight`
         self.conns: dict[str, set] = {}          # in-flight upstream connections per PC (cut when the PC stops being eligible)
         self.prov_status: dict = {}
         self.jobs: dict[str, dict] = {}
@@ -857,6 +859,47 @@ class Site:
         doc = {"error": "no PC available for this request", "reason": reason, "pcs_free": free, "pcs_busy": busy, "queued": False}
         return 503, {"content-type": "application/json", "retry-after": retry, "x-fleet-refusal": reason}, iter([json.dumps(doc).encode()])
 
+    RELAY_LEASE_S = 330
+
+    def relay_acquire(self, name):
+        """Book the PC's single slot for a relay (public per-PC hostname) request through the SAME gate and the SAME
+        `inflight` count as pinned/routed traffic. -> (code, body). Leases expire so a dead relay cannot wedge a PC."""
+        with self.lock:
+            self._relay_purge()
+        refusal = self._pinned_reserve(name, None)
+        if refusal is not None:
+            try:
+                doc = json.loads(b"".join(refusal[2]) or b"{}")
+            except ValueError:
+                doc = {"error": "refused"}
+            return refusal[0], doc
+        lid = uuid.uuid4().hex
+        with self.lock:
+            self.relay_leases[lid] = (name, time.time() + self.RELAY_LEASE_S)
+        fleet_site_pcactivity.note_relay_start(self, name, lid)
+        self.busy_changed()
+        return 200, {"lease": lid, "device": _safe_pc(name)}
+
+    def relay_release(self, lid):
+        with self.lock:
+            ent = self.relay_leases.pop(lid, None)
+            if ent and ent[0] in self.pcs:
+                self.pcs[ent[0]]["inflight"] = max(0, int(self.pcs[ent[0]].get("inflight") or 0) - 1)
+        if ent:
+            fleet_site_pcactivity.note_relay_end(self, ent[0], lid, "finished")
+            self.busy_changed()
+        return 200, {"released": bool(ent)}
+
+    def _relay_purge(self):
+        """Caller holds self.lock."""
+        now = time.time()
+        for lid, (name, exp) in list(self.relay_leases.items()):
+            if exp <= now:
+                self.relay_leases.pop(lid, None)
+                if name in self.pcs:
+                    self.pcs[name]["inflight"] = max(0, int(self.pcs[name].get("inflight") or 0) - 1)
+                fleet_site_pcactivity.note_relay_end(self, name, lid, "abandoned")
+
     def busy_changed(self):
         """A PC became busy or free: ask the tunnel for a state frame now instead of at the next 10 s tick."""
         cb = getattr(self, "on_busy_change", None)
@@ -1259,6 +1302,41 @@ def make_lan_handler(site: Site):
             self._json(404, {"error": "not found"})
 
     return H
+
+
+def make_relay_gate_handler(site):
+    class G(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, obj):
+            b = json.dumps(obj).encode()
+            self.send_response(code); self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b)
+
+        def do_POST(self):
+            if self.client_address[0] not in ("127.0.0.1", "::1"):
+                return self._send(403, {"error": "loopback only"})
+            try:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+            except ValueError:
+                return self._send(400, {"error": "bad json"})
+            if not isinstance(body, dict):
+                return self._send(400, {"error": "bad json"})
+            if self.path == "/relay/acquire" and isinstance(body.get("pc"), str):
+                return self._send(*site.relay_acquire(body["pc"]))
+            if self.path == "/relay/release" and isinstance(body.get("lease"), str):
+                return self._send(*site.relay_release(body["lease"]))
+            self._send(404, {"error": "not found"})
+    return G
+
+
+def serve_relay_gate(site: Site, port: int = 8096):
+    srv = ThreadingHTTPServer(("127.0.0.1", port), make_relay_gate_handler(site))
+    threading.Thread(target=srv.serve_forever, daemon=True, name="relay-gate").start()
+    return srv
 
 
 def serve_lan(site: Site, port: int = 8097, host: str = "0.0.0.0"):

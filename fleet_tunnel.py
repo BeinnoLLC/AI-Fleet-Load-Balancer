@@ -107,7 +107,7 @@ def make_transport(reg: Registry):
             on_pick = request.extensions.get(PICK_EXTENSION)
             if callable(on_pick):
                 sess.on_pick[rid] = on_pick
-            hdrs = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "connection", "transfer-encoding")}
+            hdrs = {k: v for k, v in request.headers.items() if k.lower() not in ("host", "content-length", "connection", "transfer-encoding", "x-fleet-pc", "x-fleet-target-pc", "x-fleet-controller")}   # a client never pins a PC through the hub
             try:
                 await sess.send({"t": "req", "id": rid, "m": request.method, "p": request.url.raw_path.decode(), "h": hdrs,
                                  "b64": base64.b64encode(body).decode()})

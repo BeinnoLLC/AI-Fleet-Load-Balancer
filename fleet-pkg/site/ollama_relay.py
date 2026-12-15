@@ -40,6 +40,7 @@ POST_PATHS = {"/api/show", "/api/generate", "/api/chat", "/api/embed", "/api/emb
 BLOCKED_PREFIXES = ("/gpu/", "/site/", "/pc/", "/fleet/", "/admin",
                     "/api/pull", "/api/push", "/api/create", "/api/delete",
                     "/api/copy", "/api/blobs")
+GATE_URL = os.environ.get("OLLAMA_RELAY_GATE", "http://127.0.0.1:8096")
 MAX_BODY = 16 * 1024 * 1024
 UPSTREAM_TIMEOUT = 300
 
@@ -47,6 +48,21 @@ STATE_PATH = os.environ.get("OLLAMA_RELAY_STATE",
                             "/var/lib/openjev-fleet/site/state/fleet-state.json")
 _state_cache = {"mtime": None, "nodes": {}}
 _state_lock = threading.Lock()
+
+
+def gate(action, payload):
+    """Ask the controller (loopback) to book/release the PC's single slot. -> (status, dict). Fail closed on any error."""
+    try:
+        u = urllib.parse.urlsplit(GATE_URL)
+        c = http.client.HTTPConnection(u.hostname, u.port or 80, timeout=5)
+        c.request("POST", "/relay/" + action, body=json.dumps(payload), headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        data = json.loads(r.read() or b"{}")
+        c.close()
+        return r.status, data if isinstance(data, dict) else {}
+    except Exception as e:
+        log(f"gate {action} error={type(e).__name__}")
+        return 503, {"error": "controller_gate_unreachable"}
 
 
 def log(msg):
@@ -81,7 +97,7 @@ def resolve_pc(host):
     nodes = load_nodes()
     for name in (f"medianet{num}", f"ollama{num}"):
         v = nodes.get(name)
-        if not v:
+        if not isinstance(v, dict) or v.get("status") != "approved":
             continue
         ip, port = None, 11434
         url = v.get("serve_url") or ""
@@ -138,10 +154,22 @@ class RelayHandler(BaseHTTPRequestHandler):
             return self._json(502, {"error": "pc_token_missing", "device": pc})
         if not ip:
             return self._json(502, {"error": "pc_unreachable", "device": pc})
-        length = int(self.headers.get("Content-Length") or 0)
-        if length > MAX_BODY:
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._json(400, {"error": "bad_content_length", "device": pc})
+        if length < 0 or length > MAX_BODY:
             return self._json(413, {"error": "body_too_large", "device": pc})
         body = self.rfile.read(length) if length else b""
+        code, g = gate("acquire", {"pc": pc})
+        if code != 200 or not g.get("lease"):
+            return self._json(code if code != 200 else 503, {**g, "device": pc})
+        try:
+            self._proxy(host, pc, path, parsed, ip, port, token, body)
+        finally:
+            gate("release", {"lease": g["lease"]})
+
+    def _proxy(self, host, pc, path, parsed, ip, port, token, body):
         fwd_path = path + (("?" + parsed.query) if parsed.query else "")
         headers = {"X-Fleet-Token": token}
         for k in ("Content-Type", "Accept"):
@@ -178,6 +206,7 @@ class RelayHandler(BaseHTTPRequestHandler):
             conn.close()
         log(f"{self.command} {host} -> {pc} {path} status={r.status} "
             f"latency_s={time.monotonic() - t0:.2f}")
+
 
     do_GET = _handle
     do_POST = _handle

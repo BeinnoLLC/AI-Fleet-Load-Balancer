@@ -129,6 +129,7 @@ def cmd_site(a) -> int:
     import fleet_site_pcactivity
     fleet_site_pcactivity.start(site)  # per-PC loaded models (/api/ps) and running jobs (heartbeat nodes)
     fleet_site.serve_lan(site, int(cfg.get("FLEET_SITE_PORT", "8097")))
+    fleet_site.serve_relay_gate(site, int(cfg.get("FLEET_RELAY_GATE_PORT", "8096")))
     api = fleet_siteapi.Api(site, fleet_gizmo.Creds(), (cfg.get("FLEET_PC_FROM", "192.168.1.101"), cfg.get("FLEET_PC_TO", "192.168.1.111")))
     fleet_siteapi.serve_api(api, int(cfg.get("FLEET_API_PORT", "8098")), cfg.get("FLEET_API_BIND") or None, fleet_siteapi.edge_from_conf(cfg))
     node = fc.load_node()

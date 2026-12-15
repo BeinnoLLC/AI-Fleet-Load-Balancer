@@ -279,6 +279,9 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = f"not approved ({m.get('status')})"
         elif m.get("yielded") or m.get("user_active") or m.get("customer_active"):
             why = "yielded to its user"
+        elif "yielded" in m and not isinstance(m["yielded"], bool):
+            # fail closed: a frame that carries the field but not as true/false (null, text, number) is unknown state
+            why = "yield state not reported"
         elif m.get("leased"):
             why = "leased"
         elif m.get("ollama_ok") is False:
