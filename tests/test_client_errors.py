@@ -268,3 +268,14 @@ def test_zed_stream_gets_first_byte_early_while_the_host_is_slow(monkeypatch, tm
     assert stream[0] == 200 and stream[1].startswith(b": keepalive\n\n"), stream[1][:200]   # committed at 0.3 s
     assert nonstream[0] == 200 and hermes[0] == 200
     assert seen == [("sse", 0.3), ("json", None)]   # Hermes never takes the keepalive path
+
+
+def test_qwen_latest_tags_map_to_the_sized_models_the_fleet_carries():
+    names = ["qwen3-coder:30b", "qwen3.8:27b", "qwen3:4b"]
+    for alias, target in (("qwen3-coder:latest", "qwen3-coder:30b"), ("qwen3-coder", "qwen3-coder:30b"),
+                          ("qwen3.8", "qwen3.8:27b"), ("qwen3.8:latest", "qwen3.8:27b"),
+                          ("Qwen3.8:Latest", "qwen3.8:27b")):
+        assert CE.resolve_alias(alias, names) == target, alias
+    assert CE.resolve_alias("qwen3-coder:30b", names) is None          # the exact tag is never re-mapped
+    assert CE.resolve_alias("qwen3.8", ["qwen3:4b"]) is None            # target not in the fleet: still unknown
+    assert CE.resolve_alias("qwen3.8", ["qwen3.8", "qwen3.8:27b"]) is None   # a real bare name wins

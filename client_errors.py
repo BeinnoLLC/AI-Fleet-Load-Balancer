@@ -141,6 +141,11 @@ DEFAULT_ALIASES = {
     "nomic-ai/nomic-embed-text-v1.5": "nomic-embed-text",
     "text-embedding-bge-m3": "bge-m3",
     "text-embedding-qwen3-embedding-0.6b": "qwen3-embedding:0.6b",
+    # Ollama's bare / :latest tags for these families point at one size; the fleet carries them by size tag.
+    "qwen3-coder": "qwen3-coder:30b",
+    "qwen3-coder:latest": "qwen3-coder:30b",
+    "qwen3.8": "qwen3.8:27b",
+    "qwen3.8:latest": "qwen3.8:27b",
 }
 
 
