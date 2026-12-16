@@ -110,6 +110,27 @@ REQUEST_CTX: contextvars.ContextVar = contextvars.ContextVar("fleet_request_ctx"
 # The request path (e.g. /v1/chat/completions) so a llama-server backend is only offered /v1/* calls.
 REQUEST_PATH: contextvars.ContextVar = contextvars.ContextVar("fleet_request_path", default=None)
 REQUEST_VARIANT: contextvars.ContextVar = contextvars.ContextVar("fleet_request_variant", default=None)
+# Host names this request may use even while they are "yielded to their user" (set by the front for a
+# Zed request from FLEET_YIELD_EXEMPT_HOSTS; empty = every host yields as usual). It never lifts
+# customer_active: a cafe customer at a Medianet PC always wins.
+YIELD_EXEMPT: contextvars.ContextVar = contextvars.ContextVar("fleet_yield_exempt", default=frozenset())
+
+DEFAULT_YIELD_EXEMPT_HOSTS = "raider,vulcan-g0,vulcan-g1"
+
+
+def yield_exempt_hosts() -> frozenset:
+    """FLEET_YIELD_EXEMPT_HOSTS: comma-separated host names (the monitor's `name`) whose user yield a
+    Zed request ignores. Unset = the owner's own hosts; an empty string disables the feature."""
+    raw = os.environ.get("FLEET_YIELD_EXEMPT_HOSTS", DEFAULT_YIELD_EXEMPT_HOSTS)
+    return frozenset(n.strip() for n in raw.split(",") if n.strip())
+
+
+def host_yield_blocks(h, keys=("yielded",)) -> bool:
+    """True when host dict `h` is yielded to its user (any of `keys` truthy) and this request has no
+    exemption for it. With no YIELD_EXEMPT set this is exactly `any(h.get(k) for k in keys)`."""
+    if not isinstance(h, dict) or not any(h.get(k) for k in keys):
+        return False
+    return h.get("name") not in YIELD_EXEMPT.get()
 
 
 def sent_variant(model, site: bool):
@@ -281,7 +302,7 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = "offline" if m.get("online") is False else "heartbeat not reported online"
         elif m.get("status") not in (None, "approved"):
             why = f"not approved ({m.get('status')})"
-        elif m.get("yielded") or m.get("user_active") or m.get("customer_active"):
+        elif m.get("customer_active") or host_yield_blocks(m, ("yielded", "user_active")):
             why = "yielded to its user"
         elif "yielded" in m and not isinstance(m["yielded"], bool):
             # fail closed: a frame that carries the field but not as true/false (null, text, number) is unknown state
@@ -453,7 +474,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             why = "GPU leased for a render"
         elif r.get("backend") == "llama_server" and path and not str(path).startswith("/v1/"):
             why = "llama-server backend serves only the OpenAI API (/v1/...)"
-        elif r.get("yielded") or r.get("active_user"):
+        elif host_yield_blocks(r, ("yielded", "active_user")):
             why = "yielded to its user"
         elif url in excluded and not circuit_block:
             why = excluded[url]

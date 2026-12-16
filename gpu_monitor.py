@@ -353,6 +353,12 @@ class HostsFile:
         return self._pollable
 
 
+def _yield_blocks(h: dict) -> bool:
+    """Yielded to its user AND not exempted for the current request (fleet_admission.YIELD_EXEMPT)."""
+    from fleet_admission import host_yield_blocks   # lazy: fleet_admission imports this module
+    return host_yield_blocks(h)
+
+
 class FleetMonitor:
     """Polls every host in fleet_hosts.json; local host is read via nvidia-smi,
     remote hosts via their front's /gpu/status. Feeds routing decisions."""
@@ -1012,7 +1018,7 @@ class FleetMonitor:
                 if not preview:
                     self._device_request_index += 1
                 size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
-                devices = [dict(d, yielded=d.get('yielded') or (exclude_self and d.get('is_self')),
+                devices = [dict(d, yielded=_yield_blocks(d) or (exclude_self and d.get('is_self')),
                                 excluded=d['url'] in (exclude_urls or set()) or bool(d.get('site_refused')))
                            for d in self.device_candidates(model)]
                 try:
@@ -1045,7 +1051,7 @@ class FleetMonitor:
                       and h.get("name") not in no_route
                       and not (exclude_self and h.get("is_self"))
                       and not h.get("leased")
-                      and not h.get("yielded")]  # a human is using this host's GPU: stay off it
+                      and not _yield_blocks(h)]  # a human is using this host's GPU: stay off it (unless this request is exempt for it)
         if not model:
             candidates = [h for h in candidates if not is_llama_server(h)]   # only ever chosen for a model it lists
         if exclude_urls:
