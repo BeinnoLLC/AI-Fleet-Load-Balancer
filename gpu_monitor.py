@@ -39,6 +39,8 @@ import threading
 import time
 from typing import Optional
 
+import host_models
+
 HISTORY_MS = 10 * 60 * 1000  # 10-minute server-side history window
 
 
@@ -929,6 +931,8 @@ class FleetMonitor:
             cfg = self.host_cfg(url)
             if cfg.get("route") is False:
                 continue
+            if model and not host_models.model_enabled(h.get("name"), model):
+                continue   # fleet/host-models.json: this model is disabled on this machine
             cards = h.get("gpus") or []
             card = max(cards, key=lambda g: g.get("memory_total_mb", 0), default={})
             status, circuit, loaded = self.health.device_health(url) if self.health else ("UNKNOWN", "closed", set())
@@ -1049,6 +1053,7 @@ class FleetMonitor:
                       if h["online"] and (is_llama_server(h) or (h["score"] and h["score"]["gpu_count"] > 0
                                                                    and h["score"]["capacity"] > 0))
                       and h.get("name") not in no_route
+                      and not (model and not host_models.model_enabled(h.get("name"), model))  # fleet/host-models.json
                       and not (exclude_self and h.get("is_self"))
                       and not h.get("leased")
                       and not _yield_blocks(h)]  # a human is using this host's GPU: stay off it (unless this request is exempt for it)

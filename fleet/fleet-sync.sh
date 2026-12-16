@@ -188,6 +188,13 @@ converge_models() {
     DAEMON_DOWN="$DAEMON_DOWN $h"
     return 0
   fi
+  # Only the models host-models.json enables for THIS machine are synced. Disabling never deletes anything on disk.
+  # If the helper is missing or fails, fall back to the whole catalogue (today's behaviour).
+  local want_file; want_file="$(mktemp)"
+  if ! FLEET_HOST_MACHINES="${FLEET_HOST_MACHINES:-}" python3 "$REPO/host_models.py" list "$h" --catalogue "$MODELS_FILE" > "$want_file" 2>/dev/null; then
+    cp "$MODELS_FILE" "$want_file"
+  fi
+  log "[$h] host-models.json: $(grep -c . "$want_file") of $(grep -cv '^[[:space:]]*\(#\|$\)' "$MODELS_FILE") catalogue model(s) enabled for this machine"
   while IFS= read -r line; do
     line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
     [ -z "$line" ] && continue
@@ -234,7 +241,7 @@ converge_models() {
         _memo_set "$h" "$line"
       fi
     fi
-  done < "$MODELS_FILE"
+  done < "$want_file"
   [ "$skipped" -gt 0 ] && log "[$h] $skipped model(s) skipped — recent pull failure (memo: $FAIL_MEMO)"
   local now_have missing_n=0
   now_have="$(_tags)"
@@ -242,8 +249,9 @@ converge_models() {
     line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
     [ -z "$line" ] && continue
     printf '%s\n' "$now_have" | grep -qxF "$line" || missing_n=$((missing_n + 1))
-  done < "$MODELS_FILE"
+  done < "$want_file"
   log "[$h] still missing after this run: $missing_n model(s)"
+  rm -f "$want_file"
   return 0
 }
 
