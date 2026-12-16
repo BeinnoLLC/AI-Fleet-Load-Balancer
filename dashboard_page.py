@@ -1070,11 +1070,6 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     </tr></thead><tbody></tbody></table></div>
     <div class="muted" style="font-size:.7rem;margin-top:.5rem" id="mxnote"></div>
   </div>
-  <details class="card" style="margin-top:.9rem" id="hubmodels">
-    <summary>Model hub: wanted vs installed</summary>
-    <div class="muted" style="font-size:.74rem;margin:.6rem 0" id="hubnote">Open to load.</div>
-    <div class="tbl-wrap"><table id="hubt"><thead><tr><th>Model</th><th class="r">Size</th><th>Host</th><th>Installed</th><th>Fit</th><th></th></tr></thead><tbody></tbody></table></div>
-  </details>
   <details class="card" style="margin-top:.9rem" id="placement">
     <summary>Model placement: install / remove per host and cafe group</summary>
     <div class="toolbar" style="margin-top:.6rem">
@@ -1721,34 +1716,8 @@ function renderModels(){
 }
 document.querySelectorAll('#mt th.sortable').forEach(th=>th.onclick=()=>{const k=th.dataset.k;msort=msort.k===k?{k,asc:!msort.asc}:{k,asc:['model','worker','server','site'].includes(k)};renderModels()});
 
-/* ---------- model hub: hub.yaml list vs what each host reports; install = a queued request, never run here ---------- */
-let HUBM=null,HUBTOK='';
-async function loadHubModels(){
-  try{const r=await fetch('/gpu/hub/models',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);HUBM=await r.json()}catch(e){setText($('#hubnote'),'Hub list unavailable: '+e.message);return}
-  renderHubModels();
-}
-function renderHubModels(){
-  const m=HUBM;if(!m)return;
-  if(!m.configured){setText($('#hubnote'),'No hub.yaml configured on the front (FLEET_HUB_CONFIG).');setHTML($('#hubt tbody'),'');return}
-  setText($('#hubnote'),'Installed = the own inventory of the host. Fit uses the host VRAM (RAM offload where the host reserves RAM). '+(m.enabled?'Install queues a request for the hub runner; it needs the admin token.':'Install is off (FLEET_HUB_CONTROL is not 1).'));
-  const rows=[];
-  (m.models||[]).forEach(r=>(m.hosts||[]).forEach(h=>{
-    const c=r.hosts[h]||{},inst=c.has==='present'?'yes':c.has==='missing'?'no':'not reported';
-    const btn=c.can_install?`<button class="chipbtn hub-install" data-model="${esc(r.model)}" data-host="${esc(h)}"${m.enabled?'':' disabled title="Hub control is off"'}>Install on host</button>`:'';
-    rows.push(`<tr><td data-label="Model">${modelBadge(r.model)}</td><td class="r num" data-label="Size">${r.size_gb==null?'—':r.size_gb+' GB'}</td><td data-label="Host">${esc(h)}</td><td data-label="Installed">${inst}</td><td data-label="Fit">${esc(c.fit_label||'unknown')}</td><td>${btn}</td></tr>`)}));
-  setHTML($('#hubt tbody'),rows.join('')||'<tr><td colspan="6" class="empty">No models in hub.yaml.</td></tr>');
-}
-$('#hubmodels').addEventListener('toggle',()=>{if($('#hubmodels').open)loadHubModels()});
-$('#hubt').addEventListener('click',async ev=>{
-  const b=ev.target.closest('.hub-install');if(!b||b.disabled)return;
-  if(!HUBTOK)HUBTOK=window.prompt('Admin token (kept in this page only)')||'';if(!HUBTOK)return;
-  b.disabled=true;
-  try{const r=await fetch('/gpu/hub/install',{method:'POST',headers:{'content-type':'application/json','x-fleet-admin':HUBTOK},body:JSON.stringify({model:b.dataset.model,host:b.dataset.host})});
-    const j=await r.json().catch(()=>({}));if(r.status===401)HUBTOK='';
-    setText($('#hubnote'),r.status===202?(j.queued?'Queued: ':'Already queued: ')+b.dataset.model+' on '+b.dataset.host+'. The hub runner will pick it up.':'Not queued: '+(j.error||'HTTP '+r.status))}
-  catch(e){setText($('#hubnote'),'Not queued: '+e.message)}
-  b.disabled=false;
-});
+/* (the old "Model hub: wanted vs installed" panel was removed 2026-12-16: it showed "No hub.yaml configured" and asked for an
+   admin token in a prompt; Model placement + Settings replace it. The /gpu/hub/* routes still exist for fleetctl.) */
 
 /* ---------- model placement: model x host matrix, install / remove (LAN only; the public domain is view-only) ---------- */
 let PM=null,PMT=null;
@@ -1786,7 +1755,7 @@ function pmCell(r,c){
 function pmPcHead(c){
   const st=!c.online?'offline':c.busy?'busy: '+(c.busy_reason||''):'idle';
   const lim=c.limit_bytes?' · fit ≤ '+(c.limit_bytes/1e9).toFixed(2)+' GB':'';
-  const fol=c.follows==='own'?'own set':c.follows==='returning'?'returning to cafe-'+(c.group||'?'):c.follows==='group'?'follows cafe-'+(c.group||'?'):'set unknown';
+  const fol=c.follows==='own'?'own set':c.follows==='returning'?'returning to cafe-'+(c.group||'?'):c.follows==='group'?'follows cafe-'+(c.group||'?')+(String(c.group_source||'').startsWith('last seen')?' ('+c.group_source+')':''):'set unknown';
   const rs=c.restart||null,pend=c.applies_at_restart?`<span class="sub" style="color:var(--warning)" title="${esc(rs?(rs.state||'')+': '+(rs.reason||''):'the PC picks its folder when its node restarts')}">${c.retiring?'returning to group ':''}(applies at next restart)${rs&&rs.state?' '+esc(rs.state):''}</span>`:(c.retiring?'<span class="sub" style="color:var(--warning)">old folder being deleted</span>':'');
   const old=c.site_supports===false&&c.note?`<span class="sub" style="color:var(--warning)">${esc(c.note)}</span>`:'';
   const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"';
@@ -1863,9 +1832,10 @@ function setEditor(it){
     const rows=Object.entries(v.machines||{}).map(([m,r])=>`<tr data-machine="${esc(m)}"><td>${esc(m)}</td>
       <td><input class="in set-en" value="${esc((r.enable||[]).join(', '))}" style="width:100%"${dis}></td>
       <td><input class="in set-dis" value="${esc((r.disable||[]).join(', '))}" style="width:100%"${dis}></td>
+      <td><input class="in set-warm" value="${esc((r.warm||[]).join(', '))}" style="width:100%" placeholder="unit arguments" title="models fleet/warm-models.sh keeps loaded here; empty = the systemd unit's arguments"${dis}></td>
       <td>${Object.entries(r.pin||{}).map(([k,d])=>`<span class="pill p-vio" title="${esc(d)}">${esc(k)} @ ${esc(String(d).replace('sha256:','').slice(0,12))}</span> <button class="chipbtn" data-act="unpin" data-machine="${esc(m)}" data-model="${esc(k)}"${dis}>Unpin</button>`).join('<br>')||'<span class="muted">none</span>'}</td>
       <td><button class="chipbtn" data-act="save-machine" data-machine="${esc(m)}"${dis}>Save</button></td></tr>`).join('');
-    return `<div class="tbl-wrap"><table><thead><tr><th>Machine</th><th>Enable (globs, comma separated)</th><th>Disable (globs; wins)</th><th>Pins</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+    return `<div class="tbl-wrap"><table><thead><tr><th>Machine</th><th>Enable (globs, comma separated)</th><th>Disable (globs; wins)</th><th>Warm (preload)</th><th>Pins</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
       <div class="muted" style="font-size:.72rem">Host to machine map: ${esc(Object.entries(v.hosts||{}).map(([h,m])=>h+' → '+m).join(', ')||'none')}. An unlisted machine has everything enabled. Pins are set per model from the Model placement card.</div>`}
   if(it.id==='models_txt'){
     return `<div style="display:flex;flex-wrap:wrap;gap:.3rem;margin:.3rem 0">${(v||[]).map(x=>`<span class="pill p-dim">${esc(x)} <button class="chipbtn" data-act="cat-remove" data-model="${esc(x)}" style="padding:0 .3rem"${dis} title="remove from models.txt (deletes nothing on disk)">×</button></span>`).join('')}</div>
@@ -1879,7 +1849,21 @@ function setEditor(it){
       ${v.asset_rollout?'<div style="font-size:.74rem">Asset rollout:</div>'+setPre(v.asset_rollout):''}
       <div class="toolbar">asset_canary <input class="in" id="set-canary" value="${esc(k.asset_canary||'')}" placeholder="PC name, empty = automatic" style="max-width:220px"${dis}><button class="chipbtn" data-act="canary"${dis}>Queue signed op</button></div>`}
   if(it.id==='ollama_versions'){
-    return `<div class="tbl-wrap"><table><thead><tr><th>Host</th><th>Machine</th><th>Ollama</th></tr></thead><tbody>${(v||[]).map(x=>`<tr><td>${esc(x.host)}</td><td>${esc(x.machine||'')}</td><td>${x.version?esc(x.version):'<span class="muted">'+esc(x.error||'?')+'</span>'}</td></tr>`).join('')||'<tr><td colspan="3" class="empty">No hosts answered.</td></tr>'}</tbody></table></div>`}
+    return `<div class="tbl-wrap"><table><thead><tr><th>Host</th><th>Machine</th><th>Daemon</th><th>Installed binary</th><th>Upgrade (needs idle)</th></tr></thead><tbody>${(v||[]).map(x=>`<tr><td>${esc(x.host)}</td><td>${esc(x.machine||'')}</td><td>${x.version?esc(x.version):'<span class="muted">'+esc(x.error||'?')+'</span>'}</td><td>${x.client?esc(x.client):'<span class="muted">'+(x.self?'unknown':'not readable from here')+'</span>'}${x.restart_pending?' <span class="pill p-warn" title="the binary was upgraded; the daemon still runs the old one">restart pending</span>':''}</td><td>${x.upgrade?'<code style="font-size:.68rem">'+esc(x.upgrade)+'</code>':''}</td></tr>`).join('')||'<tr><td colspan="5" class="empty">No hosts answered.</td></tr>'}</tbody></table></div>`}
+  if(it.id==='fleet_hosts'&&v){
+    return `<div class="tbl-wrap"><table><thead><tr><th>Host</th><th>Route</th><th>Slots</th><th>Max model GB</th><th>Mode</th><th>Yield: on / minutes / idle s / abort s</th><th></th></tr></thead><tbody>${v.map(h=>{const y=h.user_yield||{};return `<tr data-host="${esc(h.name)}" data-orig="${esc(JSON.stringify({route:h.route!==false,slots:h.slots??null,max_model_gb:h.max_model_gb??null,mode:h.mode||'pull',user_yield:h.user_yield?{enabled:y.enabled!==false,minutes:y.minutes??null,idle_s:y.idle_s??null,inflight_abort_s:y.inflight_abort_s??null}:null}))}"><td>${esc(h.name)}<div class="muted" style="font-size:.68rem">${esc(h.url||'')}</div></td>
+      <td><input type="checkbox" class="fh-route"${h.route===false?'':' checked'}${dis}></td>
+      <td><input class="in fh-slots" type="number" min="1" max="32" value="${esc(h.slots??'')}" style="width:4.5em"${dis}></td>
+      <td><input class="in fh-max" type="number" min="0" step="0.5" value="${esc(h.max_model_gb??'')}" style="width:5em" placeholder="none"${dis}></td>
+      <td><select class="in fh-mode"${dis}>${['pull','push'].map(o=>`<option${(h.mode||'pull')===o?' selected':''}>${o}</option>`).join('')}</select></td>
+      <td>${h.user_yield?`<input type="checkbox" class="fh-yon"${y.enabled===false?'':' checked'}${dis}> <input class="in fh-ymin" type="number" value="${esc(y.minutes??'')}" style="width:4em"${dis}> <input class="in fh-yidle" type="number" value="${esc(y.idle_s??'')}" style="width:4.5em"${dis}> <input class="in fh-yabort" type="number" value="${esc(y.inflight_abort_s??'')}" placeholder="finish" style="width:4.5em"${dis}>`:'<span class="muted">no yield config</span>'}</td>
+      <td><button class="chipbtn" data-act="save-host" data-host="${esc(h.name)}"${dis}>Save</button></td></tr>`}).join('')}</tbody></table></div><div class="muted" style="font-size:.72rem">Route, slots and max model GB apply on the next poll; mode and yield need a front restart (sudo).</div>`}
+  if(it.id==='store_health'){
+    return `<div class="tbl-wrap"><table><thead><tr><th>Host</th><th>Store</th><th>Used</th><th>Free</th><th>Writable</th><th>Flags</th></tr></thead><tbody>${(v||[]).map(x=>`<tr><td>${esc(x.host)}</td><td><code style="font-size:.68rem">${esc(x.store)}</code></td><td>${x.used_pct==null?'—':esc(x.used_pct+'%')}</td><td>${x.free_gb==null?'—':esc(x.free_gb+' GB')}</td><td>${x.writable==null?'—':x.writable?'yes':'<span class="pill p-bad">no</span>'}</td><td>${(x.flags||[]).map(f=>`<span class="pill ${/full|read-only|unreadable/.test(f)?'p-warn':'p-dim'}" style="white-space:normal">${esc(f)}</span>`).join(' ')}</td></tr>`).join('')}</tbody></table></div>`}
+  if(it.id==='fleet_versions'){
+    return `<div class="tbl-wrap"><table><thead><tr><th>Host</th><th>Channel</th><th>Running</th><th>Latest</th><th>Behind</th><th>Last check</th></tr></thead><tbody>${(v||[]).map(x=>`<tr><td>${esc(x.machine||x.host)}</td><td>${esc(x.channel||x.role||'')}</td><td>${esc(x.installed||'?')}${x.commit?' <span class="muted">'+esc(String(x.commit).slice(0,8))+'</span>':''}</td><td>${esc(x.latest||'—')}</td><td>${x.behind==null?'—':x.behind?'<span class="pill p-warn">behind by '+x.behind+'</span>':'up to date'}</td><td>${x.last_check?esc(JSON.stringify(x.last_check)):'<span class="muted">'+esc(x.note||'—')+'</span>'}</td></tr>`).join('')||'<tr><td colspan="6" class="empty">No home hosts.</td></tr>'}</tbody></table></div>`}
+  if(it.id==='admission_knobs'&&v){
+    return `<div class="tbl-wrap"><table><thead><tr><th>Variable</th><th>Value</th><th>Source</th></tr></thead><tbody>${Object.entries(v).map(([k,x])=>`<tr><td><code>${esc(k)}</code></td><td>${esc(x.value)}</td><td class="muted">${esc(String(x.source||'').split('/').pop())}</td></tr>`).join('')||'<tr><td colspan="3" class="empty">No knobs set: defaults apply.</td></tr>'}</tbody></table></div>`}
   if(it.id==='front_tunables'&&v){
     return `<div class="tbl-wrap"><table><thead><tr><th>Variable</th><th>Value</th><th>File</th></tr></thead><tbody>${Object.entries(v.env||{}).map(([k,x])=>`<tr><td><code>${esc(k)}</code></td><td>${esc(x)}</td><td class="muted">${esc(String((v.source||{})[k]||'').split('/').pop())}</td></tr>`).join('')}</tbody></table></div>`+((v.environment_files||[]).length?'<div class="muted" style="font-size:.72rem">Also loads (not read here): '+esc(v.environment_files.join(', '))+'</div>':'')}
   return setPre(v);
@@ -1900,9 +1884,17 @@ $('#setrefresh').onclick=loadSettings;
 $('#setlist').addEventListener('click',async ev=>{
   const b=ev.target.closest('button[data-act]');if(!b||b.disabled||!setCan())return;const d=b.dataset;let r,j,msg='';
   const list=x=>String(x||'').split(',').map(s=>s.trim()).filter(Boolean);
-  if(d.act==='save-machine'){const tr=b.closest('tr'),en=list(tr.querySelector('.set-en').value),di=list(tr.querySelector('.set-dis').value);
+  if(d.act==='save-machine'){const tr=b.closest('tr'),en=list(tr.querySelector('.set-en').value),di=list(tr.querySelector('.set-dis').value),wa=list(tr.querySelector('.set-warm').value);
     if(!window.confirm(`Save the policy of ${d.machine}?\n\nenable: ${en.join(', ')||'(nothing)'}\ndisable: ${di.join(', ')||'(nothing)'}\n\nRouting re-reads it at once; fleet-sync uses it on its next run. Nothing is deleted from disk.`))return;
-    [r,j]=await setPost('host_models',{machine:d.machine,enable:en,disable:di});msg=r.ok?(j.changed?'Saved '+d.machine+'.':'No change.'):''}
+    [r,j]=await setPost('host_models',{machine:d.machine,enable:en,disable:di,warm:wa});msg=r.ok?(j.changed?'Saved '+d.machine+'.':'No change.'):''}
+  else if(d.act==='save-host'){const tr=b.closest('tr'),o=JSON.parse(tr.dataset.orig||'{}'),num=x=>{const t=(tr.querySelector(x)||{}).value;return t===''||t==null?null:Number(t)},set={};
+    const cur={route:tr.querySelector('.fh-route').checked,slots:num('.fh-slots'),max_model_gb:num('.fh-max'),mode:tr.querySelector('.fh-mode').value};
+    for(const k of Object.keys(cur))if(cur[k]!==o[k]&&!(k==='slots'&&cur[k]==null))set[k]=cur[k];   /* only what changed */
+    if(tr.querySelector('.fh-yon')&&o.user_yield){const y={enabled:tr.querySelector('.fh-yon').checked,minutes:num('.fh-ymin'),idle_s:num('.fh-yidle'),inflight_abort_s:num('.fh-yabort')},ch={};
+      for(const k of Object.keys(y))if(y[k]!==o.user_yield[k]&&!((k==='minutes'||k==='idle_s')&&y[k]==null))ch[k]=y[k];if(Object.keys(ch).length)set.user_yield=ch}
+    if(!Object.keys(set).length){setText($('#setnote'),'Nothing changed for '+d.host+'.');return}
+    if(!window.confirm(`Save ${d.host} in fleet_hosts.json?\n\n${JSON.stringify(set)}\n\nRoute, slots and max model GB apply on the next poll; mode and yield need a front restart.`))return;
+    [r,j]=await setPost('fleet_hosts',{name:d.host,set});msg=r.ok?(j.changed?'Saved '+d.host+'.'+((j.needs_restart||[]).length?' Needs a front restart for: '+j.needs_restart.join(', ')+' (sudo systemctl restart ollama-openjev-front).':''):'No change.'):''}
   else if(d.act==='unpin'){if(!window.confirm(`Unpin ${d.model} on ${d.machine}?`))return;
     const cur=((SET.settings.find(x=>x.id==='host_models')||{}).value||{}).machines||{},pins=Object.assign({},(cur[d.machine]||{}).pin||{});delete pins[d.model];
     [r,j]=await setPost('host_models',{machine:d.machine,pin:pins});msg=r.ok?'Unpinned '+d.model+' on '+d.machine+'.':''}
@@ -3874,7 +3866,7 @@ async function tick(){
     OV=await r.json();settleOnline(OV.hosts,'o:');lastOk=Date.now();if(pageBuildCheck(OV.page_build))return;
     renderHeader();
     if(tab==='overview'){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);renderGpuPanels()}
-    if(tab==='models'){await loadRouterStats();renderModels();if($('#hubmodels').open)loadHubModels()}
+    if(tab==='models'){await loadRouterStats();renderModels()}
     setClass($('#live'),'live');
   }catch(e){setClass($('#live'),'live err');setText($('#livetxt'),'offline')}
 }

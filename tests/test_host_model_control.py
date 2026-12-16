@@ -240,7 +240,7 @@ class FakeFleet:
         return {"id": "%024x" % len(self.queued)}
 
 
-class Routes(_Tmp):
+class RoutesBase(_Tmp):
     def setUp(self):
         super().setUp()
         import httpx
@@ -278,6 +278,9 @@ class Routes(_Tmp):
             time.sleep(0.01)
         return j
 
+
+
+class Routes(RoutesBase):
     def test_remove_disables_and_audits(self):
         with self.client() as c:
             r = c.post("/gpu/models/remove", json={"host": "raider", "model": "qwen3:4b", "confirm": True})
@@ -394,7 +397,7 @@ class Routes(_Tmp):
                              "site_settings", "strata", "front_tunables"):
                     self.assertIn(want, ids)
                 vers = next(x for x in s["settings"] if x["id"] == "ollama_versions")["value"]
-                self.assertIn({"host": "raider", "machine": "raider", "version": "0.40.21", "error": None}, vers)
+                self.assertIn(("raider", "raider", "0.40.21"), [(x["host"], x["machine"], x["version"]) for x in vers])
                 site = next(x for x in s["settings"] if x["id"] == "site_settings")["value"]
                 self.assertEqual(site["known"], {"asset_canary": "medianet7"})
                 r = c.post("/gpu/settings/models_txt", json={"add": ["qwen3:14b"], "remove": ["gemma3:1b"]})
@@ -503,3 +506,90 @@ class WriteGuard(unittest.TestCase):
         import dashboard_page
         self.assertIn(mc.CSRF_TOKEN, dashboard_page.DASHBOARD_HTML)
         self.assertNotIn("__FLEET_CSRF__", dashboard_page.DASHBOARD_HTML)
+
+
+class Part2(_Tmp):
+    def test_warm_list_and_script(self):
+        hm.set_machine("raider", warm=["gemma3:12b", "llama3.2:3b"])
+        self.assertEqual(self.raw()["machines"]["raider"]["warm"], ["gemma3:12b", "llama3.2:3b"])
+        with self.assertRaises(ValueError):
+            hm.set_machine("raider", warm=["qwen*"])
+        out = subprocess.run(["bash", os.path.join(ROOT, "fleet", "warm-models.sh"), "fallback:1b"], capture_output=True, text=True, timeout=60,
+                             env=dict(os.environ, WARM_MACHINE="raider", WARM_FRONT="http://127.0.0.1:9", WARM_TIMEOUT="2")).stdout
+        self.assertIn("warm list for raider from host-models.json: gemma3:12b llama3.2:3b", out)
+        self.assertIn("warm gemma3:12b", out)
+        self.assertNotIn("fallback:1b", out)
+        out = subprocess.run(["bash", os.path.join(ROOT, "fleet", "warm-models.sh"), "fallback:1b"], capture_output=True, text=True, timeout=60,
+                             env=dict(os.environ, WARM_MACHINE="sonic", WARM_FRONT="http://127.0.0.1:9", WARM_TIMEOUT="2")).stdout
+        self.assertIn("warm fallback:1b", out)
+
+    def test_no_silent_ollama_upgrades(self):
+        env = open(os.path.join(ROOT, "fleet", "fleet.env")).read()
+        self.assertIn('JEV_UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-0}"', env)
+        self.assertIn('UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-0}"', open(os.path.join(ROOT, "fleet", "fleet-sync.sh")).read())
+
+    def test_fleet_hosts_edit_keeps_secrets(self):
+        p = os.path.join(self.d, "fleet_hosts.json")
+        json.dump([{"name": "raider", "url": "http://a", "slots": 2, "user_yield": {"enabled": True, "minutes": 15, "deny": ["x"]}},
+                   {"name": "sonic", "url": "http://b", "mode": "push", "token": "hft-SECRET", "ssh": "u@h", "route": True}], open(p, "w"))
+        with mock.patch.dict(os.environ, {"FLEET_HOSTS_FILE": p}):
+            shown = json.dumps(fset.read_fleet_hosts())
+            self.assertNotIn("hft-SECRET", shown)
+            self.assertNotIn("u@h", shown)
+            ch, det = fset.set_fleet_host("sonic", {"route": False, "slots": 3})
+            self.assertTrue(ch)
+            self.assertEqual(det["needs_restart"], [])
+            ch, det = fset.set_fleet_host("raider", {"user_yield": {"minutes": 10, "inflight_abort_s": 30}, "max_model_gb": None})
+            self.assertEqual(det["needs_restart"], ["user_yield"])
+            d = json.load(open(p))
+            self.assertEqual(d[1]["token"], "hft-SECRET")
+            self.assertEqual((d[1]["route"], d[1]["slots"]), (False, 3))
+            self.assertEqual(d[0]["user_yield"], {"enabled": True, "minutes": 10, "deny": ["x"], "inflight_abort_s": 30})
+            for bad in ({"token": "x"}, {"slots": 0}, {"slots": True}, {"mode": "weird"}, {"user_yield": {"ignore": []}},
+                        {"user_yield": {"minutes": 0}}, {"route": "yes"}, {}):
+                with self.assertRaises(ValueError):
+                    fset.set_fleet_host("sonic", bad)
+            with self.assertRaises(ValueError):
+                fset.set_fleet_host("nobody", {"route": True})
+
+    def test_store_health(self):
+        os.makedirs(os.path.join(self.d, "store", "blobs"))
+        rows = fset.store_health(f"10.0.0.1={self.d}/store;10.0.0.2=/x y/llm", local_ips=["10.0.0.1"])
+        self.assertTrue(rows[0]["local"] and rows[0]["writable"])
+        self.assertIsNotNone(rows[0]["used_pct"])
+        self.assertFalse(rows[1]["local"])
+        self.assertEqual(rows[1]["store"], "/x y/llm")
+
+    def test_pc_group_fallback(self):
+        mc._PC_VRAM_SEEN.clear()
+        online = {"name": "medianet7", "online": True, "vram_gb": 8, "pc_sets": 1}
+        col = mc.pc_column(online, "medianet-vm", {"profiles": {"3070": {}, "1660": {}}})
+        self.assertEqual((col["group"], col["group_source"]), ("3070", "vram"))
+        off = {"name": "medianet7", "online": False, "pc_sets": 1}
+        col = mc.pc_column(off, "medianet-vm", {"profiles": {"3070": {}, "1660": {}}})
+        self.assertEqual((col["group"], col["group_source"]), ("3070", "last seen VRAM"))
+        col = mc.pc_column({"name": "medianet3", "online": False, "pc_sets": 1}, "medianet-vm", {"profiles": {"3070": {}, "1660": {}}})
+        self.assertEqual((col["group"], col["group_source"]), ("1660", "last seen (by name)"))
+        self.assertIsNone(mc.name_group("medianet12"))
+
+
+class Part2Routes(RoutesBase):
+    def test_settings_new_items(self):
+        p = os.path.join(self.d, "fleet_hosts.json")
+        json.dump([{"name": "sonic", "url": "http://b", "token": "hft-SECRET"}], open(p, "w"))
+        with mock.patch.dict(os.environ, {"FLEET_HOSTS_FILE": p}), mock.patch.object(fset, "ollama_client_version", lambda: "0.41.0"):
+            with self.client() as c:
+                s = c.get("/gpu/settings")
+                self.assertNotIn("hft-SECRET", s.text)
+                items = {x["id"]: x for x in s.json()["settings"]}
+                for k in ("fleet_hosts", "store_health", "fleet_versions", "admission_knobs", "ollama_auto_upgrade"):
+                    self.assertIn(k, items)
+                raider = next(x for x in items["ollama_versions"]["value"] if x["host"] == "raider")
+                self.assertEqual((raider["client"], raider["restart_pending"]), ("0.41.0", True))
+                r = c.post("/gpu/settings/fleet_hosts", json={"name": "sonic", "set": {"route": False}})
+                self.assertEqual(r.status_code, 200, r.text)
+                self.assertNotIn("hft-SECRET", r.text)
+                self.assertEqual(c.post("/gpu/settings/fleet_hosts", json={"name": "sonic", "set": {"token": "x"}}).status_code, 400)
+                r = c.post("/gpu/settings/host_models", json={"machine": "raider", "warm": ["gemma3:12b"]})
+                self.assertEqual(self.raw()["machines"]["raider"]["warm"], ["gemma3:12b"])
+        self.assertEqual(json.load(open(p))[0]["token"], "hft-SECRET")

@@ -12,13 +12,21 @@ Writable here
   autopublish_timer  fleet-autopublish.timer interval (the fleet's release / update check): a user-unit drop-in plus
                      `systemctl --user daemon-reload` and a timer restart; no sudo. Only 6 h, 12 h or 24 h: update checks
                      run every 6 h, never more often.
+  fleet_hosts        fleet_hosts.json per host: route, slots, max_model_gb, mode, user_yield {enabled, minutes, idle_s,
+                     inflight_abort_s} (validated; tokens and other keys are kept and never shown). route / slots /
+                     max_model_gb apply on the monitor's next poll (mtime reload); mode and user_yield need a front restart.
   site_settings      cafe site settings (asset_canary and the other site_settings keys): queued as the signed
                      site_settings op to the site controller; applied when the VM runs it.
 Read-only here (with where to change it)
   model_sync_schedule  the Hermes cron job that runs fleet/fleet-cron.sh (model downloads); warns below hourly
   hermes_fleet_sync_timer  hermes-fleet-sync.timer (Hermes bot regeneration; it does not download models)
   version_checks     node agents' FLEET_VERSION_CHECK_S and the site VM's update timer
-  ollama_versions    the Ollama version of every home host (GET /api/version) and every cafe PC (site state)
+  ollama_versions    the Ollama daemon version of every home host (GET /api/version) and every cafe PC (site state);
+                     on this host also the installed client binary, flagged "restart pending" when they differ.
+                     Binary upgrades are never done by fleet-sync any more (JEV_UPDATE_OLLAMA=0); the command is shown.
+  fleet_versions     fleet code release per home host vs the latest published channel, "behind by N", last update check
+  store_health       each home model store (FLEET_MODEL_STORES): writable, % used (>95% flagged); local stores only
+  admission_knobs    admission / queue / yield environment of the front (read-only, with the file it comes from)
   strata             Strata upstream / model / tag of this front
   front_tunables     Environment= of ollama-openjev-front and its drop-ins (needs sudo; secrets masked)
 """
@@ -36,6 +44,13 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 SECRET_KEY_RE = re.compile(r"(?i)token|secret|passw|key|cred|auth")
 AUTOPUBLISH_CHOICES = {"6h": "6h", "12h": "12h", "24h": "24h"}
 INTERVAL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|d|day)?\s*$", re.I)
+
+
+HOST_EDIT_KEYS = ("route", "slots", "max_model_gb", "mode", "user_yield")
+YIELD_EDIT_KEYS = ("enabled", "minutes", "idle_s", "inflight_abort_s")
+HOST_SHOW_KEYS = ("name", "url", "mode", "role", "route", "secondary", "slots", "max_model_gb", "max_model_hard", "gpu_index", "ctx_fit", "user_yield")
+ADMISSION_ENV = re.compile(r"^(JEV_QUEUE|JEV_BUSY|JEV_PROXY|FLEET_(MAX|MIN|FAIL|ADMISSION|YIELD|REQUEST|QUEUE|SLOT)|USER_YIELD|GPU_)")
+OLLAMA_UPGRADE_CMD = "sudo /usr/local/sbin/ollama-update && sudo systemctl restart ollama   # only when the host is idle"
 
 
 def _p(env: str, default: str) -> str:
@@ -255,6 +270,142 @@ def site_settings_known(commands: list) -> dict:
     return best or {"values": None, "at": None, "cmd": None}
 
 
+# ---------------------------------------------------------------- fleet_hosts.json (per-host keys)
+def fleet_hosts_path() -> str:
+    return _p("FLEET_HOSTS_FILE", os.path.join(REPO_DIR, "fleet_hosts.json"))
+
+
+def _hosts_list(raw):
+    return raw.get("hosts", []) if isinstance(raw, dict) else raw
+
+
+def read_fleet_hosts(path=None) -> list:
+    """Per host only the keys the Settings tab shows (never a token, ssh target or other secret)."""
+    raw = json.load(open(path or fleet_hosts_path(), encoding="utf-8"))
+    out = []
+    for h in _hosts_list(raw) or []:
+        if isinstance(h, dict):
+            out.append({k: h[k] for k in HOST_SHOW_KEYS if k in h})
+    return out
+
+
+def validate_host_set(vals) -> dict:
+    if not isinstance(vals, dict) or not vals:
+        raise ValueError("set needs {key: value} with keys from " + ", ".join(HOST_EDIT_KEYS))
+    out = {}
+    for k, v in vals.items():
+        if k not in HOST_EDIT_KEYS:
+            raise ValueError(f"{k} cannot be changed here (allowed: {', '.join(HOST_EDIT_KEYS)})")
+        if k == "route":
+            if not isinstance(v, bool):
+                raise ValueError("route must be true or false")
+        elif k == "slots":
+            if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 32:
+                raise ValueError("slots must be an integer 1..32")
+        elif k == "max_model_gb":
+            if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 200):
+                raise ValueError("max_model_gb must be a number of GB (0..200] or null")
+        elif k == "mode":
+            if v not in ("pull", "push"):
+                raise ValueError("mode must be pull or push")
+        elif k == "user_yield":
+            if not isinstance(v, dict) or any(x not in YIELD_EDIT_KEYS for x in v):
+                raise ValueError("user_yield accepts " + ", ".join(YIELD_EDIT_KEYS))
+            if "enabled" in v and not isinstance(v["enabled"], bool):
+                raise ValueError("user_yield.enabled must be true or false")
+            for x, lo, hi in (("minutes", 1, 240), ("idle_s", 10, 3600)):
+                if x in v and (isinstance(v[x], bool) or not isinstance(v[x], (int, float)) or not lo <= v[x] <= hi):
+                    raise ValueError(f"user_yield.{x} must be {lo}..{hi}")
+            if "inflight_abort_s" in v and v["inflight_abort_s"] is not None and (
+                    isinstance(v["inflight_abort_s"], bool) or not isinstance(v["inflight_abort_s"], (int, float)) or not 0 <= v["inflight_abort_s"] <= 600):
+                raise ValueError("user_yield.inflight_abort_s must be null or 0..600")
+        out[k] = v
+    return out
+
+
+def set_fleet_host(name, vals, path=None) -> tuple[bool, dict]:
+    """Change validated keys of one host entry; every other key (tokens included) is kept. Atomic + locked."""
+    import fcntl
+    vals = validate_host_set(vals)
+    path = path or fleet_hosts_path()
+    with open(path + ".lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        raw = json.load(open(path, encoding="utf-8"))
+        h = next((x for x in _hosts_list(raw) or [] if isinstance(x, dict) and x.get("name") == name), None)
+        if h is None:
+            raise ValueError(f"unknown host {name!r}")
+        old = {k: h.get(k) for k in vals}
+        for k, v in vals.items():
+            if k == "user_yield":
+                uy = dict(h.get("user_yield") or {})
+                uy.update(v)
+                h["user_yield"] = uy
+            elif v is None:
+                h.pop(k, None)
+            else:
+                h[k] = v
+        new = {k: h.get(k) for k in vals}
+        changed = old != new
+        if changed:
+            hmod.atomic_write_text(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
+    restart = sorted(k for k in vals if k in ("mode", "user_yield"))
+    return changed, {"old": old, "new": new, "needs_restart": restart}
+
+
+# ---------------------------------------------------------------- store health / ollama client / git
+def store_health(stores_raw: str | None = None, local_ips=None) -> list:
+    import socket
+    raw = stores_raw if stores_raw is not None else __import__("fleet_modelctl").fleet_env_value("FLEET_MODEL_STORES")
+    try:
+        ips = set(local_ips) if local_ips is not None else set(subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split())
+    except Exception:  # noqa: BLE001
+        ips = set()
+    ips |= {"127.0.0.1", socket.gethostname()}
+    out = []
+    for item in [x for x in (raw or "").split(";") if x.strip()]:
+        host, _, path = item.partition("=")
+        host, path = host.strip(), path.strip()
+        row = {"host": host, "store": path, "local": host in ips, "used_pct": None, "free_gb": None, "writable": None, "flags": []}
+        if row["local"]:
+            try:
+                st = os.statvfs(path)
+                total = st.f_blocks * st.f_frsize
+                row["free_gb"] = round(st.f_bavail * st.f_frsize / 1e9, 1)
+                row["used_pct"] = round(100.0 * (1 - st.f_bavail / st.f_blocks), 1) if st.f_blocks else None
+                row["writable"] = os.access(os.path.join(path, "blobs"), os.W_OK) and not (st.f_flag & os.ST_RDONLY)
+                if total and row["used_pct"] is not None and row["used_pct"] > 95:
+                    row["flags"].append(f"{row['used_pct']}% full")
+                if not row["writable"]:
+                    row["flags"].append("read-only")
+            except OSError as e:
+                row["flags"].append(f"unreadable: {e.strerror}")
+        else:
+            row["flags"].append("remote: checked by fleet-sync each run (see ~/.hermes/fleet-sync.log)")
+        out.append(row)
+    return out
+
+
+def ollama_client_version() -> str | None:
+    """Installed ollama binary on this host (client-only call: no daemon is contacted)."""
+    try:
+        p = subprocess.run(["ollama", "-v"], capture_output=True, text=True, timeout=10,
+                           env=dict(os.environ, OLLAMA_HOST="127.0.0.1:9"))
+    except Exception:  # noqa: BLE001
+        return None
+    m = re.search(r"client version is\s+(\S+)", p.stdout + p.stderr) or re.search(r"ollama version is\s+(\S+)", p.stdout + p.stderr)
+    return m.group(1) if m else None
+
+
+def git_behind(commit: str | None, latest: str | None, repo=None) -> int | None:
+    if not commit or not latest or not re.fullmatch(r"[0-9a-f]{7,40}", str(commit)) or not re.fullmatch(r"[0-9a-f]{7,40}", str(latest)):
+        return None
+    try:
+        p = subprocess.run(["git", "-C", repo or REPO_DIR, "rev-list", "--count", f"{commit}..{latest}"], capture_output=True, text=True, timeout=10)
+        return int(p.stdout.strip()) if p.returncode == 0 else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 # ---------------------------------------------------------------- routes
 def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None, refuse=None, who=None, mk_client=None,
              site_node_fn=None):
@@ -299,6 +450,12 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
         if mk_client and cols:
             async with mk_client() as client:
                 out = list(await asyncio.gather(*(one(c, client) for c in cols)))
+        client_v = await asyncio.to_thread(ollama_client_version)
+        for row, c in zip(out, cols):
+            row["self"] = bool(c.get("is_self")) or c.get("base", "").startswith(("http://127.0.0.1", "http://localhost"))
+            row["client"] = client_v if row["self"] else None
+            row["restart_pending"] = bool(row["self"] and client_v and row["version"] and client_v != row["version"])
+            row["upgrade"] = OLLAMA_UPGRADE_CMD if row["self"] else "run on that host: " + OLLAMA_UPGRADE_CMD
         gpu = state.get("gpu")
         for mem in (((getattr(gpu, "state", None) or {}).get(site_node()) or {}).get("members") or []):
             if isinstance(mem, dict) and isinstance(mem.get("name"), str) and not str(mem.get("node_id") or "").startswith("gizmo:"):
@@ -321,12 +478,40 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
                 "writable": writable, "needs_restart": needs_restart, "needs_sudo": needs_sudo, "warnings": warnings or [],
                 "schema": schema}
 
+    async def fleet_versions():
+        rows = []
+        try:
+            import dashboard_api as da
+        except Exception:  # noqa: BLE001
+            return [{"host": "?", "error": "dashboard_api not importable"}]
+        m = await matrix_fn() if matrix_fn else {"_cols": []}
+        seen = set()
+        for c in m.get("_cols") or []:
+            if c.get("kind") not in ("ollama", "push", "llama_server"):
+                continue
+            mach = c.get("machine") or c["id"]
+            if mach in seen:
+                continue
+            seen.add(mach)
+            try:
+                rel = da.home_release({"name": c["id"], "machine": mach, "is_self": c.get("base", "").startswith("http://127.0.0.1")}, fst())
+            except Exception as e:  # noqa: BLE001
+                rel = {"error": type(e).__name__}
+            r = {"host": c["id"], "machine": mach, **{k: rel.get(k) for k in ("role", "channel", "installed", "commit", "latest", "latest_commit", "last_check")}}
+            r["behind"] = await asyncio.to_thread(git_behind, rel.get("commit"), rel.get("latest_commit"))
+            if rel.get("channel") and not rel.get("last_check"):
+                r["note"] = ("no auto-update installed: run fleet/autoupdate/install-vulcan.sh with sudo" if mach == "vulcan"
+                             else "no update check seen since the hub started")
+            rows.append(r)
+        return rows
+
     async def read_all():
         out = []
         hm = host_models_path()
         try:
             raw = hmod._read_raw(hm)
-            hv = {"machines": {k: {"enable": v.get("enable", ["*"]), "disable": v.get("disable", []), "pin": v.get("pin") or {}}
+            hv = {"machines": {k: {"enable": v.get("enable", ["*"]), "disable": v.get("disable", []), "pin": v.get("pin") or {},
+                                   "warm": v.get("warm") or []}
                                for k, v in raw["machines"].items() if isinstance(v, dict)}, "hosts": raw["hosts"]}
             herr = None
         except Exception as e:  # noqa: BLE001
@@ -383,6 +568,36 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
                           "keys": list(fr.SETTING_KEYS), "hub": cmds is not None},
                          writable=cmds is not None, warnings=[] if cmds is not None else ["this front is not the fleet hub"],
                          schema={"write": {"values": {k: "..." for k in fr.SETTING_KEYS}}}))
+        try:
+            fh = read_fleet_hosts()
+            fherr = []
+        except Exception as e:  # noqa: BLE001
+            fh, fherr = None, [f"unreadable: {type(e).__name__}"]
+        out.append(entry("fleet_hosts", "Hosts (fleet_hosts.json)", "Hosts", fleet_hosts_path(),
+                         "Per host: route (take traffic), slots, max_model_gb (placement limit), mode, user_yield. Tokens and ssh "
+                         "targets are kept and never shown. route / slots / max_model_gb apply on the next poll; mode and user_yield need a front restart.",
+                         fh, writable=True, warnings=fherr, needs_restart=False,
+                         schema={"write": {"name": "host", "set": {k: "..." for k in HOST_EDIT_KEYS}}, "user_yield": list(YIELD_EDIT_KEYS)}))
+        fe_all = front_env()
+        adm = {k: {"value": v, "source": fe_all["source"].get(k)} for k, v in fe_all["env"].items() if ADMISSION_ENV.match(k)}
+        for k in sorted(os.environ):
+            if ADMISSION_ENV.match(k) and k not in adm and not SECRET_KEY_RE.search(k):
+                adm[k] = {"value": os.environ[k], "source": "process environment"}
+        out.append(entry("admission_knobs", "Admission, queue and yield knobs", "Front", "systemd Environment= / process environment",
+                         "Read-only: queue wait, busy retry, proxy timeouts, ctx caps, fail cooldown. Defaults apply where a knob is not set.",
+                         adm, needs_restart=True, needs_sudo="sudo systemctl edit ollama-openjev-front && sudo systemctl restart ollama-openjev-front"))
+        sh = await asyncio.to_thread(store_health)
+        out.append(entry("store_health", "Model store health", "Hosts", "fleet/fleet.env FLEET_MODEL_STORES",
+                         "Each home model store: writable and % used. fleet-sync skips pulls onto a read-only store and flags one above 95%.",
+                         sh, warnings=[f"{r['host']}: {', '.join(x for x in r['flags'] if not x.startswith('remote'))}" for r in sh
+                                       if any(not x.startswith("remote") for x in r["flags"])]))
+        out.append(entry("fleet_versions", "Fleet code version per host", "Hosts", "signed release channels (fleet_update.py) + this checkout",
+                         "What each home host runs vs the latest published release of its channel, and its last update check.",
+                         await fleet_versions()))
+        upd = __import__("fleet_modelctl").fleet_env_value("JEV_UPDATE_OLLAMA") or "0"
+        out.append(entry("ollama_auto_upgrade", "Ollama binary upgrades by fleet-sync", "Hosts", "fleet/fleet.env JEV_UPDATE_OLLAMA",
+                         "0 = fleet-sync never upgrades Ollama; upgrades are done by hand when the host is idle (command on the Ollama version item).",
+                         upd, warnings=["fleet-sync upgrades Ollama silently (JEV_UPDATE_OLLAMA=1)"] if upd == "1" else []))
         out.append(entry("strata", "Strata", "Engines", "env STRATA_* / strata_upstream.txt", "Read-only for now.", strata_info()))
         fe = front_env()
         out.append(entry("front_tunables", "Front tunables (systemd)", "Front", ", ".join(fe["files"]) or front_unit_dir(),
@@ -415,10 +630,16 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
         try:
             if sid == "host_models":
                 machine = body.get("machine")
-                changed, detail = hmod.set_machine(machine, body.get("enable"), body.get("disable"), body.get("pin"), path=host_models_path())
+                changed, detail = hmod.set_machine(machine, body.get("enable"), body.get("disable"), body.get("pin"), path=host_models_path(),
+                                                   warm=body.get("warm"))
                 if changed:
                     audit(request, sid, f"machine {machine}: {json.dumps(detail['old'])} -> {json.dumps(detail['new'])}")
                 return {"ok": True, "changed": changed, "value": detail["new"]}
+            if sid == "fleet_hosts":
+                changed, detail = set_fleet_host(body.get("name"), body.get("set"))
+                if changed:
+                    audit(request, sid, f"host {body.get('name')}: {json.dumps(detail['old'])} -> {json.dumps(detail['new'])}")
+                return {"ok": True, "changed": changed, **detail}
             if sid == "models_txt":
                 res = edit_models_txt(body.get("add"), body.get("remove"))
                 if res["added"] or res["removed"]:
@@ -456,4 +677,5 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
                 return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=code)
             raise
         return JSONResponse({"ok": False, "error": f"{sid} cannot be changed here"}, status_code=404 if sid not in
-                            {"model_sync_schedule", "hermes_fleet_sync_timer", "version_checks", "ollama_versions", "strata", "front_tunables"} else 405)
+                            {"model_sync_schedule", "hermes_fleet_sync_timer", "version_checks", "ollama_versions", "strata", "front_tunables",
+                             "admission_knobs", "store_health", "fleet_versions", "ollama_auto_upgrade"} else 405)

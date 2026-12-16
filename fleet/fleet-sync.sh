@@ -2,7 +2,7 @@
 # fleet-sync.sh — converge the Ollama twins to one standard, from any one host.
 #   * OpenJev-on-Ollama deployed identically (repo, venv, systemd user unit, linger)
 #   * canonical model set pulled on every host
-#   * Ollama binary upgraded to the latest release (when JEV_UPDATE_OLLAMA=1)
+#   * Ollama binary upgraded to the latest release only when JEV_UPDATE_OLLAMA=1 (default 0: no silent upgrades)
 # Safe to run repeatedly; every step is idempotent. This is what the cron job calls.
 #
 #   bash fleet-sync.sh            # sync the fleet
@@ -20,7 +20,7 @@ export FLEET_MODEL_HUB FLEET_MODEL_STORES FLEET_HOST_MACHINES FLEET_HOST_VRAM_GB
 FLEET_HOSTS="${FLEET_HOSTS:-}"
 FLEET_USER="${FLEET_USER:-$USER}"
 SSH_KEY="${FLEET_SSH_KEY:-$HOME/.ssh/id_fleet}"
-UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-1}"
+UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-0}"
 MODELS_FILE="$HERE/models.txt"
 FAIL_MEMO="${FLEET_PULL_MEMO:-$HOME/.hermes/fleet-sync-failed.tsv}"
 MEMO_TTL="${FLEET_PULL_MEMO_TTL:-21600}"   # 6h: a dead tag must not be retried every cycle
@@ -191,6 +191,22 @@ converge_models() {
     DAEMON_DOWN="$DAEMON_DOWN $h"
     return 0
   fi
+  # Store health: a read-only model store gets no pulls this run; a >95% full one is flagged (nothing deleted).
+  local store; store="$(printf '%s' "${FLEET_MODEL_STORES:-}" | tr ';' '\n' | awk -F= -v h="$h" '$1==h {sub(/^[^=]*=/, ""); print; exit}')"
+  if [ -n "$store" ]; then
+    local sh_out pct
+    sh_out="$(_sh "df -P '$store' 2>/dev/null | awk 'NR==2 {print \$5}'; test -w '$store/blobs' && echo rw || echo ro" 2>/dev/null)"
+    pct="$(printf '%s\n' "$sh_out" | head -1 | tr -dc '0-9')"
+    if printf '%s\n' "$sh_out" | grep -qx ro; then
+      log "[$h] WARN: model store $store is read-only — skipping model pulls for this host"
+      return 0
+    fi
+    if [ -n "$pct" ] && [ "$pct" -gt 95 ]; then
+      log "[$h] WARN: model store $store is ${pct}% full — pulls may fail; free space or disable models for this machine"
+    elif [ -n "$pct" ]; then
+      log "[$h] model store $store: ${pct}% used, writable"
+    fi
+  fi
   # Only the models host-models.json enables for THIS machine are synced. Disabling never deletes anything on disk.
   # If the helper is missing or fails, fall back to the whole catalogue (today's behaviour).
   local want_file; want_file="$(mktemp)"
@@ -268,7 +284,10 @@ converge_models() {
 
 update_ollama() {
   local h="$1" rem
-  [ "$UPDATE_OLLAMA" = "1" ] || return 0
+  if [ "$UPDATE_OLLAMA" != "1" ]; then
+    log "[$h] ollama-update skipped: JEV_UPDATE_OLLAMA=$UPDATE_OLLAMA (upgrades are done from the dashboard Settings tab when the host is idle)"
+    return 0
+  fi
   # The binary download is ~1.4 GB: never start it when the run budget is spent,
   # or the harness kills the script and reports a failure.
   rem=$(( RUN_BUDGET - ( $(date +%s) - RUN_START ) ))

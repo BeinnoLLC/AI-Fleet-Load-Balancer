@@ -7,6 +7,7 @@ model syncing (fleet/fleet-sync.sh, fleet/model_hub.py) and a CLI:
   python3 host_models.py list  <machine> [--catalogue FILE]   models.txt entries enabled on the machine
   python3 host_models.py check <machine> <model>              exit 0 = enabled, 1 = disabled
   python3 host_models.py pinned <machine>                     models pinned on the machine (sync must not update them)
+  python3 host_models.py warm <machine>                       models fleet/warm-models.sh preloads on the machine
 
 Rules
   * a model is enabled on a machine when it matches any "enable" glob and no "disable" glob
@@ -16,6 +17,8 @@ Rules
   * disabling only stops routing and syncing: nothing is ever deleted from a disk
 Pins: machines.<name>.pin = {"model:tag": "sha256:<digest>"} freezes that model at that digest on the machine: sync
 (model_hub.py, fleet-sync.sh) never updates or re-pulls it there, and the dashboard refuses Update until it is unpinned.
+Warm: machines.<name>.warm = ["gemma3:12b", ...] is what fleet/warm-models.sh keeps loaded there (it falls back to
+its command-line arguments when the machine has no list).
 Writes (dashboard policy / settings) go through set_enabled / set_pin / set_machine: one lock, temp file + rename, the
 "_doc" and every other key kept; nothing here ever touches a model store.
 Names are compared case-insensitively after the fleet's usual normalisation: a missing tag becomes
@@ -105,7 +108,8 @@ class HostModels:
                         raise ValueError(f"machine {name!r}: pin must be an object")
                     parsed[str(name).lower()] = {"enable": _globs(rule.get("enable", ["*"])),
                                                  "disable": _globs(rule.get("disable", [])),
-                                                 "pin": {norm(k): str(v).lower() for k, v in pins.items()}}
+                                                 "pin": {norm(k): str(v).lower() for k, v in pins.items()},
+                                                 "warm": [str(x) for x in (rule.get("warm") or []) if isinstance(x, str) and x.strip()]}
                 self._machines = parsed
                 self._hosts = {str(k).lower(): str(v).lower() for k, v in hosts.items()}
                 self._warned = None
@@ -138,6 +142,10 @@ class HostModels:
         """{normalised model: digest} pinned on the machine (or the machine behind a host name)."""
         machines, _ = self.load()
         return dict((machines.get(self.machine_of(machine)) or {}).get("pin") or {})
+
+    def warm(self, machine) -> list:
+        machines, _ = self.load()
+        return list((machines.get(self.machine_of(machine)) or {}).get("warm") or [])
 
     def policy(self, machine, model) -> dict:
         """Why a model is (not) enabled on a machine: {enabled, state, rule, pin}.
@@ -343,8 +351,8 @@ def validate_globs(v, field) -> list:
     return out
 
 
-def set_machine(machine, enable=None, disable=None, pin=None, path=None) -> tuple[bool, dict]:
-    """Settings page: replace a machine's enable / disable lists and/or pins (validated)."""
+def set_machine(machine, enable=None, disable=None, pin=None, path=None, warm=None) -> tuple[bool, dict]:
+    """Settings page: replace a machine's enable / disable lists, pins and/or warm list (validated)."""
     en = validate_globs(enable, "enable") if enable is not None else None
     dis = validate_globs(disable, "disable") if disable is not None else None
     pins = None
@@ -357,10 +365,15 @@ def set_machine(machine, enable=None, disable=None, pin=None, path=None) -> tupl
             if _GLOB.search(n) or not DIGEST_RE.match(str(v).lower()):
                 raise ValueError(f"bad pin {k!r}: {v!r}")
             pins[n] = str(v).lower()
+    wl = None
+    if warm is not None:
+        wl = validate_globs(warm, "warm")
+        if any(_GLOB.search(x) for x in wl):
+            raise ValueError("warm: concrete model refs only (no globs)")
 
     def f(data):
         r = _machine_rule(data, machine)
-        old = {"enable": list(r["enable"]), "disable": list(r["disable"]), "pin": dict(r.get("pin") or {})}
+        old = {"enable": list(r["enable"]), "disable": list(r["disable"]), "pin": dict(r.get("pin") or {}), "warm": list(r.get("warm") or [])}
         if en is not None:
             r["enable"] = en
         if dis is not None:
@@ -370,7 +383,13 @@ def set_machine(machine, enable=None, disable=None, pin=None, path=None) -> tupl
                 r["pin"] = pins
             else:
                 r.pop("pin", None)
-        return {"old": old, "new": {"enable": r["enable"], "disable": r["disable"], "pin": dict(r.get("pin") or {})}}
+        if wl is not None:
+            if wl:
+                r["warm"] = wl
+            else:
+                r.pop("warm", None)
+        return {"old": old, "new": {"enable": r["enable"], "disable": r["disable"], "pin": dict(r.get("pin") or {}),
+                                    "warm": list(r.get("warm") or [])}}
     return _modify(f, path)
 
 
@@ -419,7 +438,16 @@ def main(argv=None) -> int:
     ck.add_argument("model")
     pn = sub.add_parser("pinned")
     pn.add_argument("machine")
+    wm = sub.add_parser("warm")
+    wm.add_argument("machine")
     a = ap.parse_args(argv)
+    if a.cmd == "warm":
+        try:
+            for m in _default.warm(a.machine):
+                print(m)
+        except Exception:                          # noqa: BLE001 - warm-models.sh falls back to its arguments
+            pass
+        return 0
     if a.cmd == "pinned":
         for m, d in sorted(pins_for(a.machine).items()):
             print(f"{m}\t{d}")

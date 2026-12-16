@@ -253,6 +253,19 @@ def pending_site_list(commands: list) -> bool:
                and c.get("status") in ("queued", "delivered") for c in commands or [])
 
 
+_PC_VRAM_SEEN: dict = {}           # last VRAM (MB) each cafe PC reported in this process: an offline PC keeps its group
+PC_NAME_GROUP = re.compile(r"^medianet(\d+)$", re.I)
+
+
+def name_group(name: str) -> str | None:
+    """Fallback group by the cafe's naming: medianet1-5 -> 1660, medianet6-11 -> 3070."""
+    m = PC_NAME_GROUP.match(str(name or ""))
+    if not m:
+        return None
+    n = int(m.group(1))
+    return "1660" if 1 <= n <= 5 else "3070" if 6 <= n <= 11 else None
+
+
 def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     """Column for one cafe PC (a state-frame node of the site controller), or None for a row that is not an
     enrolled PC (a Gizmo-only entry). Its folder: profiles/pc-<name> when the site inventory has it, else the GPU
@@ -273,9 +286,18 @@ def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     vram = round(float(vg) * 1024) if isinstance(vg, (int, float)) and not isinstance(vg, bool) and vg > 0 else None
     mp = mem.get("models_path") if isinstance(mem.get("models_path"), str) else None
     folder = fpp.folder_of(mp)
-    group = fsp.group_for_vram(vram) or (folder if folder in KNOWN_GROUPS or folder in profs and not fsp.is_pc_profile(folder) else None)
     if exists and (profs.get(own_prof) or {}).get("vram_mb"):
         vram = vram or profs[own_prof]["vram_mb"]
+    group_src = "vram" if vram else None
+    if vram:
+        _PC_VRAM_SEEN[name] = vram
+    elif _PC_VRAM_SEEN.get(name):
+        vram, group_src = _PC_VRAM_SEEN[name], "last seen VRAM"
+    group = fsp.group_for_vram(vram)
+    if not group and (folder in KNOWN_GROUPS or folder in profs and not fsp.is_pc_profile(folder)):
+        group, group_src = folder, "folder"
+    if not group and name_group(name):
+        group, group_src = name_group(name), "last seen (by name)"
     profile = own_prof if own else group
     limit, why = vf.max_model_bytes(vram, pc=True) if vram else (None, "VRAM unknown")
     inflight = mem.get("inflight") if isinstance(mem.get("inflight"), int) else 0
@@ -299,7 +321,7 @@ def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     return {"id": f"pc-{name}", "label": name, "kind": "cafe_pc", "pc": name, "node": node,
             "online": bool(mem.get("online")), "busy": bool(busy_reason) and bool(mem.get("online")), "busy_reason": busy_reason,
             "vram_mb": vram, "limit_bytes": limit, "limit_reason": why, "gpu": mem.get("gpu"),
-            "models_path": mp, "folder": folder or None, "group": group, "own": own, "retiring": retiring, "profile": profile,
+            "models_path": mp, "folder": folder or None, "group": group, "group_source": group_src, "own": own, "retiring": retiring, "profile": profile,
             "follows": None if own is None else ("own" if own else "returning" if retiring else "group"),
             "applies_at_restart": pending, "restart": rs, "site_supports": supported,
             "manageable": bool(valid and supported and own),

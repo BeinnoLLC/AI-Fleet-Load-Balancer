@@ -300,9 +300,10 @@ def test_load_hub_view_without_config_is_empty(tmp_path):
     assert hc.load_hub_view(str(tmp_path / "nope.yaml")) == {}
 
 
-def test_front_mounts_the_routes_and_dashboard_has_the_section():
+def test_front_mounts_the_routes_and_dashboard_dropped_the_dead_panel():
     import ollama_front
     from dashboard_page import DASHBOARD_HTML
     paths = {getattr(r, "path", None) for r in ollama_front._build_app().routes}
     assert {"/gpu/hub/models", "/gpu/hub/install"} <= paths
-    assert 'id="hubmodels"' in DASHBOARD_HTML and "/gpu/hub/install" in DASHBOARD_HTML
+    # the panel ("No hub.yaml configured", admin token in a prompt) was removed; placement + Settings replace it
+    assert 'id="hubmodels"' not in DASHBOARD_HTML and "window.prompt('Admin token" not in DASHBOARD_HTML
