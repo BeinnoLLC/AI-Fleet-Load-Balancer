@@ -285,6 +285,8 @@ def _site_cmd(st, a) -> int:
         args = {"service": toks[0] if toks else ""}
     elif op == "nfs_mount":
         args = dict(t.split("=", 1) for t in toks)
+    elif op == "profile_model":   # profile-model action=add profile=3070 model=qwen3:4b [force=true]
+        args = {k: _parse_scalar(v) if k == "force" else v for k, v in (t.split("=", 1) for t in toks)}
     elif toks:
         raise SystemExit(f"{op} takes no arguments")
     try:

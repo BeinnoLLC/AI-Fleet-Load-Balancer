@@ -4163,6 +4163,12 @@ def _build_app() -> FastAPI:
     except Exception as e:  # optional; never stop the front
         print(f"fleet_hubcontrol: NOT mounted: {e}", flush=True)
 
+    try:  # model placement matrix + install / remove (LAN-only POSTs; see fleet_modelctl.py)
+        import fleet_modelctl
+        fleet_modelctl.register(app, state, UPSTREAM, events)
+    except Exception as e:  # optional; never stop the front
+        print(f"fleet_modelctl: NOT mounted: {e}", flush=True)
+
     # Fleet control channel (join / heartbeat / signed releases / admin): only when FLEET_ROLE=hub|site-hub.
     # Must be registered before the catch-all proxy route below.
     try:

@@ -1074,6 +1074,19 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <div class="muted" style="font-size:.74rem;margin:.6rem 0" id="hubnote">Open to load.</div>
     <div class="tbl-wrap"><table id="hubt"><thead><tr><th>Model</th><th class="r">Size</th><th>Host</th><th>Installed</th><th>Fit</th><th></th></tr></thead><tbody></tbody></table></div>
   </details>
+  <details class="card" style="margin-top:.9rem" id="placement">
+    <summary>Model placement: install / remove per host and cafe group</summary>
+    <div class="toolbar" style="margin-top:.6rem">
+      <input class="in" id="psearch" placeholder="Search model…" style="flex:1;min-width:160px;max-width:300px">
+      <label class="chipbtn"><input type="checkbox" id="pinst" style="margin:0"> installed somewhere</label>
+      <label class="chipbtn"><input type="checkbox" id="punsloth" style="margin:0"> Unsloth only</label>
+      <button class="chipbtn" id="prefresh">Refresh</button>
+      <span class="muted tnum" style="font-size:.74rem" id="pnote">Open to load.</span>
+    </div>
+    <div class="muted" style="font-size:.74rem;margin:.3rem 0" id="pmanage"></div>
+    <div class="tbl-wrap"><table id="pt"><thead></thead><tbody></tbody></table></div>
+    <div id="pjobs" style="margin-top:.6rem;font-size:.74rem"></div>
+  </details>
   <details class="cat card" style="margin-top:.9rem" id="catalog">
     <summary>Model catalog</summary>
     <div class="toolbar" style="margin-top:.8rem">
@@ -1727,6 +1740,59 @@ $('#hubt').addEventListener('click',async ev=>{
     setText($('#hubnote'),r.status===202?(j.queued?'Queued: ':'Already queued: ')+b.dataset.model+' on '+b.dataset.host+'. The hub runner will pick it up.':'Not queued: '+(j.error||'HTTP '+r.status))}
   catch(e){setText($('#hubnote'),'Not queued: '+e.message)}
   b.disabled=false;
+});
+
+/* ---------- model placement: model x host matrix, install / remove (LAN only; the public domain is view-only) ---------- */
+let PM=null,PMT=null;
+const PUBLIC_VIEW=/(^|\.)beinno\.com$/i.test(location.hostname);
+async function loadPlacement(){
+  try{const r=await fetch('/gpu/models/matrix',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);PM=await r.json()}catch(e){setText($('#pnote'),'Matrix unavailable: '+e.message);return}
+  renderPlacement();
+  clearTimeout(PMT);if($('#placement').open&&(PM.jobs||[]).some(j=>j.state==='running'||PM.site&&PM.site.pending_list))PMT=setTimeout(loadPlacement,4000);
+}
+function pmCanManage(){return PM&&PM.can_manage&&!PUBLIC_VIEW}
+function pmCell(r,c){
+  const x=r.cells[c.id]||{},fit=x.fits===true?'<span class="pill p-ok" title="'+esc(x.fit_reason)+'">fits</span>':x.fits===false?'<span class="pill p-bad" title="'+esc(x.fit_reason)+'">too big</span>':'<span class="pill p-dim" title="'+esc(x.fit_reason||'')+'">fit ?</span>';
+  const inst=x.installed?'<span class="pill p-info">installed</span>':'<span class="muted">—</span>';
+  let btn='';
+  if(c.manageable){const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"';
+    btn=x.installed?`<button class="chipbtn pm-act" data-act="remove" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}"${dis}>Remove</button>`
+                   :`<button class="chipbtn pm-act" data-act="install" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}" data-fits="${x.fits===false?'0':'1'}"${dis}>Install</button>`}
+  return `<td data-label="${esc(c.label)}"><div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center">${inst}${fit}${btn}</div></td>`;
+}
+function renderPlacement(){
+  const m=PM;if(!m)return;
+  const cols=m.columns||[],q=($('#psearch').value||'').toLowerCase(),oi=$('#pinst').checked,ou=$('#punsloth').checked;
+  const rows=(m.rows||[]).filter(r=>(!q||r.model.toLowerCase().includes(q))&&(!oi||Object.values(r.cells).some(c=>c.installed))&&(!ou||r.unsloth));
+  setHTML($('#pt thead'),'<tr><th>Model</th><th class="r">Size</th><th>Quant</th>'+cols.map(c=>`<th title="${esc([c.kind,c.pcs,c.vram_mb?Math.round(c.vram_mb/1024)+' GB VRAM':'VRAM unknown',c.limit_reason,c.note].filter(Boolean).join(' · '))}">${esc(c.label)}${c.kind==='llama_server'?'<span class="sub">read-only</span>':c.kind==='cafe'?'<span class="sub">cafe</span>':''}${c.online?'':'<span class="sub">offline</span>'}</th>`).join('')+'</tr>');
+  setHTML($('#pt tbody'),rows.map(r=>`<tr><td data-label="Model">${modelBadge(r.model)}${r.unsloth?' <span class="pill p-vio">Unsloth</span>':''}${r.in_main_store?' <span class="pill p-dim" title="in the cafe NAS main store">NAS</span>':''}</td><td class="r num" data-label="Size">${r.size_gb==null?'—':r.size_gb+' GB'}</td><td data-label="Quant">${esc(r.quant||'—')}</td>${cols.map(c=>pmCell(r,c)).join('')}</tr>`).join('')||`<tr><td colspan="${3+cols.length}" class="empty">No models match.</td></tr>`);
+  const s=m.site||{};
+  setText($('#pnote'),`${rows.length} model(s) · cafe inventory ${s.inventory_at?new Date(s.inventory_at*1000).toLocaleTimeString():'not received yet'}${s.pending_list?' (refresh requested)':''}${s.free_gb!=null?' · NAS free '+s.free_gb+' GB':''}`);
+  setText($('#pmanage'),pmCanManage()?'Install pulls on that host (cafe groups: pulled into the NAS main store if missing, then linked into the profile; the PCs see it within seconds). Fit = size × 1.2 + 1.5 GB against that GPU.':'View-only: '+(PUBLIC_VIEW?'model changes are not available on the public dashboard.':(m.manage_note||'not allowed from here')));
+  setHTML($('#pjobs'),(m.jobs||[]).slice().reverse().map(j=>{const pct=j.total?Math.round(100*(j.completed||0)/j.total)+'%':'';const cls=j.state==='done'?'p-ok':j.state==='failed'?'p-bad':'p-warn';
+    return `<div style="margin:.2rem 0"><span class="pill ${cls}">${esc(j.state)}</span> ${esc(j.action)} ${esc(j.model)} on ${esc(j.target)} <span class="muted">${esc(j.status||'')} ${pct}${j.error?' · '+esc(j.error):''}</span></div>`}).join(''));
+}
+async function pmPost(url,body){const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return [r,await r.json().catch(()=>({}))]}
+$('#placement').addEventListener('toggle',()=>{if($('#placement').open)loadPlacement()});
+$('#prefresh').onclick=loadPlacement;['#psearch','#pinst','#punsloth'].forEach(s=>$(s).addEventListener('input',renderPlacement));
+$('#pt').addEventListener('click',async ev=>{
+  const b=ev.target.closest('.pm-act');if(!b||b.disabled||!pmCanManage())return;
+  const d=b.dataset,key=d.kind==='cafe'?'group':'host',body={[key]:d.col,model:d.model};
+  if(d.act==='install'){
+    if(d.fits==='0'&&!window.confirm(`${d.model} does not fit ${d.col} by the VRAM rule. Install anyway?`))return;
+    if(d.fits==='0')body.force=true;
+    b.disabled=true;const [r,j]=await pmPost('/gpu/models/install',body);
+    setText($('#pnote'),r.ok?(j.already?j.note:`Install of ${d.model} on ${d.col} started.`):'Not started: '+(j.error||'HTTP '+r.status));
+  }else{
+    if(!window.confirm(`Remove ${d.model} from ${d.col}?\n\nThis deletes the model from that ${d.kind==='cafe'?'cafe profile store (the PCs lose it within seconds)':'host'} and cannot be undone.`))return;
+    body.confirm=true;b.disabled=true;let [r,j]=await pmPost('/gpu/models/remove',body);
+    if(r.status===409&&j.can_override){
+      const msg=`${d.model} is named in ${j.hermes_ref_count||(j.hermes_refs||[]).length} Hermes config file(s), e.g.\n${(j.hermes_refs||[]).slice(0,5).join('\n')}\n\nStill installed on: ${(j.still_installed_on||[]).join(', ')||'nothing else'}.\n\nRemove anyway?`;
+      if(window.confirm(msg)){body.override=true;[r,j]=await pmPost('/gpu/models/remove',body)}else{b.disabled=false;return}
+    }
+    setText($('#pnote'),r.ok?`Remove of ${d.model} on ${d.col} started.`:'Not removed: '+(j.error||'HTTP '+r.status));
+  }
+  loadPlacement();
 });
 
 /* ---------- nodes: servers -> workers ---------- */
