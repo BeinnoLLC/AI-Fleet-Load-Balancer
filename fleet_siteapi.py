@@ -11,6 +11,7 @@ import hmac
 import ipaddress
 import json
 import os
+import re
 import socket
 import threading
 import time
@@ -53,7 +54,8 @@ def _tcp(ip, port, t=0.6):
         return False
 
 
-SETTING_KEYS = {"require_gizmo": bool, "settle_s": (0, 3600), "gpu_check": bool, "require_locked": bool, "minutes": (1, 240), "ctx": (512, 131072), "gizmo_stale_s": (5, 600), "legacy_nas_agent": bool}
+SETTING_KEYS = {"require_gizmo": bool, "settle_s": (0, 3600), "gpu_check": bool, "require_locked": bool, "minutes": (1, 240), "ctx": (512, 131072), "gizmo_stale_s": (5, 600), "legacy_nas_agent": bool,
+                "asset_canary": str}   # PC name for asset canary rollouts ("" = automatic)
 
 
 def _check_settings(body: dict):
@@ -61,7 +63,10 @@ def _check_settings(body: dict):
         rule = SETTING_KEYS.get(k)
         if rule is None:
             continue
-        if rule is bool:
+        if rule is str:
+            if not isinstance(v, str) or len(v) > 40 or not re.fullmatch(r"[A-Za-z0-9 _.-]*", v):
+                return f"{k} must be a PC name (letters, digits, space _ . -; max 40) or empty"
+        elif rule is bool:
             if not isinstance(v, bool):
                 return f"{k} must be true/false"
         elif isinstance(v, bool) or not isinstance(v, (int, float)) or not rule[0] <= v <= rule[1]:
@@ -143,7 +148,8 @@ class Api:
         cs = self.site.cache_state()
         free = cs["free_gb"]
         return {"path": cs["path"], "free_gb": free, "needed_gb": 12, "ok": bool(cs["mounted"] and free is not None and free >= 12),
-                "assets_min_gb": 4, "models_min_gb": 6, "provision": self.site.prov_status, "cache": cs}
+                "assets_min_gb": 4, "models_min_gb": 6, "provision": self.site.prov_status, "cache": cs,
+                "asset_rollout": self.site.rollout_view()}
 
     def discover(self):
         ips = self.range_ips()

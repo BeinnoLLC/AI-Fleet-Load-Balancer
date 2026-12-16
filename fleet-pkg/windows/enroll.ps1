@@ -31,8 +31,9 @@ function Enroll {
              gpus = @(Get-Gpus); persistent = $false; elevated = $elevated } | ConvertTo-Json -Depth 4
   Invoke-RestMethod -Method Post -Uri "$Site/site/enroll" -Body $body -ContentType 'application/json' -TimeoutSec 15
 }
-function Fetch($name, $dest) {   # LAN cache; resumable enough for 1-2 GB (retry whole file on failure)
-  for ($i = 0; $i -lt 3; $i++) { try { Invoke-WebRequest -Uri "$Site/pc/assets/$name" -OutFile $dest -UseBasicParsing -TimeoutSec 900; return $true } catch { Start-Sleep 5 } }
+function Fetch($name, $dest, $sha = '') {   # LAN cache; resumable enough for 1-2 GB (retry whole file on failure)
+  $u = "$Site/pc/assets/$name"; if ($sha) { $u = $u + '?sha=' + $sha }   # by sha: the build the VM offers THIS PC (canary or stable)
+  for ($i = 0; $i -lt 3; $i++) { try { Invoke-WebRequest -Uri $u -OutFile $dest -UseBasicParsing -TimeoutSec 900; return $true } catch { Start-Sleep 5 } }
   return $false
 }
 # ---- wait until the VM says this PC should run a node (Install button / install-all) ----
@@ -43,10 +44,51 @@ while ($true) {
 }
 if (-not $elevated) { Log 'not elevated: cannot add firewall rule / run services reliably'; }
 # ---- runtime: python (embeddable), ollama (portable zip), node agent ----
-if (-not (Test-Path "$Work\python\python.exe")) { if (Fetch 'python-embed.zip' "$Work\python.zip") { Expand-Archive "$Work\python.zip" "$Work\python" -Force } }
-if ((Test-Path "$Work\python\python.exe") -and (Test-Path "$Work\python.zip")) { Remove-Item "$Work\python.zip" -Force -ErrorAction SilentlyContinue }
-if (-not (Test-Path "$Work\ollama\ollama.exe")) { if (Fetch 'ollama-windows-amd64.zip' "$Work\ollama.zip") { Expand-Archive "$Work\ollama.zip" "$Work\ollama" -Force } }
-if ((Test-Path "$Work\ollama\ollama.exe") -and (Test-Path "$Work\ollama.zip")) { Remove-Item "$Work\ollama.zip" -Force -ErrorAction SilentlyContinue }
+# Each zip is fetched when its exe is missing OR the sha256 recorded at unpack time ($Work\<dir>\.asset-sha256) differs
+# from what the VM serves (/pc/node-version "assets"), so a work folder that survives reboots still gets new builds.
+# Safe swap: unpack to <dir>.new, check the exe, then rename folders; any failure keeps the current binary.
+$SiteAssets = @{}
+try {
+  $nvUri = "$Site/pc/node-version"; if ($r -and $r.name) { $nvUri = $nvUri + '?pc=' + [Uri]::EscapeDataString([string]$r.name) }   # site name: canary or not
+  $nv = Invoke-RestMethod -Uri $nvUri -TimeoutSec 15
+  if ($nv.assets) { $nv.assets.PSObject.Properties | ForEach-Object { if ([string]$_.Value -match '^[0-9a-fA-F]{64}$') { $SiteAssets[$_.Name] = ([string]$_.Value).ToLower() } } }
+} catch { Log ('node-version: ' + $_.Exception.GetType().Name) }
+function Update-Asset($name, $dir, $exe) {
+  $dest = Join-Path $Work $dir; $shaFile = Join-Path $dest '.asset-sha256'
+  $zip = Join-Path $Work "$dir.zip"; $tmp = Join-Path $Work "$dir.new"
+  Get-ChildItem -LiteralPath $Work -Directory -Filter "$dir.old-*" -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+  $have = Test-Path -LiteralPath (Join-Path $dest $exe)
+  $want = $SiteAssets[$name]; $mine = ''
+  if (Test-Path -LiteralPath $shaFile) { $mine = ([string](Get-Content -LiteralPath $shaFile -TotalCount 1)).Trim().ToLower() }
+  if ($have -and ((-not $want) -or ($want -eq $mine))) { return }
+  if ($have) { Log ('asset ' + $name + ' differs from the site VM (' + $mine + ' -> ' + $want + '): updating') }
+  Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+  if (-not (Fetch $name $zip $want)) { Log ('asset ' + $name + ' download failed, current one kept'); return }
+  $got = ''
+  try { $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() } catch { }
+  if ($want -and ($got -ne $want)) { Log ('asset ' + $name + ' sha256 mismatch, current one kept'); Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; return }
+  try { Expand-Archive -LiteralPath $zip -DestinationPath $tmp -Force -ErrorAction Stop } catch { Log ('asset ' + $name + ' unpack failed, current one kept: ' + $_.Exception.GetType().Name) }
+  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+  if (-not (Test-Path -LiteralPath (Join-Path $tmp $exe))) { Log ('asset ' + $name + ' has no ' + $exe + ', current one kept'); Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue; return }
+  if ($got) { Set-Content -LiteralPath (Join-Path $tmp '.asset-sha256') -Value $got -Encoding ASCII }
+  $old = $null
+  if (Test-Path -LiteralPath $dest) {
+    # leftovers still running from the old folder (idle helper, an ollama runner) would block the rename
+    Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($dest + '\', [StringComparison]::OrdinalIgnoreCase) } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    $old = "$dir.old-" + (Get-Date -Format 'yyyyMMddHHmmss')
+    try { Rename-Item -LiteralPath $dest -NewName $old -ErrorAction Stop } catch { Log ('asset ' + $name + ': ' + $dir + ' in use, current one kept'); Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue; return }
+  }
+  try { Rename-Item -LiteralPath $tmp -NewName $dir -ErrorAction Stop } catch {
+    Log ('asset ' + $name + ' swap failed, previous folder restored')
+    if ($old) { Rename-Item -LiteralPath (Join-Path $Work $old) -NewName $dir -ErrorAction SilentlyContinue }
+    return
+  }
+  if ($old) { Remove-Item -LiteralPath (Join-Path $Work $old) -Recurse -Force -ErrorAction SilentlyContinue }
+  Log ('asset ' + $name + ' installed ' + $got)
+}
+Update-Asset 'python-embed.zip' 'python' 'python.exe'
+Update-Asset 'ollama-windows-amd64.zip' 'ollama' 'ollama.exe'
 Invoke-WebRequest -Uri "$Site/pc/node.zip" -OutFile "$Work\node.zip" -UseBasicParsing
 Expand-Archive "$Work\node.zip" "$Work\app" -Force
 Remove-Item "$Work\node.zip" -Force -ErrorAction SilentlyContinue

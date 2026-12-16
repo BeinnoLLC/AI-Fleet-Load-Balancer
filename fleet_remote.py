@@ -23,7 +23,7 @@ ENV_KEYS = ("FLEET_CACHE_DIR", "FLEET_CACHE_MOUNT", "FLEET_API_TOKEN_READERS", "
             "FLEET_ACCESS_TEAM", "FLEET_ACCESS_AUD", "FLEET_PC_FROM", "FLEET_PC_TO",
             # where signed releases come from (hub | github | github,hub); GitHub is transport only, the pinned key decides
             "FLEET_UPDATE_SOURCE", "FLEET_GITHUB_REPO")
-SETTING_KEYS = ("require_gizmo", "require_locked", "settle_s", "gizmo_stale_s", "gpu_check", "minutes", "ctx", "legacy_nas_agent")
+SETTING_KEYS = ("require_gizmo", "require_locked", "settle_s", "gizmo_stale_s", "gpu_check", "minutes", "ctx", "legacy_nas_agent", "asset_canary")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9_.:/,@+=-]{0,200}$")
 OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token", "gizmo_probe")
 NFS_SERVERS_DEFAULT = "192.168.1.100"
@@ -63,7 +63,10 @@ def validate(op: str, args: dict, nfs_servers: str = NFS_SERVERS_DEFAULT) -> dic
         if not isinstance(vals, dict) or not vals or any(k not in SETTING_KEYS for k in vals):
             raise ValueError(f"site_settings needs values with keys from {SETTING_KEYS}")
         for k, v in vals.items():
-            if not isinstance(v, (bool, int, float)):
+            if k == "asset_canary":
+                if not isinstance(v, str) or len(v) > 40 or not re.fullmatch(r"[A-Za-z0-9 _.-]*", v):
+                    raise ValueError("asset_canary must be a PC name or empty")
+            elif not isinstance(v, (bool, int, float)):
                 raise ValueError(f"{k} must be a boolean or a number")
         return {"values": vals}
     if op == "restart":
