@@ -861,6 +861,11 @@ def test_abandoned_peer_stream_leaves_no_pending_chunk_or_watcher_task(monkeypat
             async with F.client(app) as c:
                 resp = await c.post("/api/chat", json={"model": MODEL, **{**MSG, "stream": True}})
             leftovers = request_tasks()
+            for _ in range(40):                       # a cancelled watcher needs a loop turn to finish; a leak never does
+                if not leftovers:
+                    break
+                await asyncio.sleep(0.05)
+                leftovers = request_tasks()
             gc.collect()
             return resp, leftovers
         finally:
@@ -915,7 +920,8 @@ def warm(tmp_path, ps=(), status=None, free_mb=None, env=None, smi=True, models=
     for p in (shim, d):
         shutil.rmtree(p, ignore_errors=True)
         p.mkdir()
-    for name, body in (("curl", CURL_SHIM), *((("nvidia-smi", SMI_SHIM),) if smi else ())):
+    # smi=False: nvidia-smi is unusable (fails, prints nothing); the host's real one must never be seen
+    for name, body in (("curl", CURL_SHIM), ("nvidia-smi", SMI_SHIM)):
         (shim / name).write_text(body)
         (shim / name).chmod(0o755)
     (d / "gpu_status.json").write_text(json.dumps(status or {"yielded": False, "gpus": [{"utilization_pct": 3.0}]}, indent=1))
