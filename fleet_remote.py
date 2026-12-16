@@ -25,7 +25,8 @@ ENV_KEYS = ("FLEET_CACHE_DIR", "FLEET_CACHE_MOUNT", "FLEET_API_TOKEN_READERS", "
             "FLEET_UPDATE_SOURCE", "FLEET_GITHUB_REPO")
 SETTING_KEYS = ("require_gizmo", "require_locked", "settle_s", "gizmo_stale_s", "gpu_check", "minutes", "ctx", "legacy_nas_agent", "asset_canary")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9_.:/,@+=-]{0,200}$")
-OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token", "gizmo_probe")
+OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token", "gizmo_probe",
+       "profile_model")   # cafe profile stores on the NAS (fleet_site_profiles.py)
 NFS_SERVERS_DEFAULT = "192.168.1.100"
 MOUNTPOINT = re.compile(r"^/mnt/[A-Za-z0-9_.-]{1,40}$")
 EXPORT = re.compile(r"^/mnt/user/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
@@ -85,6 +86,9 @@ def validate(op: str, args: dict, nfs_servers: str = NFS_SERVERS_DEFAULT) -> dic
         if vers not in ("3", "4", "4.1", "4.2"):
             raise ValueError("vers must be 3, 4, 4.1 or 4.2")
         return {"server": srv, "export": exp, "mountpoint": mp, "vers": vers}
+    if op == "profile_model":
+        import fleet_site_profiles
+        return fleet_site_profiles.validate_args(a)
     return {}   # update_now, rollback, postinstall, diagnostics, rotate_api_token, gizmo_probe take no arguments
 
 
@@ -420,7 +424,8 @@ def op_nfs_mount(a: dict, ctx: dict) -> dict:
 
 
 EXEC = {"set_env": op_set_env, "site_settings": op_site_settings, "restart": op_restart, "update_now": op_update_now, "rollback": op_rollback,
-        "postinstall": op_postinstall, "diagnostics": op_diagnostics, "nfs_mount": op_nfs_mount, "rotate_api_token": op_rotate_api_token, "gizmo_probe": op_gizmo_probe}
+        "postinstall": op_postinstall, "diagnostics": op_diagnostics, "nfs_mount": op_nfs_mount, "rotate_api_token": op_rotate_api_token, "gizmo_probe": op_gizmo_probe,
+        "profile_model": lambda a, ctx: __import__("fleet_site_profiles").op_profile_model(a, ctx)}
 
 
 def execute(cid: str, cfg: dict | None = None) -> int:

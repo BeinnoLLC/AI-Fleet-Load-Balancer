@@ -39,11 +39,13 @@ CHANNELS = {
         "fleet_nodeagent.py", "fleet_vramfit.py", "fleet_diagnostic.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
         "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service", "fleet-pkg/phase2/SWARM-TAB.md",
         "fleet-pkg/phase1/openjev-fleet-update.timer",
+        "fleet_site_profiles.py",
     ],
     # sonic (push host, user units): the GPU reporter + the LAN proxy its routing goes through, plus the updater itself
     "home-sonic": [
         "fleet_sign.py", "fleet_platform.py", "fleet_client.py", "fleet_remote.py", "fleet_gizmo.py", "fleet_update.py", "fleet_homeupdate.py", "VERSION",
         "fleet-agent.py", "user_gpu.py", "fleet/ollama-proxy.py",
+        "fleet_site_profiles.py", "fleet_models.py", "fleet_vramfit.py",   # fleet_remote's profile_model op (lazy import)
     ],
     # vulcan (.12) runs from its git checkout: the bundle carries a git bundle of main (repo.bundle, added by the
     # publisher) and the updater fast-forwards the checkout to the signed commit. No source files listed here.
