@@ -161,7 +161,8 @@ def _pc_build_fields(status: dict) -> dict:
     assets = {n: str(raw[n]).lower() for n in PC_ASSETS if isinstance(raw.get(n), str) and SHA_RE.fullmatch(str(raw[n]).lower())}
     return {"agent_hash": ah if SHA_RE.fullmatch(ah) else None,
             "ollama_version": re.sub(r"[^0-9A-Za-z.+_-]", "", ov)[:40] or None if isinstance(ov, str) else None,
-            "asset_sha": assets if "asset_sha" in status else None}
+            "asset_sha": assets if "asset_sha" in status else None,
+            "models_path": (re.sub(r"[^0-9A-Za-z :\\/._-]", "", mp)[:120] or None) if isinstance((mp := status.get("models_path")), str) else None}
 
 
 def gz_key(name: str) -> str:
@@ -683,7 +684,7 @@ class Site:
                         "loaded": _loaded_view(p.get("loaded")) if self.online(p) else None, "loaded_at": p.get("ts") if self.online(p) else None, "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
-                        "agent_hash": p.get("agent_hash"), "ollama_version": p.get("ollama_version"), "asset_sha": dict(p.get("asset_sha") or {}),
+                        "agent_hash": p.get("agent_hash"), "ollama_version": p.get("ollama_version"), "asset_sha": dict(p.get("asset_sha") or {}), "models_path": p.get("models_path"),
                         "up_to_date": self.up_to_date(p, n),
                         "warm_assigned": self.warm_for(n), "warm_model": ((p.get("warm") or {}).get("model") if self.online(p) else None),
                         "warm_state": ((p.get("warm") or {}).get("state") if self.online(p) else None),
@@ -693,7 +694,7 @@ class Site:
         return out
 
     NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
-                   "ts", "enrolled_id", "models_last_seen", "inventory_provenance", "agent_hash", "ollama_version", "asset_sha", "up_to_date")
+                   "ts", "enrolled_id", "models_last_seen", "inventory_provenance", "agent_hash", "ollama_version", "asset_sha", "up_to_date", "models_path")
     PROTECTED_NODE_KEYS = frozenset(NODE_FIELDS) | {"name", "online", "yielded", "vram_gb", "locked", "session_user", "customer_active"}
 
     def _node_extra(self, n) -> dict:

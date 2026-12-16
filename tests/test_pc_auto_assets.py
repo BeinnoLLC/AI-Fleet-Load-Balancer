@@ -536,3 +536,46 @@ def test_python_url_bump_is_rolled_out_by_canary(tmp_path):
     rv = s.rollout_view()[PY]
     assert rv["state"] == "canary" and rv["stable"]["sha"] == sha(old) and rv["candidate"]["sha"] == sha(new)
     assert s.node_version()["assets"][PY] == sha(old) and read(s.asset_file(PY)) == old
+
+
+# ------------------------------------------------------------------ NAS profile stores (ported from the cafe's enroll-nas.ps1)
+def test_enroll_selects_the_nas_profile_store():
+    ps = open(os.path.join(ROOT, "fleet-pkg", "windows", "enroll.ps1"), encoding="utf-8").read()
+    fn = ps[ps.index("function Select-ModelsPath"):ps.index("function Mount-Nas")]
+    assert "'Z:\\ollama\\profiles\\pc-' + $pcName" in fn and "$r.name" in fn                 # per-PC override first
+    assert "--query-gpu=memory.total" in fn and "($vram -le 4500) { $prof = '1660' }" in fn and "$prof = '3070'" in fn
+    assert "'Z:\\ollama\\profiles\\' + $prof" in fn and "(Join-Path $pp 'manifests')" in fn
+    assert '"nas profile={0} vram_mb={1} path={2}"' in fn and '"nas profile missing {0}, fallback Z:\\ollama"' in fn
+    assert "'nas profile select failed: '" in fn and "return 'Z:\\ollama'" in fn                     # fallback
+    assert "Get-Command 'nvidia-smi.exe'" in ps                                               # smi found off the fixed paths
+    assert "$ModelsPath = Select-ModelsPath" in ps
+    # supervisor: NAS retried every 60 s, switch only when no request is in flight, verified, rolled back on failure
+    sup = ps[ps.index("$cycle = 0; $nasRetryAt"):]
+    assert "AddSeconds(60)" in sup and "Get-NetTCPConnection -LocalPort 11434 -State Established" in sup
+    assert "http://127.0.0.1:11435/api/tags" in sup and "Set-Content -LiteralPath $envFile -Value $envBak" in sup
+    assert "($cycle % 20 -eq 0)" in sup and "nas lost" in sup
+    assert "$script:" not in ps                                                               # runs through Invoke-Expression too
+    # not ported: static API key, extra firewall addresses, unconditional NAS agent download
+    assert "FLEET_API_KEY" not in ps and "FleetApiKey" not in ps
+    assert "fleet_nodeagent-nas.py" not in ps and "192.168.1.93" not in ps
+    assert "-RemoteAddress $vmHost" in ps and "$AgentAsset -notlike '__*'" in ps
+    assert "$env:OLLAMA_KEEP_ALIVE = '10m'" in ps
+
+
+def test_pc_list_exposes_models_path(tmp_path):
+    s = fleet_site.Site(str(tmp_path / "site"), cache_dir="")
+    s.enroll({"hostname": "medianet4", "mac": "aa44", "gpus": [{"index": 0, "name": "GTX 1660", "memory_total_mb": 6144}]}, "127.0.0.1")
+    s.fst._mutate(lambda d: d["nodes"]["medianet4"].update(status="approved"))
+    s.eligibility = lambda n: (True, None, None)
+    s.sync("medianet4", {"models": [], "gpus": [], "ollama_ok": True, "models_path": "Z:\\ollama\\profiles\\1660<script>"})
+    row = s.pc_list()[0]
+    assert row["models_path"] == "Z:\\ollama\\profiles\\1660script"
+    assert s._node_extra("medianet4")["models_path"] == row["models_path"]
+    s.sync("medianet4", {"models": [], "gpus": [], "ollama_ok": True})
+    assert s.pc_list()[0]["models_path"] is None
+
+
+def test_agent_reports_models_path(tmp_path):
+    a = na.Agent({"FLEET_SITE_URL": "http://vm:8097", "FLEET_NODE_DIR": str(tmp_path), "OLLAMA_MODELS": "Z:\\ollama\\profiles\\3070",
+                  "FLEET_NAS_MODELS": "Z:\\ollama\\profiles\\3070", "FLEET_WORK_ROOT": str(tmp_path)})
+    assert a.build_fields(alive=False)["models_path"] == "Z:\\ollama\\profiles\\3070"
