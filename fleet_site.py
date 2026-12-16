@@ -166,6 +166,23 @@ def _pc_build_fields(status: dict) -> dict:
             "models_path": (re.sub(r"[^0-9A-Za-z :\\/._-]", "", mp)[:120] or None) if isinstance((mp := status.get("models_path")), str) else None}
 
 
+def _pc_gpu_fields(status: dict) -> dict:
+    """Per-process GPU memory and OLLAMA_MAX_LOADED_MODELS from the agent, sanitised (admission's reclaimable VRAM).
+    Older agents send neither: gpu_procs None, max_loaded_models None (admission then counts /api/ps only)."""
+    procs = None
+    if isinstance(status.get("gpu_procs"), list):
+        procs = []
+        for x in status["gpu_procs"][:32]:
+            if not isinstance(x, dict):
+                continue
+            mb = x.get("used_mb")
+            procs.append({"pid": x["pid"] if isinstance(x.get("pid"), int) and not isinstance(x.get("pid"), bool) else None,
+                          "name": re.sub(r"[^0-9A-Za-z ._+-]", "", str(x.get("name") or ""))[:60],
+                          "used_mb": float(mb) if isinstance(mb, (int, float)) and not isinstance(mb, bool) and mb >= 0 else None})
+    ml = status.get("max_loaded_models")
+    return {"gpu_procs": procs, "max_loaded_models": ml if isinstance(ml, int) and not isinstance(ml, bool) and 0 <= ml <= 64 else None}
+
+
 def gz_key(name: str) -> str:
     """Gizmo names come as "MEDIANET 1" and "MEDIANET10": drop whitespace before slugging."""
     return slug(re.sub(r"\s+", "", name or ""))
@@ -493,6 +510,7 @@ class Site:
                      warm=status.get("warm") if isinstance(status.get("warm"), dict) else None)
             p.update({key: status.get(key) for key in ("model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_age_s", "model_inventory_error")})
             p.update(_pc_build_fields(status))
+            p.update(_pc_gpu_fields(status))
             p["_model_inventory_received_monotonic"] = time.monotonic()
             vram = max([g.get("memory_total_mb", 0) for g in p["gpus"]] + [0]) / 1024.0 or p.get("vram_gb", 0)
             p["vram_gb"] = round(vram, 1)
@@ -688,6 +706,7 @@ class Site:
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
                         "agent_hash": p.get("agent_hash"), "ollama_version": p.get("ollama_version"), "asset_sha": dict(p.get("asset_sha") or {}), "models_path": p.get("models_path"),
                         "up_to_date": self.up_to_date(p, n),
+                        "gpu_procs": p.get("gpu_procs") if self.online(p) else None, "max_loaded_models": p.get("max_loaded_models"),
                         "warm_assigned": self.warm_for(n), "warm_model": ((p.get("warm") or {}).get("model") if self.online(p) else None),
                         "warm_state": ((p.get("warm") or {}).get("state") if self.online(p) else None),
                         "warm_reason": ((p.get("warm") or {}).get("reason") if self.online(p) else None),
@@ -696,7 +715,8 @@ class Site:
         return out
 
     NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
-                   "ts", "enrolled_id", "models_last_seen", "inventory_provenance", "agent_hash", "ollama_version", "asset_sha", "up_to_date", "models_path")
+                   "ts", "enrolled_id", "models_last_seen", "inventory_provenance", "agent_hash", "ollama_version", "asset_sha", "up_to_date", "models_path",
+                   "gpu_procs", "max_loaded_models")
     PROTECTED_NODE_KEYS = frozenset(NODE_FIELDS) | {"name", "online", "yielded", "vram_gb", "locked", "session_user", "customer_active"}
 
     def _node_extra(self, n) -> dict:

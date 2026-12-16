@@ -46,9 +46,17 @@ class Relay(unittest.TestCase):
                     break
                 got += b
             self.assertEqual(len(got), 2_000_000)
-        time.sleep(1.5)
-        self.assertLess(threading.active_count() - threads0, 5)
-        self.assertLess(len(os.listdir("/proc/self/fd")) - fds0, 8 + len(held))
+        # relay threads finish asynchronously after the upstream closes: poll until both counts settle (up to 15 s)
+        # instead of one fixed sleep, which flaked on a loaded host (autopublish run 2026-12-16)
+        deadline = time.time() + 15
+        while True:
+            extra_threads = threading.active_count() - threads0
+            extra_fds = len(os.listdir("/proc/self/fd")) - fds0
+            if (extra_threads < 5 and extra_fds < 8 + len(held)) or time.time() > deadline:
+                break
+            time.sleep(0.1)
+        self.assertLess(extra_threads, 5)
+        self.assertLess(extra_fds, 8 + len(held))
         for c in held:
             c.close()
         srv.shutdown(); up.shutdown(); srv.server_close(); up.server_close()

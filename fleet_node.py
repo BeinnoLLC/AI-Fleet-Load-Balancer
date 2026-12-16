@@ -29,6 +29,7 @@ import fleet_remote as fr
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$")
 ONLINE_S = 150.0
+SITE_DISK_LOW_MB = 1024.0   # /fleet/sites flags disk_low below this root-fs free space (env FLEET_SITE_DISK_LOW_MB)
 DEFAULT_CONFIG = {"models": ["glm-4.7-flash:latest"], "auto_update": "all", "ctx": 65536,
                   # site PCs (6-8 GB GPUs): edit with `fleetctl hub config model_profiles='[...]'`; glm/clef are never allowed there
                   "model_profiles": [{"min_vram_gb": 7, "models": ["qwen2.5:7b", "qwen2.5:3b"], "ctx": 8192},
@@ -60,6 +61,7 @@ class FleetState:
         self._lk = threading.RLock()
         self._cache = (None, None)
         self.live: dict[str, dict] = {}  # name -> last heartbeat (memory only)
+        self.home_checks = self._load_home_checks()   # last update check per home channel (survives restarts)
         self.dropbox = Dropbox(self.dir, self.audit)
 
     # ---- storage ----
@@ -235,12 +237,35 @@ class FleetState:
                         "stats": p.get("stats"), "reachable_nodes": p.get("reachable_nodes")})
         return out
 
+    @staticmethod
+    def root_free_mb(stats: dict | None) -> int | None:
+        """Root fs free MB from a heartbeat's stats: exact `root_free_mb` (new agents) or disk['/'].free_gb (older)."""
+        st = stats or {}
+        if isinstance(st.get("root_free_mb"), (int, float)):
+            return int(st["root_free_mb"])
+        gb = ((st.get("disk") or {}).get("/") or {}).get("free_gb")
+        return int(float(gb) * 1000) if isinstance(gb, (int, float)) else None
+
     def sites_public(self) -> list:
-        return [{k: n[k] for k in ("name", "role", "online", "last_seen_s_ago", "version", "status", "last_update", "last_check", "previous", "bad_versions")} | {"load": (n.get("stats") or {}).get("load"),
+        try:
+            low_mb = float(os.environ.get("FLEET_SITE_DISK_LOW_MB") or SITE_DISK_LOW_MB)
+        except ValueError:
+            low_mb = SITE_DISK_LOW_MB
+        out = []
+        for n in self.nodes():
+            if n["status"] != "approved":
+                continue
+            free = self.root_free_mb(n.get("stats"))
+            out.append(self._site_row(n) | {"root_free_mb": free, "disk_low": free is not None and free < low_mb, "disk_low_mb": low_mb})
+        return out
+
+    @staticmethod
+    def _site_row(n: dict) -> dict:
+        return {k: n[k] for k in ("name", "role", "online", "last_seen_s_ago", "version", "status", "last_update", "last_check", "previous", "bad_versions")} | {"load": (n.get("stats") or {}).get("load"),
                 "uptime_s": (n.get("stats") or {}).get("uptime_s"),
                 "disk_free_gb": ((n.get("stats") or {}).get("disk", {}).get("/") or {}).get("free_gb"),
                 "mem_available_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("available"), "mem_total_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("total"),
-                "asset_rollout": (n.get("stats") or {}).get("asset_rollout")} for n in self.nodes() if n["status"] == "approved"]
+                "asset_rollout": (n.get("stats") or {}).get("asset_rollout")}
 
     def hosts(self) -> list:
         """Approved nodes that serve inference, as fleet_hosts.json-style push entries (phase 2 routing)."""
@@ -295,12 +320,29 @@ class FleetState:
                     pass
         return gone
 
-    # ---- home nodes (sonic, vulcan): last update check per channel, memory only, for the dashboard ----
+    # ---- home nodes (sonic, vulcan): last update check per channel, for the dashboard; kept in home-checks.json ----
+    def _home_checks_path(self) -> str:
+        return os.path.join(self.dir, "home-checks.json")
+
+    def _load_home_checks(self) -> dict:
+        try:
+            with open(self._home_checks_path(), encoding="utf-8") as fh:
+                d = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        if not isinstance(d, dict):
+            return {}
+        return {ch: v for ch, v in d.items() if isinstance(ch, str) and ch.startswith(fu.HOME_PREFIX) and isinstance(v, dict)}
+
     def note_home_check(self, channel: str, client: str, current: str | None, result: str | None = None) -> None:
         self.home_checks = getattr(self, "home_checks", {})
         prev = self.home_checks.get(channel) or {}
         self.home_checks[channel] = {"ts": time.time(), "client": client, "current": (current or prev.get("current") or "")[:80] or None,
                                      "result": (result or prev.get("result") or "")[:40] or None}
+        try:
+            fp.write_private(self._home_checks_path(), json.dumps(self.home_checks))
+        except OSError as e:   # never breaks the release request that noted it
+            self.audit("home_checks_write_failed", error=str(e)[:200])
 
     def manifest(self, channel: str, version: str | None = None) -> dict | None:
         rd = self.rel_dir(channel)
@@ -701,6 +743,35 @@ def enabled() -> bool:
     return os.environ.get("FLEET_ROLE", "").lower() in ("hub", "site-hub")
 
 
+def mount_alerts(app, fst, state=None, interval_s: float = 60.0):
+    """Every minute: site disk low / host down / watchdog restart -> Donna's outbox (fleet_alerts; off unless the
+    outbox directory exists, one message per kind per 6 h). Never raises into the front."""
+    import asyncio
+    import fleet_alerts
+
+    notifier = fleet_alerts.Notifier()
+    app.state.fleet_alerts = notifier
+
+    async def loop():
+        while True:
+            await asyncio.sleep(interval_s)
+            if notifier.enabled:
+                gpu = (state or {}).get("gpu") if isinstance(state, dict) else None
+                await asyncio.to_thread(fleet_alerts.hub_tick, notifier, fst, gpu)
+
+    @app.on_event("startup")
+    async def _alerts_start():
+        app.state.fleet_alerts_task = asyncio.create_task(loop())
+
+    @app.on_event("shutdown")
+    async def _alerts_stop():
+        t = getattr(app.state, "fleet_alerts_task", None)
+        if t:
+            t.cancel()
+            await asyncio.gather(t, return_exceptions=True)
+    return notifier
+
+
 def mount(app, static_names_fn=lambda: (), state=None):
     """Register /fleet/* routes on the FastAPI app (call BEFORE the catch-all proxy route)."""
     from fastapi import Request
@@ -865,6 +936,7 @@ def mount(app, static_names_fn=lambda: (), state=None):
         return {"ok": True, "result": res}
 
     mount_dropbox(app, fst)
+    mount_alerts(app, fst, state)
 
     import fleet_tunnel
     fleet_tunnel.mount_tunnel(app, fst, state)

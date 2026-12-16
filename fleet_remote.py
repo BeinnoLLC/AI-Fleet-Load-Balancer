@@ -22,11 +22,13 @@ import fleet_sign as fs
 ENV_KEYS = ("FLEET_CACHE_DIR", "FLEET_CACHE_MOUNT", "FLEET_API_TOKEN_READERS", "FLEET_API_BIND", "FLEET_API_ALLOW_IPS", "FLEET_API_HOSTS",
             "FLEET_ACCESS_TEAM", "FLEET_ACCESS_AUD", "FLEET_PC_FROM", "FLEET_PC_TO",
             # where signed releases come from (hub | github | github,hub); GitHub is transport only, the pinned key decides
-            "FLEET_UPDATE_SOURCE", "FLEET_GITHUB_REPO")
+            "FLEET_UPDATE_SOURCE", "FLEET_GITHUB_REPO",
+            "FLEET_UPDATE_MIN_FREE_MB")   # fleet_update's low-disk floor (default 600)
 SETTING_KEYS = ("require_gizmo", "require_locked", "settle_s", "gizmo_stale_s", "gpu_check", "minutes", "ctx", "legacy_nas_agent", "asset_canary")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9_.:/,@+=-]{0,200}$")
 OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token", "gizmo_probe",
-       "profile_model")   # cafe profile stores on the NAS (fleet_site_profiles.py)
+       "profile_model",   # cafe profile stores on the NAS (fleet_site_profiles.py)
+       "disk_cleanup")    # old releases + staging leftovers + journal vacuum (2026-12-16: VM root fs 98% full)
 NFS_SERVERS_DEFAULT = "192.168.1.100"
 MOUNTPOINT = re.compile(r"^/mnt/[A-Za-z0-9_.-]{1,40}$")
 EXPORT = re.compile(r"^/mnt/user/[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$")
@@ -89,7 +91,7 @@ def validate(op: str, args: dict, nfs_servers: str = NFS_SERVERS_DEFAULT) -> dic
     if op == "profile_model":
         import fleet_site_profiles
         return fleet_site_profiles.validate_args(a)
-    return {}   # update_now, rollback, postinstall, diagnostics, rotate_api_token, gizmo_probe take no arguments
+    return {}   # update_now, rollback, postinstall, diagnostics, rotate_api_token, gizmo_probe, disk_cleanup take no arguments
 
 
 def command_message(c: dict) -> bytes:
@@ -380,6 +382,46 @@ def op_diagnostics(a: dict, ctx: dict) -> dict:
     return out
 
 
+JOURNAL_MAX = "100M"
+
+
+def _free_mb(path: str = "/") -> int | None:
+    try:
+        return int(shutil.disk_usage(path).free // (1024 * 1024))
+    except OSError:
+        return None
+
+
+def op_disk_cleanup(a: dict, ctx: dict) -> dict:
+    """Free space on the site box: releases other than current/previous, staging zips and stray manifest temp files,
+    then `journalctl --vacuum-size=100M`. No arguments: nothing outside these fixed places is touched."""
+    import fleet_update as fu
+    out = {"root_free_mb_before": _free_mb("/")}
+    out["releases_removed"] = fu.prune(partial_age_s=0)
+    gone = []
+    stage = os.path.join(fp.DATA_DIR, "staging")
+    try:
+        for f in os.listdir(stage):
+            p = os.path.join(stage, f)
+            if os.path.isfile(p) and (f.endswith(".zip") or f.endswith(".part")):
+                os.remove(p)
+                gone.append("staging/" + f)
+    except OSError:
+        pass
+    try:
+        for f in os.listdir(fp.DATA_DIR):   # GithubReleases._fetch_manifest temp files left by a killed check
+            p = os.path.join(fp.DATA_DIR, f)
+            if f.startswith("manifest-") and f.endswith(".json") and os.path.isfile(p):
+                os.remove(p)
+                gone.append(f)
+    except OSError:
+        pass
+    out["staging_removed"] = gone
+    out["journal_vacuum"] = _run(["journalctl", f"--vacuum-size={JOURNAL_MAX}"], 120)
+    out["root_free_mb_after"] = _free_mb("/")
+    return out
+
+
 def unit_name_for_path(p: str) -> str:
     s = p.strip("/")
     out = ""
@@ -425,7 +467,8 @@ def op_nfs_mount(a: dict, ctx: dict) -> dict:
 
 EXEC = {"set_env": op_set_env, "site_settings": op_site_settings, "restart": op_restart, "update_now": op_update_now, "rollback": op_rollback,
         "postinstall": op_postinstall, "diagnostics": op_diagnostics, "nfs_mount": op_nfs_mount, "rotate_api_token": op_rotate_api_token, "gizmo_probe": op_gizmo_probe,
-        "profile_model": lambda a, ctx: __import__("fleet_site_profiles").op_profile_model(a, ctx)}
+        "profile_model": lambda a, ctx: __import__("fleet_site_profiles").op_profile_model(a, ctx),
+        "disk_cleanup": op_disk_cleanup}
 
 
 def execute(cid: str, cfg: dict | None = None) -> int:

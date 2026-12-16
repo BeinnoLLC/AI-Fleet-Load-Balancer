@@ -214,14 +214,27 @@ def _fits(gpus: list, size_gb: Optional[float], hot_c: float, resident: bool = F
     return None, why
 
 
-def _reclaimable_mb(m: dict, sent) -> float:
-    """VRAM held on a PC by IDLE loaded models other than the one asked for: Ollama evicts those on demand, so a
-    fit may count it as free. Nothing counts while the PC has a request in flight (PCs run one at a time, so the
-    loaded model may be the one working) or when the in-flight count is unknown."""
+DESKTOP_BASELINE_MB = 512.0
+
+
+def _is_runner(proc) -> bool:
+    """An Ollama process on the GPU (Linux `ollama runner`, Windows ollama.exe / older ollama_llama_server.exe)."""
+    name = str((proc or {}).get("name") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name.startswith("ollama")
+
+
+def reclaim_detail(m: dict, sent) -> dict:
+    """What a PC's idle VRAM looks like to admission, with the numbers behind it:
+      ps_mb      size_vram of models /api/ps lists, other than the one asked for
+      runner_mb  GPU memory of Ollama runner processes (agent's nvidia-smi --query-compute-apps)
+      reclaim_mb what a fit may treat as free
+    Nothing counts while a request is in flight or the in-flight count is unknown. With OLLAMA_MAX_LOADED_MODELS=1
+    (cafe PCs) loading the requested model evicts whatever Ollama holds, so the runners' VRAM counts too even when
+    /api/ps has already dropped the model (expiring / unloading runner still on the card). When the driver does not
+    report per-process memory (Windows WDDM: [N/A]) and /api/ps lists nothing, the GPU's used memory minus a
+    512 MB desktop baseline is the estimate."""
     inflight = m.get("inflight")
-    if not isinstance(inflight, (int, float)) or inflight > 0:
-        return 0.0
-    total = 0.0
+    out = {"inflight": inflight, "ps_mb": 0.0, "runner_mb": 0.0, "reclaim_mb": 0.0, "max_loaded": m.get("max_loaded_models"), "estimate": False}
     for x in m.get("loaded") or []:
         if not isinstance(x, dict):
             continue
@@ -229,8 +242,36 @@ def _reclaimable_mb(m: dict, sent) -> float:
             continue
         sv = x.get("size_vram")
         if isinstance(sv, (int, float)) and not isinstance(sv, bool) and sv > 0:
-            total += sv / 1048576
-    return total
+            out["ps_mb"] += sv / 1048576
+    runners = [p for p in (m.get("gpu_procs") or []) if isinstance(p, dict) and _is_runner(p)]
+    for p in runners:
+        mb = p.get("used_mb")
+        if isinstance(mb, (int, float)) and not isinstance(mb, bool) and mb > 0:
+            out["runner_mb"] += float(mb)
+    if not isinstance(inflight, (int, float)) or isinstance(inflight, bool) or inflight > 0:
+        return out
+    reclaim = out["ps_mb"]
+    if m.get("max_loaded_models") == 1 and runners:
+        runner = out["runner_mb"]
+        if not runner and not out["ps_mb"] and not (m.get("loaded") or []):
+            used = [g.get("memory_used_mb") for g in m.get("gpus") or [] if isinstance(g, dict) and isinstance(g.get("memory_used_mb"), (int, float))]
+            if used:   # minus what the desktop itself keeps on the card (no session on an eligible PC)
+                runner, out["estimate"] = max(0.0, max(used) - DESKTOP_BASELINE_MB), True
+        reclaim = max(reclaim, runner)
+    out["reclaim_mb"] = reclaim
+    return out
+
+
+def _reclaimable_mb(m: dict, sent) -> float:
+    """VRAM held on a PC by IDLE loaded models other than the one asked for (see reclaim_detail)."""
+    return reclaim_detail(m, sent)["reclaim_mb"]
+
+
+def _reclaim_note(d: dict) -> str:
+    inf = d.get("inflight")
+    return (f"loaded {d['ps_mb'] / 1024:.1f} GB (api/ps), runners {d['runner_mb'] / 1024:.1f} GB"
+            f"{' (est.)' if d.get('estimate') else ''}, inflight {inf if inf is not None else '?'}, "
+            f"reclaimable {d['reclaim_mb'] / 1024:.1f} GB, max_loaded {d.get('max_loaded') if d.get('max_loaded') is not None else '?'}")
 
 
 def _with_reclaim(gpus: list, mb: float) -> list:
@@ -328,14 +369,17 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
                 c, w = _fits(cards, size_gb, k["hot_c"], resident=resident)
                 return None, c, w
             win, card, why = fit(m.get("gpus"))
-            reclaim = 0.0 if resident else _reclaimable_mb(m, sent)
+            detail = None if resident else reclaim_detail(m, sent)
+            reclaim = detail["reclaim_mb"] if detail else 0.0
             if why and reclaim > 0:
                 # fits once Ollama evicts the idle model(s) it holds: eligible, ranked after PCs that fit as they are
                 w2, c2, why2 = fit(_with_reclaim(m.get("gpus"), reclaim))
                 if why2 is None:
                     win, card, why, evict = w2, c2, None, True
                 else:
-                    why = f"{why2} (counting {reclaim / 1024:.1f} GB held by idle models)"
+                    why = f"{why2} (counting {reclaim / 1024:.1f} GB held by idle models; {_reclaim_note(detail)})"
+            elif why and detail and (detail["ps_mb"] or detail["runner_mb"] or detail["estimate"] or m.get("loaded")):
+                why = f"{why} ({_reclaim_note(detail)})"
         if why:
             skipped[name] = why
             continue

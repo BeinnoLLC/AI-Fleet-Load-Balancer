@@ -45,7 +45,8 @@ DEFAULT_IGNORE = (
 # cmdline fragments that mark non-human GPU work
 DEFAULT_IGNORE_CMD = ("comfyui", "hermes-speech", "hermes-voice", ".hermes-voice", "hermes_voice", "voice-server",
                       "ollama", "llama-server", "openjev", "fleet-agent", "hex service",
-                      "/.hermes/", "hermes-agent", "hermes_cli", "hermes gateway")
+                      "/.hermes/", "hermes-agent", "hermes_cli", "hermes gateway",
+                      "strata")   # our own AI (Strata server on Raider :8092): never a human using the GPU
 DEFAULT_DENY = ("steam", "steamwebhelper", "blender", "obs", "vlc", "mpv", "kdenlive",
                 "davinci", "resolve", "premiere", "handbrake", "godot", "unity", "unrealeditor",
                 "wine", "proton", "lutris", "retroarch", "minecraft", "java-game")

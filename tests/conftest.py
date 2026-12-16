@@ -13,7 +13,7 @@ import tempfile
 
 import pytest
 
-_ENV_KEYS = ("JEV_EVENT_DB", "FLEET_STATE_DIR", "FLEET_STAGING_EVENT_DB", "FLEET_BADGES_DB")
+_ENV_KEYS = ("JEV_EVENT_DB", "FLEET_STATE_DIR", "FLEET_STAGING_EVENT_DB", "FLEET_BADGES_DB", "FLEET_ALERT_OUTBOX", "FLEET_ALERT_STATE")
 _saved = {k: os.environ.get(k) for k in _ENV_KEYS}
 _tmp = tempfile.mkdtemp(prefix="ojl-tests-")
 os.environ["JEV_EVENT_DB"] = os.path.join(_tmp, "events.db")
@@ -21,6 +21,9 @@ os.environ["FLEET_STATE_DIR"] = os.path.join(_tmp, "fleet-state")
 os.environ["FLEET_STAGING_EVENT_DB"] = os.path.join(_tmp, "staging-events.db")
 os.environ["FLEET_BADGES_DB"] = os.path.join(_tmp, "badges.db")
 os.makedirs(os.environ["FLEET_STATE_DIR"], exist_ok=True)
+# fleet_alerts: never Donna's real outbox from a test (a missing outbox directory keeps the notifier off)
+os.environ["FLEET_ALERT_OUTBOX"] = os.path.join(_tmp, "no-outbox", "outbox.md")
+os.environ["FLEET_ALERT_STATE"] = os.path.join(_tmp, "alerts.json")
 
 
 def _cleanup():

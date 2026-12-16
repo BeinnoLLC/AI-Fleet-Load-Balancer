@@ -79,13 +79,59 @@ def log(m):
     print(f"nodeagent: {m}", file=sys.stderr, flush=True)
 
 
-def smi_gpus() -> list:
+def _smi_exe() -> str:
     exe = "nvidia-smi"
     if fp.IS_WIN:
         for p in (r"C:\Windows\System32\nvidia-smi.exe", r"C:\Program Files\NVIDIA Corporation\NVSMI\nvidia-smi.exe"):
             if os.path.exists(p):
                 exe = p
                 break
+    return exe
+
+
+def parse_compute_apps(text: str) -> list:
+    """nvidia-smi --query-compute-apps=pid,process_name,used_memory (csv,noheader,nounits) -> [{pid, name, used_mb}].
+    name is the executable's base name only (no user paths); used_mb is None where the driver says [N/A] (WDDM)."""
+    out = []
+    for row in (text or "").strip().splitlines():
+        p = [x.strip() for x in row.split(",")]
+        if len(p) < 3:
+            continue
+        try:
+            pid = int(p[0])
+        except ValueError:
+            continue
+        name = ",".join(p[1:-1]).replace("\\", "/").rsplit("/", 1)[-1][:60]
+        try:
+            used = float(p[-1])
+        except ValueError:
+            used = None
+        out.append({"pid": pid, "name": name, "used_mb": used})
+    return out[:32]
+
+
+def smi_compute_procs() -> list:
+    """Per-process GPU memory (admission counts idle Ollama runners as reclaimable on MAX_LOADED_MODELS=1 PCs)."""
+    try:
+        o = subprocess.run([_smi_exe(), "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=10).stdout
+    except Exception:
+        return []
+    return parse_compute_apps(o)
+
+
+def max_loaded_models(cfg: dict | None = None):
+    """OLLAMA_MAX_LOADED_MODELS the PC's Ollama runs with (enroll.ps1 sets it in the env both are started from)."""
+    raw = os.environ.get("OLLAMA_MAX_LOADED_MODELS") or (cfg or {}).get("OLLAMA_MAX_LOADED_MODELS")
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def smi_gpus() -> list:
+    exe = _smi_exe()
     try:
         o = subprocess.run([exe, "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu", "--format=csv,noheader,nounits"],
                            capture_output=True, text=True, timeout=10).stdout
@@ -212,9 +258,10 @@ class Agent:
             ok = True
         local = [{"name": m["name"], "size": m.get("size"), "digest": m.get("digest")} for m in tags]
         gpus = json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus()
+        procs = json.loads(self.cfg["FLEET_FAKE_GPU_PROCS"]) if self.cfg.get("FLEET_FAKE_GPU_PROCS") else (smi_compute_procs() if gpus else [])
         return {"models": local, "model_inventory_source": "own_ollama", "model_inventory_status": "verified" if ok else "unavailable",
                 "model_inventory_at": collected_at, "model_inventory_age_s": time.monotonic() - collected_mono if collected_mono is not None else None, "model_inventory_error": inventory_error,
-                "loaded": loaded, "gpus": gpus, "yielded": self.yielded,
+                "loaded": loaded, "gpus": gpus, "gpu_procs": procs, "max_loaded_models": max_loaded_models(self.cfg), "yielded": self.yielded,
                 "yield_reason": self.yield_reason, "yield_until": getattr(self, "yield_until", None), "version": VERSION, "uptime_s": uptime_s(), "ollama_ok": ok, "user": os.environ.get("USERNAME") or os.environ.get("USER"),
                 "warm": dict(getattr(self, "warm_status", {}) or {}), "node_version": dict(getattr(self, "node_version", {}) or {}),
                 "nas_mode": bool(getattr(self, "nas_mode", False)),
@@ -400,6 +447,7 @@ class Agent:
 
     def vram_gb(self) -> float:
         gpus = json.loads(self.cfg.get("FLEET_FAKE_GPUS", "[]")) or smi_gpus()
+        procs = json.loads(self.cfg["FLEET_FAKE_GPU_PROCS"]) if self.cfg.get("FLEET_FAKE_GPU_PROCS") else (smi_compute_procs() if gpus else [])
         return max([float(g.get("memory_total_mb") or 0) for g in gpus] + [0.0]) / 1024.0
 
     def pick_warm(self, inventory: list, vram: float) -> tuple[str | None, str]:

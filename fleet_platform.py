@@ -83,6 +83,10 @@ def host_stats(extra_paths=()) -> dict:
             pass
     st["disk"] = disks
     try:
+        st["root_free_mb"] = int(shutil.disk_usage("/").free // (1024 * 1024))   # exact; disk[...] is rounded to 0.1 GB
+    except OSError:
+        pass
+    try:
         mem = {}
         with open("/proc/meminfo") as fh:
             for line in fh:

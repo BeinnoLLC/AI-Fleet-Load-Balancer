@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,6 +27,24 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_CHANNELS = ("site-controller", "home-sonic", "home-vulcan")
 TEST_CMD = ["-m", "pytest", "-q", "-p", "no:cacheprovider", "--ignore=tests/test_load_fleet.py"]
+RERUN_CMD = ["-m", "pytest", "-q", "-p", "no:cacheprovider"]
+MAX_RERUN_IDS = 25          # more failures than this is not flakiness: no rerun
+SUMMARY_RE = re.compile(r"^=*\s*(?:\d+ (?:failed|passed|errors?|skipped|xfailed|xpassed|warnings?|deselected)[, ]*)+.*\bin [\d.]+s\b.*$")
+FAIL_RE = re.compile(r"^(FAILED|ERROR) (\S+)")
+
+
+def parse_pytest(out: str) -> tuple[list, str]:
+    """-> (failed/errored test ids in order, pytest's own summary line). Output mixes stderr noise (log lines of the
+    code under test), so the summary is found by shape, not by position."""
+    ids, summary = [], ""
+    for ln in out.splitlines():
+        t = ln.strip()
+        m = FAIL_RE.match(t)
+        if m and m.group(2) not in ids:
+            ids.append(m.group(2))
+        if SUMMARY_RE.match(t):
+            summary = t.strip("= ").strip()
+    return ids, summary[-300:]
 
 
 def sh(cmd, cwd=None, timeout=600, env=None):
@@ -36,11 +55,22 @@ def sh(cmd, cwd=None, timeout=600, env=None):
 class AutoPublisher:
     def __init__(self, repo: str, state_dir: str, fleet_state: str, python: str, branch: str = "main",
                  channels=DEFAULT_CHANNELS, runner=sh, now=time.time, test_timeout: float = 1800,
-                 github_repo: str | None = None, github_channels=()):
+                 github_repo: str | None = None, github_channels=(), notifier=None):
         self.repo, self.state_dir, self.fleet_state, self.python, self.branch = repo, state_dir, fleet_state, python, branch
         self.channels, self.run, self.now, self.test_timeout = tuple(channels), runner, now, test_timeout
         self.github_repo, self.github_channels = github_repo, tuple(c for c in github_channels if c in self.channels)
         os.makedirs(state_dir, exist_ok=True)
+        self.notifier = notifier
+
+    def alert(self, kind: str, text: str, lines=()):
+        """Donna outbox note via fleet_alerts (main() passes the notifier; off unless its outbox directory exists;
+        one per kind per 6 h). No notifier (library use, tests): nothing is sent."""
+        if self.notifier is None:
+            return
+        try:
+            self.notifier.notify(kind, text, lines)
+        except Exception as e:
+            print(f"autopublish: alert failed: {type(e).__name__}", file=sys.stderr)
 
     def log(self, event: str, **kw):
         rec = {"ts": round(self.now(), 1), "event": event, **kw}
@@ -83,14 +113,37 @@ class AutoPublisher:
             os.symlink(venv, os.path.join(dest, ".venv"))   # some tests start the front with ./.venv/bin/python
 
     def test(self, src: str) -> tuple[bool, str]:
+        """Full suite; on failure rerun ONLY the failed ids once. Both passing -> flaky pass (logged).
+        self.last_test keeps {failed, summary, flaky} for the caller's log/state."""
         env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
         env.pop("FLEET_ROLE", None)
+        self.last_test = {"failed": [], "summary": "", "flaky": []}
         try:
             rc, out = self.run([self.python, *TEST_CMD], cwd=src, timeout=self.test_timeout, env=env)
         except subprocess.TimeoutExpired:
+            self.last_test["summary"] = "tests timed out"
             return False, "tests timed out"
-        tail = [ln for ln in out.strip().splitlines() if ln.strip()][-1:] or [""]
-        return rc == 0, tail[0][-300:]
+        ids, summary = parse_pytest(out)
+        if not summary:
+            summary = ([ln for ln in out.strip().splitlines() if ln.strip()][-1:] or [""])[0][-300:]
+        self.last_test.update(failed=ids, summary=summary)
+        if rc == 0:
+            return True, summary
+        if not ids or len(ids) > MAX_RERUN_IDS:
+            return False, summary
+        self.log("tests_rerun", ids=ids, summary=summary)
+        try:
+            rrc, rout = self.run([self.python, *RERUN_CMD, *ids], cwd=src, timeout=min(self.test_timeout, 900), env=env)
+        except subprocess.TimeoutExpired:
+            return False, summary
+        rids, rsummary = parse_pytest(rout)
+        if rrc == 0:
+            self.last_test["flaky"] = ids
+            self.log("tests_flaky_pass", ids=ids, first_summary=summary, rerun_summary=rsummary)
+            return True, f"flaky-pass: {len(ids)} failed then passed on rerun ({summary})"[:300]
+        self.last_test["failed"] = rids or ids
+        self.last_test["rerun_summary"] = rsummary
+        return False, summary
 
     def publish(self, src: str, commit: str, tmp: str) -> dict:
         sys.path.insert(0, src)   # build with the exported commit's own code
@@ -136,12 +189,16 @@ class AutoPublisher:
         try:
             self.export(commit, src)
             ok, tail = self.test(src)
+            lt = getattr(self, "last_test", None) or {}
             if not ok:
-                st.update(failed_commit=commit, failed_tail=tail, failed_ts=self.now())
+                st.update(failed_commit=commit, failed_tail=tail, failed_ts=self.now(), failed_ids=lt.get("failed", [])[:50])
                 self.save(st)
-                self.log("tests_failed", commit=commit[:12], tail=tail)
-                return {"result": "tests-failed", "commit": commit[:12], "tail": tail}
-            self.log("tests_passed", commit=commit[:12], tail=tail)
+                self.log("tests_failed", commit=commit[:12], tail=tail, summary=lt.get("summary", tail),
+                         failed=lt.get("failed", [])[:50], rerun_summary=lt.get("rerun_summary"))
+                self.alert("autopublish_failed", f"fleet auto-publish: tests failed for main {commit[:12]} ({lt.get('summary') or tail}); nothing was published",
+                           [f"failed: {x}" for x in lt.get("failed", [])[:6]])
+                return {"result": "tests-failed", "commit": commit[:12], "tail": tail, "failed": lt.get("failed", [])[:50]}
+            self.log("tests_passed", commit=commit[:12], tail=tail, **({"flaky": lt["flaky"]} if lt.get("flaky") else {}))
             if dry_run:
                 return {"result": "would-publish", "commit": commit[:12], "channels": list(self.channels)}
             vers = self.publish(src, commit, tmp)
@@ -155,6 +212,7 @@ class AutoPublisher:
             return res
         except Exception as e:
             self.log("error", commit=commit[:12], error=str(e)[:300])
+            self.alert("autopublish_failed", f"fleet auto-publish errored for main {commit[:12]}: {str(e)[:200]}")
             return {"result": "error", "commit": commit[:12], "error": str(e)[:300]}
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -173,7 +231,20 @@ class AutoPublisher:
                 r = {"result": "error", "error": str(e)[:300]}
             out[ch] = r
             self.log("github_" + r["result"].replace("-", "_"), channel=ch, version=vers[ch], **{k: v for k, v in r.items() if k in ("tag", "error")})
+        bad = {ch: r for ch, r in out.items() if r.get("result") == "error"}
+        if bad:
+            self.alert("github_upload_failed", f"fleet auto-publish: GitHub upload failed for {', '.join(sorted(bad))} (the hub release is published; "
+                       "site controllers on FLEET_UPDATE_SOURCE=github stay on the old version)",
+                       [f"{ch}: {str(r.get('error') or '')[:200]}" for ch, r in sorted(bad.items())])
         return out
+
+
+def _notifier():
+    try:
+        import fleet_alerts
+        return fleet_alerts.Notifier()
+    except Exception:
+        return None
 
 
 def main(argv=None) -> int:
@@ -190,7 +261,8 @@ def main(argv=None) -> int:
     ap.add_argument("--github-channels", default="", help="comma list of channels to copy to GitHub releases (default: none)")
     a = ap.parse_args(argv)
     res = AutoPublisher(a.repo, a.state_dir, a.fleet_state, a.python, a.branch, [c for c in a.channels.split(",") if c],
-                        github_repo=a.github_repo, github_channels=[c for c in a.github_channels.split(",") if c]).once(a.dry_run, a.force)
+                        github_repo=a.github_repo, github_channels=[c for c in a.github_channels.split(",") if c],
+                        notifier=None if a.dry_run else _notifier()).once(a.dry_run, a.force)
     print(json.dumps(res))
     return 0 if res["result"] in ("unchanged", "published", "would-publish", "skipped-failed") else 1
 

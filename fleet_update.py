@@ -1,7 +1,7 @@
 """Release bundles: build (hub side), check / verify / swap / health-check / rollback (node side).
 
 Layout on a controller/node:
-  <APP_ROOT>/releases/<version>/   unpacked bundles (kept: current, previous, 1 more)
+  <APP_ROOT>/releases/<version>/   unpacked bundles (kept: current and previous only)
   <APP_ROOT>/current -> releases/<version>     atomic symlink swap
   <APP_ROOT>/previous -> releases/<version>    what rollback restores
   <DATA_DIR>/state.json            last_update, bad_versions
@@ -39,7 +39,7 @@ CHANNELS = {
         "fleet_nodeagent.py", "fleet_vramfit.py", "fleet_diagnostic.py", "fleet_idle.py", "user_gpu.py", "postinstall.py",
         "fleet-pkg/windows/enroll.ps1", "fleet-pkg/windows/enroll-gizmo.ps1", "fleet-pkg/phase2/openjev-fleet-site.service", "fleet-pkg/phase2/SWARM-TAB.md",
         "fleet-pkg/phase1/openjev-fleet-update.timer",
-        "fleet_site_profiles.py",
+        "fleet_site_profiles.py", "fleet_alerts.py",
     ],
     # sonic (push host, user units): the GPU reporter + the LAN proxy its routing goes through, plus the updater itself
     "home-sonic": [
@@ -52,7 +52,10 @@ CHANNELS = {
     "home-vulcan": ["VERSION"],
 }
 HOME_PREFIX = "home-"
-KEEP_RELEASES = 3
+KEEP_RELEASES = 2          # current + previous (2026-12-16: the site VM root fs was 98% full)
+# Refuse to download/unpack a release unless the release fs keeps this much free after it (MB) + 2x the bundle size
+# (zip in staging + unpacked tree). site.env FLEET_UPDATE_MIN_FREE_MB overrides.
+MIN_FREE_MB = 600
 GITHUB_API = "https://api.github.com"
 DEFAULT_GITHUB_REPO = "BeinnoLLC/AI-Fleet-Load-Balancer"
 UPDATE_SOURCES = ("hub", "github")
@@ -244,16 +247,67 @@ def install_bundle(zip_path: str, manifest: dict) -> str:
     return final
 
 
-def prune(keep: int = KEEP_RELEASES) -> None:
+def prune(keep: int = KEEP_RELEASES, partial_age_s: float = 3600.0) -> list:
+    """Keep the releases current and previous point at, nothing else. Without those links (fresh box) the newest
+    `keep` directories stay. `.partial` leftovers of a crashed unpack older than `partial_age_s` go too.
+    Returns the removed directory names."""
     rel, cur, prev = _paths()
-    keepset = {link_target(cur), link_target(prev)}
+    keepset = {x for x in (link_target(cur), link_target(prev)) if x}
     try:
-        dirs = sorted((d for d in os.listdir(rel) if not d.endswith(".partial")), key=lambda d: os.path.getmtime(os.path.join(rel, d)), reverse=True)
+        names = os.listdir(rel)
     except OSError:
-        return
-    for d in dirs[keep:]:
-        if d not in keepset:
-            shutil.rmtree(os.path.join(rel, d), ignore_errors=True)
+        return []
+    removed = []
+    now = time.time()
+    for d in names:
+        p = os.path.join(rel, d)
+        if d.endswith(".partial"):
+            try:
+                if now - os.path.getmtime(p) > partial_age_s:
+                    shutil.rmtree(p, ignore_errors=True)
+                    removed.append(d)
+            except OSError:
+                pass
+    dirs = sorted((d for d in names if not d.endswith(".partial") and os.path.isdir(os.path.join(rel, d))),
+                  key=lambda d: os.path.getmtime(os.path.join(rel, d)), reverse=True)
+    if keepset:
+        drop = [d for d in dirs if d not in keepset]
+    else:
+        drop = dirs[keep:]
+    for d in drop:
+        shutil.rmtree(os.path.join(rel, d), ignore_errors=True)
+        removed.append(d)
+    return removed
+
+
+def free_mb(path: str) -> float | None:
+    """Free MB on the filesystem holding `path` (walks up to the nearest existing parent); None if unknown."""
+    p = os.path.abspath(path)
+    while p and not os.path.exists(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    try:
+        return shutil.disk_usage(p).free / (1024 * 1024)
+    except OSError:
+        return None
+
+
+def disk_guard(cfg: dict, bundle_size: int) -> str | None:
+    """None when there is room to download + unpack a bundle of `bundle_size` bytes, else a 'low disk: ...' reason.
+    Checks the release fs and the staging fs (they may differ)."""
+    try:
+        floor = float(cfg.get("FLEET_UPDATE_MIN_FREE_MB") or MIN_FREE_MB)
+    except (TypeError, ValueError):
+        floor = MIN_FREE_MB
+    need = floor + 2 * max(0, int(bundle_size or 0)) / (1024 * 1024)
+    rel, _, _ = _paths()
+    for label, path in (("release", rel), ("staging", os.path.join(fp.DATA_DIR, "staging"))):
+        free = free_mb(path)
+        if free is not None and free < need:
+            return f"low disk: {label} fs has {free:.0f} MB free, need {need:.0f} MB (floor {floor:.0f} MB + 2x bundle)"
+    return None
 
 
 def site_expected() -> bool:
@@ -418,6 +472,16 @@ def _update(cfg: dict, force: bool = False, version: str | None = None, restart=
     if dry_run:
         return {"result": "available", "version": m["version"], "current": cur.get("version"), "source": source}
     rel, curlink, prevlink = _paths()
+    low = disk_guard(cfg, int(m.get("size") or 0))
+    if low:
+        prune()                                    # make what room we can for the next check
+        low = disk_guard(cfg, int(m.get("size") or 0))
+    if low:
+        st = fc.load_state()
+        st["last_update"] = {"ts": time.time(), "result": "skipped", "reason": low, "to": m["version"], "from": cur.get("version")}
+        fc.save_state(st)
+        fc.log(f"update to {m['version']} skipped: {low}")
+        return {"result": "error", "error": low, "low_disk": True}
     stage = os.path.join(fp.DATA_DIR, "staging")
     os.makedirs(stage, exist_ok=True)
     zpath = os.path.join(stage, f"{m['version']}.zip")
