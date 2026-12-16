@@ -1748,27 +1748,39 @@ const PUBLIC_VIEW=/(^|\.)beinno\.com$/i.test(location.hostname);
 async function loadPlacement(){
   try{const r=await fetch('/gpu/models/matrix',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);PM=await r.json()}catch(e){setText($('#pnote'),'Matrix unavailable: '+e.message);return}
   renderPlacement();
-  clearTimeout(PMT);if($('#placement').open&&(PM.jobs||[]).some(j=>j.state==='running'||PM.site&&PM.site.pending_list))PMT=setTimeout(loadPlacement,4000);
+  clearTimeout(PMT);if($('#placement').open&&((PM.jobs||[]).some(j=>j.state==='running'||PM.site&&PM.site.pending_list)||(PM.columns||[]).some(c=>c.applies_at_restart)))PMT=setTimeout(loadPlacement,(PM.columns||[]).some(c=>c.applies_at_restart)?15000:4000);
 }
 function pmCanManage(){return PM&&PM.can_manage&&!PUBLIC_VIEW}
 function pmCell(r,c){
   const x=r.cells[c.id]||{},fit=x.fits===true?'<span class="pill p-ok" title="'+esc(x.fit_reason)+'">fits</span>':x.fits===false?'<span class="pill p-bad" title="'+esc(x.fit_reason)+'">too big</span>':'<span class="pill p-dim" title="'+esc(x.fit_reason||'')+'">fit ?</span>';
-  const inst=x.installed?'<span class="pill p-info">installed</span>':'<span class="muted">—</span>';
+  const inst=(x.installed?'<span class="pill p-info">installed</span>':'<span class="muted">—</span>')+(c.kind==='cafe_pc'&&x.live?' <span class="pill p-ok" title="the PC\'s own Ollama lists it now">live</span>':'');
   let btn='';
   if(c.manageable){const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"';
     btn=x.installed?`<button class="chipbtn pm-act" data-act="remove" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}"${dis}>Remove</button>`
                    :`<button class="chipbtn pm-act" data-act="install" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}" data-fits="${x.fits===false?'0':'1'}"${dis}>Install</button>`}
   return `<td data-label="${esc(c.label)}"><div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center">${inst}${fit}${btn}</div></td>`;
 }
+/* one cafe PC column header: state, folder, own set or group, pending restart, own-set / back-to-group buttons */
+function pmPcHead(c){
+  const st=!c.online?'offline':c.busy?'busy: '+(c.busy_reason||''):'idle';
+  const lim=c.limit_bytes?' · fit ≤ '+(c.limit_bytes/1e9).toFixed(2)+' GB':'';
+  const fol=c.follows==='own'?'own set':c.follows==='returning'?'returning to cafe-'+(c.group||'?'):c.follows==='group'?'follows cafe-'+(c.group||'?'):'set unknown';
+  const rs=c.restart||null,pend=c.applies_at_restart?`<span class="sub" style="color:var(--warning)" title="${esc(rs?(rs.state||'')+': '+(rs.reason||''):'the PC picks its folder when its node restarts')}">${c.retiring?'returning to group ':''}(applies at next restart)${rs&&rs.state?' '+esc(rs.state):''}</span>`:(c.retiring?'<span class="sub" style="color:var(--warning)">old folder being deleted</span>':'');
+  const old=c.site_supports===false&&c.note?`<span class="sub" style="color:var(--warning)">${esc(c.note)}</span>`:'';
+  const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"';
+  const btn=c.can_own?`<button class="chipbtn pm-pc" data-mode="own" data-pc="${esc(c.pc)}" data-group="${esc(c.group||'')}" data-cancel="${c.retiring?'1':''}"${dis}>${c.retiring?'Cancel return':'Own model set'}</button>`
+           :c.can_group?`<button class="chipbtn pm-pc" data-mode="group" data-pc="${esc(c.pc)}" data-group="${esc(c.group||'')}"${dis}>Back to group</button>`:'';
+  return `<span class="sub">${esc(st)}</span><span class="sub">${c.vram_mb?Math.round(c.vram_mb/1024)+' GB':'VRAM ?'}${esc(lim)}</span><span class="sub">${esc(fol)} · uses ${esc(c.folder||'?')}</span>${pend}${old}${btn?'<div style="margin-top:.2rem">'+btn+'</div>':''}`;
+}
 function renderPlacement(){
   const m=PM;if(!m)return;
   const cols=m.columns||[],q=($('#psearch').value||'').toLowerCase(),oi=$('#pinst').checked,ou=$('#punsloth').checked;
   const rows=(m.rows||[]).filter(r=>(!q||r.model.toLowerCase().includes(q))&&(!oi||Object.values(r.cells).some(c=>c.installed))&&(!ou||r.unsloth));
-  setHTML($('#pt thead'),'<tr><th>Model</th><th class="r">Size</th><th>Quant</th>'+cols.map(c=>`<th title="${esc([c.kind,c.pcs,c.vram_mb?Math.round(c.vram_mb/1024)+' GB VRAM':'VRAM unknown',c.limit_reason,c.note].filter(Boolean).join(' · '))}">${esc(c.label)}${c.kind==='llama_server'?'<span class="sub">read-only</span>':c.kind==='cafe'?'<span class="sub">cafe</span>':''}${c.online?'':'<span class="sub">offline</span>'}</th>`).join('')+'</tr>');
+  setHTML($('#pt thead'),'<tr><th>Model</th><th class="r">Size</th><th>Quant</th>'+cols.map(c=>`<th title="${esc([c.kind,c.pcs,c.gpu,c.vram_mb?Math.round(c.vram_mb/1024)+' GB VRAM':'VRAM unknown',c.limit_reason,c.models_path?'runs from '+c.models_path:'',c.note].filter(Boolean).join(' · '))}">${esc(c.label)}${c.kind==='llama_server'?'<span class="sub">read-only</span>':c.kind==='cafe'?'<span class="sub">cafe</span>':''}${c.kind==='cafe_pc'?pmPcHead(c):(c.online?'':'<span class="sub">offline</span>')}</th>`).join('')+'</tr>');
   setHTML($('#pt tbody'),rows.map(r=>`<tr><td data-label="Model">${modelBadge(r.model)}${r.unsloth?' <span class="pill p-vio">Unsloth</span>':''}${r.in_main_store?' <span class="pill p-dim" title="in the cafe NAS main store">NAS</span>':''}</td><td class="r num" data-label="Size">${r.size_gb==null?'—':r.size_gb+' GB'}</td><td data-label="Quant">${esc(r.quant||'—')}</td>${cols.map(c=>pmCell(r,c)).join('')}</tr>`).join('')||`<tr><td colspan="${3+cols.length}" class="empty">No models match.</td></tr>`);
   const s=m.site||{};
   setText($('#pnote'),`${rows.length} model(s) · cafe inventory ${s.inventory_at?new Date(s.inventory_at*1000).toLocaleTimeString():'not received yet'}${s.pending_list?' (refresh requested)':''}${s.free_gb!=null?' · NAS free '+s.free_gb+' GB':''}`);
-  setText($('#pmanage'),pmCanManage()?'Install pulls on that host (cafe groups: pulled into the NAS main store if missing, then linked into the profile; the PCs see it within seconds). Fit = size × 1.2 + 1.5 GB against that GPU.':'View-only: '+(PUBLIC_VIEW?'model changes are not available on the public dashboard.':(m.manage_note||'not allowed from here')));
+  setText($('#pmanage'),pmCanManage()?'Install pulls on that host (cafe groups: pulled into the NAS main store if missing, then linked into the profile; the PCs see it within seconds). A cafe PC column is managed once it has its own model set; changing its set applies at its next restart, done for you when it is idle. Fit = size × 1.2 + 1.5 GB against that GPU.':'View-only: '+(PUBLIC_VIEW?'model changes are not available on the public dashboard.':(m.manage_note||'not allowed from here')));
   setHTML($('#pjobs'),(m.jobs||[]).slice().reverse().map(j=>{const pct=j.total?Math.round(100*(j.completed||0)/j.total)+'%':'';const cls=j.state==='done'?'p-ok':j.state==='failed'?'p-bad':'p-warn';
     return `<div style="margin:.2rem 0"><span class="pill ${cls}">${esc(j.state)}</span> ${esc(j.action)} ${esc(j.model)} on ${esc(j.target)} <span class="muted">${esc(j.status||'')} ${pct}${j.error?' · '+esc(j.error):''}</span></div>`}).join(''));
 }
@@ -1776,15 +1788,22 @@ async function pmPost(url,body){const r=await fetch(url,{method:'POST',headers:{
 $('#placement').addEventListener('toggle',()=>{if($('#placement').open)loadPlacement()});
 $('#prefresh').onclick=loadPlacement;['#psearch','#pinst','#punsloth'].forEach(s=>$(s).addEventListener('input',renderPlacement));
 $('#pt').addEventListener('click',async ev=>{
+  const p=ev.target.closest('.pm-pc');
+  if(p){if(p.disabled||!pmCanManage())return;const d=p.dataset,body={pc:d.pc,mode:d.mode};
+    if(d.mode==='own'&&!d.cancel&&!window.confirm(`Give ${d.pc} its own model set?\n\nIt starts as a copy of cafe-${d.group} (hardlinks, no extra space). Installs and removes on ${d.pc} then change only this PC. It applies when the PC's node restarts: the site re-runs it once it is idle (no customer, no request).`))return;
+    if(d.mode==='group'){if(!window.confirm(`Put ${d.pc} back on its group cafe-${d.group}?\n\nThe PC keeps its own set until its node is re-run (done when it is idle), then its own folder (profiles/pc-${d.pc}: manifests and blob links; the NAS main store is never touched) is deleted. That deletion cannot be undone; until the re-run you can cancel.`))return;body.confirm=true}
+    p.disabled=true;const [r,j]=await pmPost('/gpu/models/pc-profile',body);
+    setText($('#pnote'),r.ok?(j.already?j.note:`${d.mode==='own'?'Own model set':'Back to group'} for ${d.pc} started: ${j.note||''}`):'Not started: '+(j.error||'HTTP '+r.status));
+    loadPlacement();return}
   const b=ev.target.closest('.pm-act');if(!b||b.disabled||!pmCanManage())return;
-  const d=b.dataset,key=d.kind==='cafe'?'group':'host',body={[key]:d.col,model:d.model};
+  const d=b.dataset,key=d.kind==='cafe'?'group':d.kind==='cafe_pc'?'pc':'host',body={[key]:d.kind==='cafe_pc'?d.col.replace(/^pc-/,''):d.col,model:d.model};
   if(d.act==='install'){
     if(d.fits==='0'&&!window.confirm(`${d.model} does not fit ${d.col} by the VRAM rule. Install anyway?`))return;
     if(d.fits==='0')body.force=true;
     b.disabled=true;const [r,j]=await pmPost('/gpu/models/install',body);
     setText($('#pnote'),r.ok?(j.already?j.note:`Install of ${d.model} on ${d.col} started.`):'Not started: '+(j.error||'HTTP '+r.status));
   }else{
-    if(!window.confirm(`Remove ${d.model} from ${d.col}?\n\nThis deletes the model from that ${d.kind==='cafe'?'cafe profile store (the PCs lose it within seconds)':'host'} and cannot be undone.`))return;
+    if(!window.confirm(`Remove ${d.model} from ${d.col}?\n\nThis deletes the model from that ${d.kind==='cafe'?'cafe profile store (the PCs lose it within seconds)':d.kind==='cafe_pc'?'PC\'s own model set (it loses it within seconds)':'host'} and cannot be undone.`))return;
     body.confirm=true;b.disabled=true;let [r,j]=await pmPost('/gpu/models/remove',body);
     if(r.status===409&&j.can_override){
       const msg=`${d.model} is named in ${j.hermes_ref_count||(j.hermes_refs||[]).length} Hermes config file(s), e.g.\n${(j.hermes_refs||[]).slice(0,5).join('\n')}\n\nStill installed on: ${(j.still_installed_on||[]).join(', ')||'nothing else'}.\n\nRemove anyway?`;

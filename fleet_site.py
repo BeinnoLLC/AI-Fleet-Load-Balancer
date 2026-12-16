@@ -30,6 +30,7 @@ import fleet_platform as fp
 import fleet_vramfit as vf
 import fleet_site_pcactivity
 import fleet_site_pcmodels
+import fleet_site_pcprofile
 
 log = logging.getLogger("fleet_site")
 def _request_max_s() -> float:
@@ -503,6 +504,7 @@ class Site:
                     p["ip"] = ip
                     p.setdefault("port", port)
         fleet_site_pcmodels.note_sync(self, name, status)   # outside the lock: it takes site.lock itself
+        fleet_site_pcprofile.tick(self, name)   # per-PC model folder: re-run when idle (its job rides this reply)
         jobs = [j for j in self.jobs.values() if j["node"] == name and j["status"] == "queued"]
         for j in jobs:
             j["status"] = "sent"
@@ -716,11 +718,13 @@ class Site:
             rollout = self.rollout_view()
         except Exception as e:
             log.warning("asset rollout: %s", e)
+        fleet_site_pcprofile.sweep(self)   # back-to-group folders of PCs that stopped syncing (throttled)
         gp, models, slots, nodes, ygl = [], {}, 0, [], 0
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
             nodes.append({"name": n, "online": on, "yielded": y, "vram_gb": p.get("vram_gb")} | self._node_extra(n)
-                         | fleet_site_pcmodels.node_fields(self, n) | fleet_site_pcactivity.node_fields(self, n))
+                         | fleet_site_pcmodels.node_fields(self, n) | fleet_site_pcactivity.node_fields(self, n)
+                         | fleet_site_pcprofile.node_fields(self, n))
             if not (on and p.get("ollama_ok") is True and self.inventory_routing(p) != "blocked"):
                 continue
             if y:
@@ -734,7 +738,7 @@ class Site:
         present = {r["name"] for r in nodes}
         for row in self.pc_list():
             if row["name"] not in present:
-                nodes.append(row)
+                nodes.append(row | fleet_site_pcprofile.node_fields(self, row["name"]))
                 present.add(row["name"])
         for name, g in self.gizmo.items():
             if name not in present and not any(self._gz(n) is g for n in present):

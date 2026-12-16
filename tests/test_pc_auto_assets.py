@@ -543,6 +543,9 @@ def test_enroll_selects_the_nas_profile_store():
     ps = open(os.path.join(ROOT, "fleet-pkg", "windows", "enroll.ps1"), encoding="utf-8").read()
     fn = ps[ps.index("function Select-ModelsPath"):ps.index("function Mount-Nas")]
     assert "'Z:\\ollama\\profiles\\pc-' + $pcName" in fn and "$r.name" in fn                 # per-PC override first
+    # a pc- folder marked .retire (returning to its group) is skipped before its manifests are looked at
+    assert "(Join-Path $own '.retire')" in fn and fn.index("(Join-Path $own '.retire')") < fn.index("(Join-Path $own 'manifests')")
+    assert "elseif (Test-Path -LiteralPath (Join-Path $own 'manifests'))" in fn
     assert "--query-gpu=memory.total" in fn and "($vram -le 4500) { $prof = '1660' }" in fn and "$prof = '3070'" in fn
     assert "'Z:\\ollama\\profiles\\' + $prof" in fn and "(Join-Path $pp 'manifests')" in fn
     assert '"nas profile={0} vram_mb={1} path={2}"' in fn and '"nas profile missing {0}, fallback Z:\\ollama"' in fn

@@ -24,6 +24,7 @@ import fleet_gizmo as fg
 import fleet_node as fn
 import fleet_platform as fp
 import fleet_site as fs_
+import fleet_site_pcprofile
 
 PORTS = {135: "rpc", 139: "netbios", 445: "smb", 5985: "winrm", 22: "ssh", 3389: "rdp"}
 
@@ -460,6 +461,8 @@ def make_handler(api: Api, edge: Edge | None = None, lan=False):
                 if p[:2] == ["v1", "pcs"] and method == "GET" and len(p) == 2:
                     return self._send(200, {"pcs": api.pcs(), "models_cached": s.prov_status, "site_range": api.pc_range, "disk": api.disk(),
                                             "discovered_at": api.disc["at"] or None})
+                if p == ["v1", "pcs", "known"] and method == "GET":       # enrolled PC names (profile_model pc_own)
+                    return self._send(200, {"pcs": fleet_site_pcprofile.known(s)})
                 if p[:2] == ["v1", "pcs"] and method == "POST" and len(p) == 3 and p[2] == "install-all":
                     return self._send(200, api.install(all_=True))
                 if p[:2] == ["v1", "pcs"] and method == "POST" and len(p) == 3 and p[2] == "rerun-all":
@@ -480,6 +483,13 @@ def make_handler(api: Api, edge: Edge | None = None, lan=False):
                         return self._send(200, api.remove(n))
                     if act == "rerun":
                         return self._send(200, api.rerun(n))
+                    if act == "restart-when-idle":   # per-PC model folder changed: re-run this PC once it is idle
+                        try:
+                            return self._send(200, fleet_site_pcprofile.schedule(s, n, str(body.get("want") or ""), by="api"))
+                        except KeyError:
+                            return self._send(404, {"error": "unknown PC"})
+                        except ValueError as e:
+                            return self._send(400, {"error": str(e)})
                     if act in ("update", "logs"):
                         j = s.add_job(n, "update_agent" if act == "update" else "collect_logs")
                         return self._send(200, {"ok": True, "job": j["id"]})

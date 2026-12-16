@@ -55,8 +55,8 @@ class MatrixTest(unittest.TestCase):
         self.cols = {c["id"]: c for c in self.m["columns"]}
 
     def test_columns(self):
-        self.assertEqual(list(self.cols), ["raider", "vulcan-g1", "sonic", "unsloth-cpu", "cafe-1660", "cafe-3070"])
-        self.assertNotIn("medianet-vm", self.cols)      # site controller: its PCs are the cafe groups
+        self.assertEqual(list(self.cols), ["raider", "vulcan-g1", "sonic", "unsloth-cpu", "cafe-1660", "cafe-3070", "pc-medianet1"])
+        self.assertNotIn("medianet-vm", self.cols)      # site controller: its PCs are the cafe groups + PC columns
         self.assertEqual(self.cols["unsloth-cpu"]["kind"], "llama_server")
         self.assertFalse(self.cols["unsloth-cpu"]["manageable"])
         self.assertTrue(self.cols["sonic"]["manageable"])
