@@ -5,11 +5,20 @@ GET  /gpu/models/matrix       rows = models (union of every host's own inventory
                               groups (cafe-1660, cafe-3070, one per profile directory on the NAS). Each cell:
                               installed, fits (size x 1.2 + 1.5 GB vs that host's / group's VRAM, fleet_vramfit),
                               and the row carries size, quant label and the "unsloth" flag.
-POST /gpu/models/install      {"host"|"group", "model", "force"?}: home Ollama host -> streamed /api/pull on that
+                              Plus one column per enrolled cafe PC (pc-<name>, from the site's state-frame nodes that
+                              reach the hub): online / busy, VRAM + fit limit, the folder it really uses (models_path),
+                              whether it follows its group or has its own set (profiles/pc-<name>), and "applies at
+                              next restart" while the folder it runs from is not the one it should use.
+POST /gpu/models/install      {"host"|"group"|"pc", "model", "force"?}: home Ollama host -> streamed /api/pull on that
                               host's Ollama; cafe group -> signed site op profile_model {action: add}. -> {"job": id}
-POST /gpu/models/remove       {"host"|"group", "model", "confirm": true, "override"?}: home host -> /api/delete;
-                              cafe group -> profile_model {action: remove}. Refused without confirm; 409 when a Hermes
+POST /gpu/models/remove       {"host"|"group"|"pc", "model", "confirm": true, "override"?}: home host -> /api/delete;
+                              cafe group -> profile_model {action: remove}. A PC (pc: medianet4) is managed only
+                              when it has its own set: the op then targets profiles/pc-<name> (applies live). Refused without confirm; 409 when a Hermes
                               config names the model, unless override.
+POST /gpu/models/pc-profile   {"pc", "mode": "own"}: profile_model pc_own (seeded from its group);
+                              {"pc", "mode": "group", "confirm": true}: profile_model pc_group (deletes only that PC's
+                              folder). The site then re-runs that PC's node once it is idle (no customer, nothing in
+                              flight) so it picks the folder again.
 GET  /gpu/models/jobs/{id}    progress of one job; GET /gpu/models/jobs lists recent ones.
 
 Security: the POST routes answer only direct LAN / loopback clients (FLEET_MODELS_LAN, default 192.168.1.0/24) and
@@ -32,6 +41,7 @@ import secrets
 import time
 
 import fleet_models as fm
+import fleet_site_pcprofile as fpp
 import fleet_site_profiles as fsp
 import fleet_vramfit as vf
 
@@ -174,6 +184,51 @@ def pending_site_list(commands: list) -> bool:
                and c.get("status") in ("queued", "delivered") for c in commands or [])
 
 
+def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
+    """Column for one cafe PC (a state-frame node of the site controller), or None for a row that is not an
+    enrolled PC (a Gizmo-only entry). Its folder: profiles/pc-<name> when the site inventory has it, else the GPU
+    group enroll.ps1 picks by VRAM; models_path is the folder the PC actually runs from."""
+    if not isinstance(mem, dict) or not isinstance(mem.get("name"), str):
+        return None
+    name = mem["name"]
+    if str(mem.get("node_id") or "").startswith("gizmo:"):
+        return None
+    valid = bool(fsp.PC_NAME_RE.match(name))
+    profs = (site_inv or {}).get("profiles") or {}
+    own_prof = fsp.PC_PREFIX + name
+    own = own_prof in profs if site_inv else None
+    vg = mem.get("vram_gb")
+    vram = round(float(vg) * 1024) if isinstance(vg, (int, float)) and not isinstance(vg, bool) and vg > 0 else None
+    mp = mem.get("models_path") if isinstance(mem.get("models_path"), str) else None
+    folder = fpp.folder_of(mp)
+    group = fsp.group_for_vram(vram) or (folder if folder in KNOWN_GROUPS or folder in profs and not fsp.is_pc_profile(folder) else None)
+    if own and (profs.get(own_prof) or {}).get("vram_mb"):
+        vram = vram or profs[own_prof]["vram_mb"]
+    profile = own_prof if own else group
+    limit, why = vf.max_model_bytes(vram, pc=True) if vram else (None, "VRAM unknown")
+    inflight = mem.get("inflight") if isinstance(mem.get("inflight"), int) else 0
+    customer = bool(mem.get("customer_active")) or bool((mem.get("gizmo") or {}).get("session"))
+    busy_reason = ("customer session" if customer else "request in flight" if inflight >= 1
+                   else (mem.get("yield_reason") or "yielded") if mem.get("yielded") else "")
+    pending = bool(site_inv is not None and folder and profile and folder != profile.lower())
+    rs = mem.get("profile_restart") if isinstance(mem.get("profile_restart"), dict) else None
+    note = ""
+    if not valid:
+        note = "PC name not supported for per-PC sets"
+    elif site_inv is None:
+        note = "no inventory from the site yet"
+    elif not own:
+        note = f"follows group cafe-{group}" if group else "group unknown (no VRAM reported)"
+    return {"id": f"pc-{name}", "label": name, "kind": "cafe_pc", "pc": name, "node": node,
+            "online": bool(mem.get("online")), "busy": bool(busy_reason) and bool(mem.get("online")), "busy_reason": busy_reason,
+            "vram_mb": vram, "limit_bytes": limit, "limit_reason": why, "gpu": mem.get("gpu"),
+            "models_path": mp, "folder": folder or None, "group": group, "own": own, "profile": profile,
+            "follows": None if own is None else ("own" if own else "group"),
+            "applies_at_restart": pending, "restart": rs,
+            "manageable": bool(valid and own), "can_own": bool(valid and own is False and group and group in profs),
+            "can_group": bool(valid and own), "note": note}
+
+
 def build_matrix(hosts: list, host_cfg, state_entries: dict, upstream: str, site_inv: dict | None,
                  local_details: dict | None = None) -> dict:
     """hosts = GpuMonitor.snapshot(); host_cfg(url) -> fleet_hosts entry; state_entries = GpuMonitor.state;
@@ -209,6 +264,8 @@ def build_matrix(hosts: list, host_cfg, state_entries: dict, upstream: str, site
     node = site_node()
     profs = (site_inv or {}).get("profiles") or {}
     for p in sorted(set(profs) | (set() if site_inv else set(KNOWN_GROUPS))):
+        if fsp.is_pc_profile(p):
+            continue                        # a PC's own set is that PC's column
         info = profs.get(p) or {}
         vram = info.get("vram_mb") or fsp.PROFILE_VRAM_MB.get(p)
         limit, why = vf.max_model_bytes(vram, pc=True) if vram else (None, "VRAM unknown")
@@ -227,16 +284,38 @@ def build_matrix(hosts: list, host_cfg, state_entries: dict, upstream: str, site
         n = norm(m.get("name"))
         if n and not is_cloud(n):
             row(n, m.get("size"))["in_main_store"] = True
+    live = {}
+    for mem in ((state_entries or {}).get(node) or {}).get("members") or []:
+        col = pc_column(mem, node, site_inv)
+        if col is None:
+            continue
+        cols.append(col)
+        names = set()
+        for m in ((profs.get(col["profile"]) or {}).get("models") or []) if col.get("profile") else []:
+            n = norm(m.get("name"))
+            if n and not is_cloud(n):
+                names.add(n)
+                row(n, m.get("size"))
+        have[col["id"]] = names
+        lv = set()
+        for m in (mem.get("pc_models") if isinstance(mem.get("pc_models"), list) else mem.get("models")) or []:
+            n = m.get("name") if isinstance(m, dict) else m
+            if isinstance(n, str) and n and not is_cloud(n):
+                lv.add(norm(n))
+                row(norm(n), m.get("size") if isinstance(m, dict) else None)
+        live[col["id"]] = lv
     for r in rows.values():
         for c in cols:
             inst = r["model"] in have.get(c["id"], set())
-            if c["kind"] == "cafe":
+            if c["kind"] in ("cafe", "cafe_pc"):
                 ok, why = vf.model_fits(r["size"], c["vram_mb"], pc=True) if c["vram_mb"] else (None, "VRAM unknown")
             else:
                 ok, why = vf.model_fits(r["size"], c["vram_mb"], pc=False) if c["vram_mb"] else (None, "VRAM unknown")
             if r["size"] is None:
                 ok, why = None, "size unknown"
             r["cells"][c["id"]] = {"installed": inst, "fits": ok, "fit_reason": why}
+            if c["kind"] == "cafe_pc":
+                r["cells"][c["id"]]["live"] = r["model"] in live.get(c["id"], set())
         r["size_gb"] = round(r["size"] / 1e9, 2) if r["size"] else None
     out_cols = [{k: v for k, v in c.items() if k not in ("base", "hop")} for c in cols]
     return {"columns": out_cols, "rows": sorted(rows.values(), key=lambda r: r["model"].lower()),
@@ -401,9 +480,9 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
 
     async def target(body):
         """-> (column, matrix, error response)."""
-        host, group, model = body.get("host"), body.get("group"), str(body.get("model") or "").strip()
-        if bool(host) == bool(group):
-            return None, None, JSONResponse({"ok": False, "error": "give exactly one of host or group"}, status_code=400)
+        host, group, pc, model = body.get("host"), body.get("group"), body.get("pc"), str(body.get("model") or "").strip()
+        if sum(bool(x) for x in (host, group, pc)) != 1:
+            return None, None, JSONResponse({"ok": False, "error": "give exactly one of host, group or pc"}, status_code=400)
         try:
             fm.parse_ref(model)
         except ValueError as e:
@@ -411,13 +490,43 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         if is_cloud(model):
             return None, None, JSONResponse({"ok": False, "error": "cloud models are not managed here"}, status_code=400)
         m = await matrix(fresh=True)
+        if pc:
+            col, err = pc_col(m, pc)
+            if err is not None:
+                return None, None, err
+            if not col.get("own"):
+                return None, None, JSONResponse({"ok": False, "error": f"{pc} follows its group" + (f" cafe-{col['group']}" if col.get("group") else "")
+                                                 + ": make it an own model set first, or change the group", "can_own": col.get("can_own")}, status_code=409)
+            return col, m, None
         cid = host or group
         col = next((c for c in m["_cols"] if c["id"] == cid), None)
-        if col is None or (group and col["kind"] != "cafe") or (host and col["kind"] == "cafe"):
+        if col is None or (group and col["kind"] != "cafe") or (host and col["kind"] in ("cafe", "cafe_pc")):
             return None, None, JSONResponse({"ok": False, "error": f"unknown {'group' if group else 'host'} {cid!r}"}, status_code=404)
         if not col.get("manageable"):
             return None, None, JSONResponse({"ok": False, "error": f"{cid} is read-only: {col.get('note')}"}, status_code=409)
         return col, m, None
+
+    def pc_col(m, pc):
+        """-> (column, error response) for a cafe PC named in a request (strict name, must be a column)."""
+        pc = str(pc or "")
+        if not fsp.PC_NAME_RE.match(pc):
+            return None, JSONResponse({"ok": False, "error": "bad PC name"}, status_code=400)
+        col = next((c for c in m["_cols"] if c["kind"] == "cafe_pc" and c["pc"] == pc), None)
+        if col is None:
+            return None, JSONResponse({"ok": False, "error": f"unknown PC {pc!r} (not in the site's PC list)"}, status_code=404)
+        if col.get("own") is None:
+            return None, JSONResponse({"ok": False, "error": "no inventory from the site yet: try again in a minute"}, status_code=409)
+        return col, None
+
+    def queue_site(col, args, ttl, **job):
+        f = fst()
+        if f is None:
+            return None, JSONResponse({"ok": False, "error": "this front is not the fleet hub: cafe PCs and groups cannot be changed here"}, status_code=503)
+        try:
+            q = f.queue_command(col["node"], "profile_model", args, ttl, by="dashboard")
+        except Exception as e:  # noqa: BLE001
+            return None, JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=getattr(e, "code", 400) or 400)
+        return jobs.new(target=col["id"], kind=col["kind"], status="queued", _site_cmd=q["id"], site_cmd=q["id"], **job), None
 
     @app.get("/gpu/models/matrix")
     async def models_matrix(request: Request):
@@ -464,16 +573,11 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
             return JSONResponse({"ok": True, "already": True, "note": f"{model} is already on {col['id']}"}, status_code=200)
         if cell.get("fits") is False and not force:
             return JSONResponse({"ok": False, "error": f"{model} does not fit {col['id']}: {cell.get('fit_reason')}", "can_force": True}, status_code=409)
-        if col["kind"] == "cafe":
-            f = fst()
-            if f is None:
-                return JSONResponse({"ok": False, "error": "this front is not the fleet hub: cafe groups cannot be changed here"}, status_code=503)
-            try:
-                q = f.queue_command(col["node"], "profile_model", {"action": "add", "profile": col["profile"], "model": model, "force": force},
-                                    3600, by="dashboard")
-            except Exception as e:  # noqa: BLE001
-                return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=getattr(e, "code", 400) or 400)
-            j = jobs.new(action="install", target=col["id"], model=model, kind="cafe", status="queued", _site_cmd=q["id"], site_cmd=q["id"])
+        if col["kind"] in ("cafe", "cafe_pc"):
+            j, err = queue_site(col, {"action": "add", "profile": col["profile"], "model": model, "force": force}, 3600,
+                                action="install", model=model)
+            if err is not None:
+                return err
         else:
             j = jobs.new(action="install", target=col["id"], model=model, kind="ollama", status="pulling")
 
@@ -511,15 +615,10 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
             elsewhere = [cid for cid, c in ((r or {}).get("cells") or {}).items() if c.get("installed") and cid != col["id"]]
             return JSONResponse({"ok": False, "error": f"{model} is referenced by Hermes configs", "hermes_refs": refs[:20], "hermes_ref_count": len(refs),
                                  "still_installed_on": elsewhere, "can_override": True}, status_code=409)
-        if col["kind"] == "cafe":
-            f = fst()
-            if f is None:
-                return JSONResponse({"ok": False, "error": "this front is not the fleet hub: cafe groups cannot be changed here"}, status_code=503)
-            try:
-                q = f.queue_command(col["node"], "profile_model", {"action": "remove", "profile": col["profile"], "model": model}, 900, by="dashboard")
-            except Exception as e:  # noqa: BLE001
-                return JSONResponse({"ok": False, "error": str(e)[:300]}, status_code=getattr(e, "code", 400) or 400)
-            j = jobs.new(action="remove", target=col["id"], model=model, kind="cafe", status="queued", _site_cmd=q["id"], site_cmd=q["id"])
+        if col["kind"] in ("cafe", "cafe_pc"):
+            j, err = queue_site(col, {"action": "remove", "profile": col["profile"], "model": model}, 900, action="remove", model=model)
+            if err is not None:
+                return err
         else:
             j = jobs.new(action="remove", target=col["id"], model=model, kind="ollama", status="deleting")
             async with mk_client() as c:
@@ -528,5 +627,47 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
             cache["ts"] = 0.0
         log(path="/gpu/models/remove", model=model, why=f"remove on {col['id']}" + (" (Hermes refs overridden)" if refs else ""))
         return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j)}, status_code=202)
+
+    @app.post("/gpu/models/pc-profile")
+    async def models_pc_profile(request: Request):
+        """A cafe PC gets its own model set (seeded from its group) or goes back to its group."""
+        bad = refuse(request)
+        if bad is not None:
+            return bad
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "JSON body required"}, status_code=400)
+        mode = body.get("mode")
+        if mode not in ("own", "group"):
+            return JSONResponse({"ok": False, "error": "mode must be own or group"}, status_code=400)
+        if mode == "group" and body.get("confirm") is not True:
+            return JSONResponse({"ok": False, "error": "back to group deletes this PC's own folder: it needs confirm: true"}, status_code=400)
+        m = await matrix(fresh=True)
+        col, err = pc_col(m, body.get("pc"))
+        if err is not None:
+            return err
+        pc = col["pc"]
+        if mode == "own":
+            if col["own"]:
+                return JSONResponse({"ok": True, "already": True, "note": f"{pc} already has its own model set"}, status_code=200)
+            if not col.get("can_own"):
+                return JSONResponse({"ok": False, "error": f"{pc}: its group profile is not known on the site ({col.get('note') or 'no VRAM'})"}, status_code=409)
+            args = {"action": "pc_own", "pc": pc, "seed": col["group"]}
+            if col.get("vram_mb"):
+                args["vram_mb"] = int(col["vram_mb"])
+            j, err = queue_site(col, args, 1800, action="own_set", model=f"seeded from cafe-{col['group']}")
+        else:
+            if not col["own"]:
+                return JSONResponse({"ok": True, "already": True, "note": f"{pc} already follows its group"}, status_code=200)
+            j, err = queue_site(col, {"action": "pc_group", "pc": pc}, 900, action="back_to_group", model=f"profiles/pc-{pc}")
+        if err is not None:
+            return err
+        log(path="/gpu/models/pc-profile", model=None, why=f"{pc}: {'own model set' if mode == 'own' else 'back to group'} queued; "
+                                                              "node re-run when idle")
+        return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j),
+                             "note": "applies at the PC's next restart; the site re-runs it when it is idle"}, status_code=202)
 
     return jobs

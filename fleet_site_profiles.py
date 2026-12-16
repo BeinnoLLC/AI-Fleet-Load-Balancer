@@ -16,6 +16,18 @@ remove  delete the profile's manifest for that model and the profile blob links 
         a hardlink, or a copy of a blob the main store still has).
 list    the inventory: main-store models and each profile's models with its VRAM.
 
+Per-PC model sets (profiles/pc-<pc>, e.g. pc-medianet4; enroll.ps1 Select-ModelsPath prefers it over the GPU group):
+pc_own    create profiles/pc-<pc> seeded from its group profile (args.seed, e.g. 3070): the group's legacy manifests
+          are copied and their blobs hardlinked (from the main store when it has them, else from the group profile;
+          same filesystem, no extra space). Built in a hidden temp folder and renamed in one step, so a PC never sees
+          a half-made set. The PC must be one the site knows (enrolled; checked against the site API on the VM).
+pc_group  "back to group": delete profiles/pc-<pc> only: its manifests, its blob hardlinks (a blob that is the only
+          copy anywhere is kept and the leftover folder is renamed .pc-<pc>.retired-<ts>), profile.json. Never
+          touches the main store or a group profile.
+add / remove with profile pc-<pc> work on an existing per-PC set (never created implicitly).
+The PCs choose their folder at start, so after pc_own / pc_group the op asks the site controller (local API) to
+restart that PC's node when it is idle (fleet_site_pcprofile.py).
+
 Every action is idempotent and returns what it did plus the fresh inventory (the hub caches it for the dashboard).
 Standard library only; wired into fleet_remote.OPS / EXEC with a lazy import.
 """
@@ -30,8 +42,13 @@ import time
 import fleet_models as fm
 import fleet_vramfit as vf
 
-ACTIONS = ("add", "remove", "list")
+ACTIONS = ("add", "remove", "list", "pc_own", "pc_group")
 PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
+# per-PC sets: the site's PC slug (medianet1 .. medianet11 style: letters then a 1-2 digit number), folder pc-<slug>
+PC_NAME_RE = re.compile(r"^[a-z]{1,20}[0-9]{1,2}$")
+PC_PROFILE_RE = re.compile(r"^pc-[a-z]{1,20}[0-9]{1,2}$")
+PC_PREFIX = "pc-"
+GROUP_SPLIT_MB = 4500                   # enroll.ps1 Select-ModelsPath: <= 4500 MB VRAM -> 1660, else 3070
 # GPU memory per known profile (MB): the card class the profile serves
 PROFILE_VRAM_MB = {"1660": 4096, "3070": 8192}
 FREE_RESERVE_BYTES = 6 * 1024 ** 3      # keep at least this much free on the share after a pull
@@ -42,17 +59,57 @@ def is_cloud(name: str) -> bool:
     return tag == "cloud" or tag.endswith("-cloud")
 
 
+def is_pc_profile(profile: str) -> bool:
+    return str(profile or "").startswith(PC_PREFIX)
+
+
+def pc_profile_name(pc: str) -> str:
+    """profiles/ folder of a PC's own model set; ValueError unless the PC name has the strict shape."""
+    pc = str(pc or "")
+    if not PC_NAME_RE.match(pc):
+        raise ValueError(f"bad PC name {pc[:40]!r} (expected the site's PC name, like medianet4)")
+    return PC_PREFIX + pc
+
+
+def group_for_vram(vram_mb):
+    """The GPU group profile enroll.ps1 picks for this VRAM (None when unknown)."""
+    try:
+        v = float(vram_mb)
+    except (TypeError, ValueError):
+        return None
+    if v <= 0:
+        return None
+    return "1660" if v <= GROUP_SPLIT_MB else "3070"
+
+
 def validate_args(a: dict) -> dict:
     """Shape-only validation (runs on the hub at queue time and on the site before executing)."""
     a = a if isinstance(a, dict) else {}
     action = a.get("action")
     if action not in ACTIONS:
-        raise ValueError(f"profile_model needs action add, remove or list (got {action!r})")
+        raise ValueError(f"profile_model needs action {', '.join(ACTIONS)} (got {action!r})")
     if action == "list":
         return {"action": "list"}
+    if action in ("pc_own", "pc_group"):
+        pc = str(a.get("pc") or "")
+        pc_profile_name(pc)
+        if action == "pc_group":
+            return {"action": "pc_group", "pc": pc}
+        seed = str(a.get("seed") or "")
+        if not PROFILE_RE.match(seed) or is_pc_profile(seed):
+            raise ValueError("seed must be a group profile like 1660 or 3070")
+        out = {"action": "pc_own", "pc": pc, "seed": seed}
+        v = a.get("vram_mb")
+        if v is not None:
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not 512 <= v <= 262144:
+                raise ValueError("vram_mb must be a number of MB between 512 and 262144")
+            out["vram_mb"] = int(v)
+        return out
     profile, model = str(a.get("profile") or ""), str(a.get("model") or "")
     if not PROFILE_RE.match(profile):
         raise ValueError("profile must be a profile directory name like 1660 or 3070")
+    if is_pc_profile(profile) and not PC_PROFILE_RE.match(profile):
+        raise ValueError("a per-PC profile must look like pc-medianet4")
     fm.parse_ref(model)                     # raises ValueError for a bad name
     if is_cloud(model):
         raise ValueError("cloud models are never installed on the cafe PCs")
@@ -289,9 +346,151 @@ def remove(store: str, profile: str, name: str) -> dict:
     return res
 
 
-def run(a: dict, store: str, **kw) -> dict:
+# ---------------------------------------------------------------- per-PC model sets
+def _inside(path: str, root: str) -> bool:
+    return os.path.realpath(path).startswith(os.path.realpath(root) + os.sep)
+
+
+def create_pc(store: str, pc: str, seed: str, vram_mb=None) -> dict:
+    """pc_own: profiles/pc-<pc> seeded from group profile `seed` (legacy manifests copied, blobs hardlinked)."""
+    name = pc_profile_name(pc)
+    if is_pc_profile(seed):
+        raise ValueError("seed must be a group profile, not another PC's set")
+    root = profiles_root(store)
+    dst = os.path.join(root, name)
+    res = {"action": "pc_own", "pc": pc, "profile": name, "seed": seed, "changed": False, "manifests": 0, "linked": 0,
+           "skipped": []}
+    if os.path.lexists(dst):
+        if os.path.islink(dst) or not os.path.isdir(dst):
+            raise RuntimeError(f"profiles/{name} exists but is not a plain folder: refusing")
+        res["note"] = "already has its own model set"
+        return res
+    src = profile_dir(store, seed)              # must exist (never created here)
+    tmp = os.path.join(root, f".{name}.tmp-{os.getpid()}")
+    if os.path.lexists(tmp):
+        shutil.rmtree(tmp)                      # our own leftover from a crashed run (hidden name, inside profiles/)
+    os.makedirs(os.path.join(tmp, "blobs"))
+    os.makedirs(os.path.join(tmp, "manifests"))
+    try:
+        msrc = os.path.join(src, "manifests")
+        for dp, _, files in os.walk(msrc):
+            for f in sorted(files):
+                if f.endswith(".tmp"):
+                    continue
+                mp = os.path.join(dp, f)
+                rel = os.path.relpath(mp, msrc)
+                try:
+                    raw = open(mp, "rb").read()
+                    digests = _digests(json.loads(raw))
+                except (OSError, ValueError, KeyError, TypeError):
+                    res["skipped"].append(rel)
+                    continue
+                links = []
+                for d in digests:
+                    cand = [b for b in (_blob(store, d), _blob(src, d)) if os.path.isfile(b) and _inside(b, store)]
+                    if not cand:
+                        links = None
+                        break
+                    links.append((cand[0], _blob(tmp, d)))
+                if links is None:
+                    res["skipped"].append(rel)  # a blob is missing everywhere: that model is left out
+                    continue
+                for a, b in links:
+                    if not os.path.exists(b):
+                        os.link(a, b)
+                        res["linked"] += 1
+                _atomic_write(os.path.join(tmp, "manifests", rel), raw)
+                res["manifests"] += 1
+        vram = vram_mb or profile_vram_mb(store, seed)
+        _atomic_write(os.path.join(tmp, "profile.json"), json.dumps(
+            {"vram_mb": vram, "pc": pc, "seeded_from": seed, "created": round(time.time())}).encode())
+        os.rename(tmp, dst)                     # one step: the PC sees the whole set or nothing
+    except BaseException:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    res["changed"] = True
+    return res
+
+
+def remove_pc(store: str, pc: str) -> dict:
+    """pc_group: delete profiles/pc-<pc> (manifests, blob hardlinks, profile.json); never the main store's blobs."""
+    name = pc_profile_name(pc)
+    root = profiles_root(store)
+    pdir = os.path.join(root, name)
+    res = {"action": "pc_group", "pc": pc, "profile": name, "changed": False, "manifests_removed": 0,
+           "blobs_removed": 0, "blobs_kept": 0}
+    if not os.path.lexists(pdir):
+        res["note"] = "no own model set: already follows its group"
+        return res
+    if os.path.islink(pdir) or not os.path.isdir(pdir) or not _inside(pdir, root):
+        raise RuntimeError(f"profiles/{name} is not a plain folder inside profiles/: refusing")
+    real_main_blobs = os.path.realpath(os.path.join(store, "blobs"))
+    for tree in ("manifests", "manifests-v2"):
+        t = os.path.join(pdir, tree)
+        if os.path.islink(t):
+            os.remove(t)                        # a link: remove the link only, never what it points at
+            continue
+        for dp, dirs, files in os.walk(t, topdown=False):
+            for f in files:
+                os.remove(os.path.join(dp, f))
+                res["manifests_removed"] += 1
+            for d in dirs:
+                q = os.path.join(dp, d)
+                if os.path.islink(q):
+                    os.remove(q)
+                else:
+                    os.rmdir(q)
+        if os.path.isdir(t):
+            os.rmdir(t)
+    bdir = os.path.join(pdir, "blobs")
+    if os.path.islink(bdir):
+        os.remove(bdir)                         # a link (maybe to the main store): the link only
+    elif os.path.isdir(bdir) and os.path.realpath(bdir) != real_main_blobs:
+        for f in sorted(os.listdir(bdir)):
+            b = os.path.join(bdir, f)
+            if os.path.islink(b):
+                os.remove(b)
+                res["blobs_removed"] += 1
+                continue
+            if not os.path.isfile(b):
+                res["blobs_kept"] += 1
+                continue
+            main = os.path.join(store, "blobs", f)
+            st = os.lstat(b)
+            if st.st_nlink > 1 or (os.path.isfile(main) and not os.path.samefile(main, b) and os.path.getsize(main) == st.st_size):
+                os.remove(b)                    # a hardlink (the data lives on elsewhere) or a copy the main store has
+                res["blobs_removed"] += 1
+            else:
+                res["blobs_kept"] += 1          # the only copy anywhere: kept
+        try:
+            os.rmdir(bdir)
+        except OSError:
+            pass
+    pj = os.path.join(pdir, "profile.json")
+    if os.path.isfile(pj) and not os.path.islink(pj):
+        os.remove(pj)
+    res["changed"] = True
+    try:
+        os.rmdir(pdir)
+    except OSError:
+        left = os.path.join(root, f".{name}.retired-{int(time.time())}")
+        os.rename(pdir, left)                   # hidden: no longer a profile, and no manifests/ for the PC to pick
+        res["left_in"] = os.path.relpath(left, store)
+    return res
+
+
+def run(a: dict, store: str, known_pcs=None, **kw) -> dict:
+    """known_pcs: the site's PC names (pc_own refuses any other); None skips the check (tests, hub-side dry use)."""
     a = validate_args(a)
-    if a["action"] == "add":
+    if a["action"] == "pc_own":
+        if known_pcs is not None and a["pc"] not in set(known_pcs):
+            raise ValueError(f"{a['pc']} is not a PC this site knows")
+        out = create_pc(store, a["pc"], a["seed"], a.get("vram_mb"))
+    elif a["action"] == "pc_group":
+        out = remove_pc(store, a["pc"])
+    elif a["action"] == "add":
+        if is_pc_profile(a["profile"]) and not os.path.isdir(os.path.join(profiles_root(store), a["profile"])):
+            raise ValueError(f"{a['profile']} has no own model set yet (create it first)")
         out = add(store, a["profile"], a["model"], a["force"], **kw)
     elif a["action"] == "remove":
         out = remove(store, a["profile"], a["model"])
@@ -301,8 +500,42 @@ def run(a: dict, store: str, **kw) -> dict:
     return out
 
 
-def op_profile_model(a: dict, ctx: dict) -> dict:
+def _site_api(method: str, path: str, body=None, timeout: float = 15):
+    """The site controller's local API (127.0.0.1:FLEET_API_PORT) with its token; the token is never logged."""
+    import urllib.request
+    import fleet_platform as fp
+    tf = os.environ.get("FLEET_API_TOKEN_FILE") or os.path.join(os.path.dirname(fp.CONF_FILE), "api.token")
+    tok = open(tf).read().strip()
+    port = int(fp.load_conf().get("FLEET_API_PORT", "8098"))
+    data = json.dumps(body).encode() if body is not None else None
+    rq = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                                headers={"X-Fleet-Api": tok, "Content-Type": "application/json"})
+    with urllib.request.urlopen(rq, timeout=timeout) as r:
+        return json.loads(r.read() or b"{}")
+
+
+def known_pcs(api=None) -> list:
+    """Enrolled PC names from the site controller (fails closed: an error refuses pc_own)."""
+    r = (api or _site_api)("GET", "/v1/pcs/known")
+    return [n for n in (r.get("pcs") or []) if isinstance(n, str)]
+
+
+def schedule_restart(pc: str, want: str, api=None) -> dict:
+    """Ask the site controller to restart this PC's node when it is idle, so it picks its folder again."""
+    try:
+        r = (api or _site_api)("POST", f"/v1/pcs/{pc}/restart-when-idle", {"want": want})
+        return {"scheduled": True, **{k: v for k, v in (r or {}).items() if k in ("state", "want", "reason")}}
+    except Exception as e:  # noqa: BLE001  the folder change stands; the PC picks it up at its next restart anyway
+        return {"scheduled": False, "error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def op_profile_model(a: dict, ctx: dict, api=None) -> dict:
     """fleet_remote EXEC entry: runs as root on the site controller."""
+    a = validate_args(a)
     store = site_store()
     check_not_root_disk(store)
-    return run(a, store)
+    known = known_pcs(api) if a["action"] == "pc_own" else None
+    out = run(a, store, known_pcs=known)
+    if a["action"] in ("pc_own", "pc_group"):
+        out["restart"] = schedule_restart(a["pc"], "own" if a["action"] == "pc_own" else "group", api)
+    return out
