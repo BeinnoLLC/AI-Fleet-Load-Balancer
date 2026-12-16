@@ -248,7 +248,10 @@ Tables (JSON suffixes contain the full original nested structures):
   `actual_controller`. `digest` is inventory/selection metadata; `actual_digest`
   is NULL unless the answering worker reported it.
 - `inventory_snapshots`: `id`, `observed_at`, `device_id`, `states_json`,
-  `gpus_json`, `models_json`, `device_json`.
+  `gpus_json`, `models_json`, `device_json`. A device row is stored when it is the
+  first of the process, its content changed (volatile keys such as util/temp/cpu/ages
+  ignored, see `INVENTORY_VOLATILE_KEYS`), or `FLEET_INVENTORY_PERSIST_S` (default 300)
+  passed. Never pruned unless `FLEET_INVENTORY_KEEP_S` > 0 is set (default 0).
 - `health_samples`: `id`, `observed_at`, `device_id`, `gpu_index`, `util`,
   `vram_used_mb`, `vram_total_mb`, `temp_c`, `cpu_pct`, `ram_used_mb`,
   `ram_total_mb`, `states_json`.

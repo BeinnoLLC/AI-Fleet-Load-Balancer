@@ -8,10 +8,58 @@ import time
 from datetime import datetime, timezone
 import uuid
 
+# Keys dropped (at any depth) from a device before it is fingerprinted for inventory_snapshots.
+# Each one changes on (nearly) every poll without the device itself changing; everything else in the
+# device dict (identity, kind, controller, models, GPU names/VRAM totals, states, model_inventory_*
+# status/source/label/error, loaded model names, last_tested_at, tokens_per_s, last_error) is content.
+# Evidence: device_tests.inventory() row() plus ollama_front.device_inventory().
+INVENTORY_VOLATILE_KEYS = frozenset({
+    'last_seen',                            # heartbeat/inventory/gizmo ISO times
+    'cpu_pct', 'ram_used_mb',               # live CPU/RAM usage (ram_total_mb is static, kept)
+    'inflight',                             # live request count
+    'last_job',                             # last finished job: finished_at/tokens_per_s change per job
+    'loaded_models_at',                     # timestamp of the controller's /api/ps read
+    'expires_at',                           # loaded_models[].expires_at, pushed forward by every request
+    'model_inventory_at',                   # collection timestamp
+    'model_inventory_age_s',                # age, grows every second
+    '_model_inventory_received_monotonic',  # time.monotonic() stamped on every row() call
+    'vram_used_mb', 'gpu_temp_c', 'gpu_util_pct',   # gpus[] per-poll metrics
+    'outcomes',                             # gpus[].outcomes: rolling 24 h request counts
+})
+
+
+def _strip_volatile(value):
+    if isinstance(value, dict):
+        return {k: _strip_volatile(v) for k, v in value.items() if k not in INVENTORY_VOLATILE_KEYS}
+    if isinstance(value, list):
+        return [_strip_volatile(v) for v in value]
+    return value
+
+
+def inventory_fingerprint(device):
+    """sha256 of the device's content with INVENTORY_VOLATILE_KEYS removed."""
+    return hashlib.sha256(json.dumps(_strip_volatile(device), sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
 class FleetStore:
     def __init__(self, path):
         self.path = path
         self.lock = threading.RLock()
+        self._inventory_stored = {}   # device_id -> (fingerprint, stored_at) of the last inventory_snapshots row of this process
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
@@ -92,18 +140,30 @@ class FleetStore:
 
     # inventory_snapshots is only ever read as "latest row per device", but a full copy of every
     # device was appended every few seconds: 33 GB in 3 days on Vulcan, until events.db corrupted
-    # (2026-12-16). Keep a short window plus each device's latest row; freed pages are reused.
-    INVENTORY_KEEP_S = float(os.environ.get('FLEET_INVENTORY_KEEP_S', '3600'))
+    # (2026-12-16). History is never pruned by default; the fix is store-on-change (inventory()
+    # below writes a row only when the device content changes or every FLEET_INVENTORY_PERSIST_S).
+    # FLEET_INVENTORY_KEEP_S > 0 re-enables an explicit prune (window + each device's latest row).
+    INVENTORY_KEEP_S = _env_float('FLEET_INVENTORY_KEEP_S', 0.0)
     INVENTORY_PRUNE_EVERY_S = 300
     _inventory_pruned_at = 0.0
 
-    INVENTORY_PRUNE_BATCH = int(os.environ.get('FLEET_INVENTORY_PRUNE_BATCH', '2000'))
+    INVENTORY_PRUNE_BATCH = _env_int('FLEET_INVENTORY_PRUNE_BATCH', 2000)
+
+    @staticmethod
+    def inventory_persist_s():
+        try:
+            return max(0.0, float(os.environ.get('FLEET_INVENTORY_PERSIST_S', '300')))
+        except ValueError:
+            return 300.0
 
     def prune_inventory(self, now=None, batch=None):
         """Delete at most `batch` of the oldest expired rows, keeping each device's latest row.
+        Only when FLEET_INVENTORY_KEEP_S > 0 was set explicitly; 0 (the default) never prunes.
         Bounded on purpose: one unbounded DELETE over a 30 GB backlog held the lock for minutes,
         grew the WAL to 9.6 GB (disk full) and the front never answered (2026-12-16).
         Returns the number of rows deleted; a full batch means more backlog remains."""
+        if self.INVENTORY_KEEP_S <= 0:
+            return 0
         now = time.time() if now is None else now
         batch = self.INVENTORY_PRUNE_BATCH if batch is None else batch
         with self.lock, self.db:
@@ -114,6 +174,12 @@ class FleetStore:
                 (now - self.INVENTORY_KEEP_S, batch)).rowcount
 
     def inventory(self, data):
+        """Record one poll. health_samples gets a row per GPU every poll. inventory_snapshots gets a
+        device row only when it has none yet in this process, its content fingerprint (volatile keys
+        removed, see INVENTORY_VOLATILE_KEYS) changed, or FLEET_INVENTORY_PERSIST_S passed since its
+        last row, so devices() / "latest row per device" readers see content at most that old for the
+        volatile fields: they only read identity, models, model_inventory_* status and states (all in
+        the fingerprint); live values come from /gpu/devices or health_samples."""
         now = time.time()
         if self.INVENTORY_KEEP_S > 0 and now - self._inventory_pruned_at >= self.INVENTORY_PRUNE_EVERY_S:
             self._inventory_pruned_at = now
@@ -122,9 +188,14 @@ class FleetStore:
                     self._inventory_pruned_at = now - self.INVENTORY_PRUNE_EVERY_S + 2   # backlog: next batch in ~2 s
             except sqlite3.Error as e:
                 print(f'fleet_store: inventory prune failed: {e}', flush=True)
+        persist_s = self.inventory_persist_s()
         with self.lock, self.db:
             for d in data['devices']:
-                self.insert('inventory_snapshots', dict(observed_at=now, device_id=d['id'], states_json=json.dumps(d['states']), gpus_json=json.dumps(d['gpus']), models_json=json.dumps(d['models']), device_json=json.dumps(d)))
+                fingerprint = inventory_fingerprint(d)
+                last = self._inventory_stored.get(d['id'])
+                if last is None or last[0] != fingerprint or now - last[1] >= persist_s:
+                    self.insert('inventory_snapshots', dict(observed_at=now, device_id=d['id'], states_json=json.dumps(d['states']), gpus_json=json.dumps(d['gpus']), models_json=json.dumps(d['models']), device_json=json.dumps(d)))
+                    self._inventory_stored[d['id']] = (fingerprint, now)
                 for g in d['gpus'] or [{}]:
                     # Stale inventory is retained above, but is not a fresh reading.
                     if d['states'].get('heartbeat_online') is False:

@@ -2454,7 +2454,10 @@ def _build_app() -> FastAPI:
         if range not in ("1h", "6h", "24h", "7d"):
             return JSONResponse({"error": "invalid range"}, status_code=400)
         data = await device_inventory()
-        d = next((d for d in store.devices() if d["id"] == device_id), None)
+        # live row (stored inventory rows only carry volatile fields up to FLEET_INVENTORY_PERSIST_S old);
+        # a device no longer reported falls back to its last stored row
+        d = next((d for d in data["devices"] if d["id"] == device_id), None) or \
+            next((d for d in store.devices() if d["id"] == device_id), None)
         if d is None:
             return JSONResponse({"error": "device_unknown"}, status_code=404)
         gpu = state.get("gpu")
@@ -2465,7 +2468,10 @@ def _build_app() -> FastAPI:
     @app.get("/gpu/devices/{device_id}")
     async def gpu_device(device_id: str):
         data = await device_inventory()
-        d = next((d for d in store.devices() if d["id"] == device_id), None)
+        # live row (stored inventory rows only carry volatile fields up to FLEET_INVENTORY_PERSIST_S old);
+        # a device no longer reported falls back to its last stored row
+        d = next((d for d in data["devices"] if d["id"] == device_id), None) or \
+            next((d for d in store.devices() if d["id"] == device_id), None)
         if d is None:
             return JSONResponse({"error": "device_unknown"}, status_code=404)
         history = await asyncio.to_thread(device_history.read_history, events.db_path, d, "7d", {}, _dash_name_of())

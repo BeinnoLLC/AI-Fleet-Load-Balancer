@@ -1,0 +1,41 @@
+"""Keep the test run away from production data.
+
+event_log.py, fleet_flood.py and ollama_front.py read JEV_EVENT_DB / FLEET_STAGING_EVENT_DB /
+FLEET_BADGES_DB at import time and fleet_node.py reads FLEET_STATE_DIR, falling back to
+~/workspace/openjev-ollama/events.db and ~/.local/state/openjev-fleet. The variables are therefore
+set here, at conftest import and before any project module is imported, to a throw-away directory
+that is removed when the session ends. Tests that need their own paths still override them.
+"""
+import atexit
+import os
+import shutil
+import tempfile
+
+import pytest
+
+_ENV_KEYS = ("JEV_EVENT_DB", "FLEET_STATE_DIR", "FLEET_STAGING_EVENT_DB", "FLEET_BADGES_DB")
+_saved = {k: os.environ.get(k) for k in _ENV_KEYS}
+_tmp = tempfile.mkdtemp(prefix="ojl-tests-")
+os.environ["JEV_EVENT_DB"] = os.path.join(_tmp, "events.db")
+os.environ["FLEET_STATE_DIR"] = os.path.join(_tmp, "fleet-state")
+os.environ["FLEET_STAGING_EVENT_DB"] = os.path.join(_tmp, "staging-events.db")
+os.environ["FLEET_BADGES_DB"] = os.path.join(_tmp, "badges.db")
+os.makedirs(os.environ["FLEET_STATE_DIR"], exist_ok=True)
+
+
+def _cleanup():
+    for k, v in _saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+    shutil.rmtree(_tmp, ignore_errors=True)
+
+
+atexit.register(_cleanup)   # also covers a run that dies before the session fixture finalizes
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _isolated_state_dirs():
+    yield _tmp
+    _cleanup()
