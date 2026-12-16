@@ -1444,7 +1444,12 @@ def _build_app() -> FastAPI:
         gpu = state.get("gpu")
         if gpu is None:
             return urls[0]
-        return UPSTREAM if urls[0] == _queue_key(UPSTREAM, gpu.snapshot()) else urls[0]
+        snap = gpu.snapshot()
+        yielded = {(h.get("url") or "").rstrip("/") for h in snap if h.get("yielded")}
+        # the queue key only names where the wait starts; prefer a host that is not yielded to its user (grants
+        # always come from a fresh plan, which never includes a yielded host)
+        first = next((u for u in urls if (u or "").rstrip("/") not in yielded), urls[0])
+        return UPSTREAM if first == _queue_key(UPSTREAM, snap) else first
 
     def _hold_retry_after(plan, urls):
         """Seconds until the earliest temporary blocker may lift (a yield expiring, a busy host's estimated
@@ -1467,7 +1472,8 @@ def _build_app() -> FastAPI:
         return max(1, min(30, int(min(vals)) + 1)) if vals else None
 
     def _log_hold(model, plan, urls, wait_s, who=None):
-        parts = ", ".join(f"{(plan.report.get(u) or {}).get('name', u)}: {(plan.report.get(u) or {}).get('reason')}" for u in urls)
+        rep = getattr(plan, "report", None) or {}
+        parts = ", ".join(f"{(rep.get(u) or {}).get('name', u)}: {(rep.get(u) or {}).get('reason')}" for u in urls)
         events.log("routing", chosen_upstream="held", model=model, client=who, status=None,
                    scores=fleet_admission.scores(plan),
                    why=f"held: only temporary blockers ({parts}); waiting up to {wait_s:.0f}s")
@@ -4167,8 +4173,8 @@ def _build_app() -> FastAPI:
                         if not t.done():
                             t.cancel()
                     try:
-                        await asyncio.gather(*pending, return_exceptions=True)
-                        await upstream_iter.aclose()
+                        await asyncio.wait_for(asyncio.gather(*pending, return_exceptions=True), 5.0)
+                        await asyncio.wait_for(upstream_iter.aclose(), 5.0)   # bounded: the slot release below must run
                     except BaseException:
                         pass
                     if routed and gpu is not None:
