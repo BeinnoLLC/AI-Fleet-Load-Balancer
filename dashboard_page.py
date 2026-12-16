@@ -945,6 +945,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
       <button class="tab" data-tab="tests">Tests</button>
       <button class="tab" data-tab="events">Events</button>
       <button class="tab" data-tab="achievements">Achievements</button>
+      <button class="tab" data-tab="settings">Settings</button>
     </nav>
     <span class="live" id="live"><i></i><span id="livetxt">connecting…</span></span>
   </div>
@@ -1081,6 +1082,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
       <label class="chipbtn"><input type="checkbox" id="pinst" style="margin:0"> installed somewhere</label>
       <label class="chipbtn"><input type="checkbox" id="punsloth" style="margin:0"> Unsloth only</label>
       <button class="chipbtn" id="prefresh">Refresh</button>
+      <button class="chipbtn" id="pcheckupd" title="Ask the registries for the newest digest of every model on a home machine (on demand only)">Check for updates</button>
       <span class="muted tnum" style="font-size:.74rem" id="pnote">Open to load.</span>
     </div>
     <div class="muted" style="font-size:.74rem;margin:.3rem 0" id="pmanage"></div>
@@ -1133,6 +1135,12 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <p id="fb-foot" class="ach-foot"></p>
   </div>
   <!-- FLEET-BADGES-END -->
+</section>
+<!-- ================= SETTINGS ================= -->
+<section id="tab-settings" class="hide">
+  <h2>Settings</h2><p class="muted">Fleet configuration in one place: each setting with its current value, the file it lives in and what it does. Changes are allowed from the home LAN only (the public dashboard is read-only); every write is atomic and audited.</p>
+  <div class="toolbar"><button class="chipbtn" id="setrefresh">Refresh</button><span class="muted" style="font-size:.74rem" id="setnote">Open to load.</span></div>
+  <div id="setlist"></div>
 </section>
 <!-- ================= EVENTS ================= -->
 <section id="tab-events" class="hide">
@@ -1754,10 +1762,24 @@ function pmCanManage(){return PM&&PM.can_manage&&!PUBLIC_VIEW}
 function pmCell(r,c){
   const x=r.cells[c.id]||{},fit=x.fits===true?'<span class="pill p-ok" title="'+esc(x.fit_reason)+'">fits</span>':x.fits===false?'<span class="pill p-bad" title="'+esc(x.fit_reason)+'">too big</span>':'<span class="pill p-dim" title="'+esc(x.fit_reason||'')+'">fit ?</span>';
   const inst=(x.installed?'<span class="pill p-info">installed</span>':'<span class="muted">—</span>')+(c.kind==='cafe_pc'&&x.live?' <span class="pill p-ok" title="the PC\'s own Ollama lists it now">live</span>':'');
-  let btn='';
-  if(c.manageable){const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"';
-    btn=x.installed?`<button class="chipbtn pm-act" data-act="remove" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}"${dis}>Remove</button>`
-                   :`<button class="chipbtn pm-act" data-act="install" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}" data-fits="${x.fits===false?'0':'1'}"${dis}>Install</button>`}
+  let btn='';const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"',dd=`data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}"`;
+  if(c.manageable){
+    btn=x.installed?`<button class="chipbtn pm-act" data-act="remove" ${dd}${dis}>Remove</button>`
+                   :`<button class="chipbtn pm-act" data-act="install" ${dd} data-fits="${x.fits===false?'0':'1'}"${dis}>Install</button>`}
+  if(x.policy!==undefined){ /* home machine: policy (host-models.json), sync, version */
+    const P={'enabled':['p-ok','enabled','routing and sync may use it'],'unlisted':['p-ok','enabled','machine not listed in host-models.json: everything enabled'],
+      'disabled-exact':['p-bad','disabled','disabled by the dashboard (exact entry '+(x.policy_rule||'')+')'],'disabled-rule':['p-bad','disabled by rule','disabled by the glob '+(x.policy_rule||'')+': change it on the Settings tab'],
+      'not-enabled':['p-dim','not enabled','no enable entry matches'],'unknown':['p-dim','policy ?','host-models.json unreadable']}[x.policy]||['p-dim',x.policy,''];
+    let pol=`<span class="pill ${P[0]}" title="${esc(P[2])}">${esc(P[1])}</span>`;
+    if(x.routing_blocked)pol+=' <span class="pill p-warn" title="installed, but the policy disables it: routing does not use it here">routing blocked</span>';
+    if(x.sync_pull)pol+=' <span class="pill p-info" title="in models.txt and enabled: the next fleet-sync pulls it here">sync will pull</span>';
+    if(x.digest)pol+=` <span class="muted tnum" title="installed digest" style="font-size:.7rem">${esc(x.digest)}</span>`;
+    if(x.pin)pol+=` <span class="pill p-vio" title="pinned at ${esc(x.pin)}: sync and Update leave it alone">pinned</span>`;
+    if(x.update_available)pol+=` <span class="pill p-warn" title="registry has ${esc((r.latest||{}).digest||'')}">update${x.pin?' (pinned)':''}</span>`;
+    const tog=x.policy==='disabled-rule'?'':`<button class="chipbtn pm-pol" data-on="${x.enabled?'0':'1'}" data-inst="${x.installed?'1':''}" ${dd}${dis} title="policy only: nothing is downloaded or deleted">${x.enabled?'Disable':'Enable'}</button>`;
+    const upd=c.manageable&&x.installed&&x.update_available&&!x.pin?`<button class="chipbtn pm-upd" ${dd}${dis}>Update</button>`:'';
+    const pin=c.manageable&&x.installed&&(x.digest||x.pin)?`<button class="chipbtn pm-pin" data-pin="${x.pin?'0':'1'}" ${dd}${dis}>${x.pin?'Unpin':'Pin'}</button>`:'';
+    return `<td data-label="${esc(c.label)}"><div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center">${inst}${fit}${pol}${btn}${tog}${upd}${pin}</div></td>`}
   return `<td data-label="${esc(c.label)}"><div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center">${inst}${fit}${btn}</div></td>`;
 }
 /* one cafe PC column header: state, folder, own set or group, pending restart, own-set / back-to-group buttons */
@@ -1776,17 +1798,19 @@ function renderPlacement(){
   const m=PM;if(!m)return;
   const cols=m.columns||[],q=($('#psearch').value||'').toLowerCase(),oi=$('#pinst').checked,ou=$('#punsloth').checked;
   const rows=(m.rows||[]).filter(r=>(!q||r.model.toLowerCase().includes(q))&&(!oi||Object.values(r.cells).some(c=>c.installed))&&(!ou||r.unsloth));
-  setHTML($('#pt thead'),'<tr><th>Model</th><th class="r">Size</th><th>Quant</th>'+cols.map(c=>`<th title="${esc([c.kind,c.pcs,c.gpu,c.vram_mb?Math.round(c.vram_mb/1024)+' GB VRAM':'VRAM unknown',c.limit_reason,c.models_path?'runs from '+c.models_path:'',c.note].filter(Boolean).join(' · '))}">${esc(c.label)}${c.kind==='llama_server'?'<span class="sub">read-only</span>':c.kind==='cafe'?'<span class="sub">cafe</span>':''}${c.kind==='cafe_pc'?pmPcHead(c):(c.online?'':'<span class="sub">offline</span>')}</th>`).join('')+'</tr>');
-  setHTML($('#pt tbody'),rows.map(r=>`<tr><td data-label="Model">${modelBadge(r.model)}${r.unsloth?' <span class="pill p-vio">Unsloth</span>':''}${r.in_main_store?' <span class="pill p-dim" title="in the cafe NAS main store">NAS</span>':''}</td><td class="r num" data-label="Size">${r.size_gb==null?'—':r.size_gb+' GB'}</td><td data-label="Quant">${esc(r.quant||'—')}</td>${cols.map(c=>pmCell(r,c)).join('')}</tr>`).join('')||`<tr><td colspan="${3+cols.length}" class="empty">No models match.</td></tr>`);
+  setHTML($('#pt thead'),'<tr><th>Model</th><th class="r">Size</th><th>Quant</th>'+cols.map(c=>`<th title="${esc([c.kind,c.pcs,c.gpu,c.vram_mb?Math.round(c.vram_mb/1024)+' GB VRAM':'VRAM unknown',c.limit_reason,c.models_path?'runs from '+c.models_path:'',c.note].filter(Boolean).join(' · '))}">${esc(c.label)}${c.kind==='llama_server'?'<span class="sub">read-only</span>':c.kind==='cafe'?'<span class="sub">cafe</span>':''}${c.kind==='cafe_pc'?pmPcHead(c):(c.online?'':'<span class="sub">offline</span>')}${(c.shared_with||[]).length?'<span class="sub" title="one model store: actions apply to the whole machine">machine '+esc(c.machine)+'</span>':''}</th>`).join('')+'</tr>');
+  setHTML($('#pt tbody'),rows.map(r=>`<tr><td data-label="Model">${modelBadge(r.model)}${r.unsloth?' <span class="pill p-vio">Unsloth</span>':''}${r.in_main_store?' <span class="pill p-dim" title="in the cafe NAS main store">NAS</span>':''}${r.in_catalogue?' <span class="pill p-dim" title="in fleet/models.txt: fleet-sync pulls it where enabled">catalogue</span>':''}${Object.values(r.cells).filter(x=>x.update_available&&!x.pin).length>1&&pmCanManage()?` <button class="chipbtn pm-updall" data-model="${esc(r.model)}">Update all</button>`:''}</td><td class="r num" data-label="Size">${r.size_gb==null?'—':r.size_gb+' GB'}</td><td data-label="Quant">${esc(r.quant||'—')}</td>${cols.map(c=>pmCell(r,c)).join('')}</tr>`).join('')||`<tr><td colspan="${3+cols.length}" class="empty">No models match.</td></tr>`);
   const s=m.site||{};
   setText($('#pnote'),`${rows.length} model(s) · cafe inventory ${s.inventory_at?new Date(s.inventory_at*1000).toLocaleTimeString():'not received yet'}${s.pending_list?' (refresh requested)':''}${s.free_gb!=null?' · NAS free '+s.free_gb+' GB':''}`);
-  setText($('#pmanage'),pmCanManage()?'Install pulls on that host (cafe groups: pulled into the NAS main store if missing, then linked into the profile; the PCs see it within seconds). A cafe PC column is managed once it has its own model set; changing its set applies at its next restart, done for you when it is idle. Fit = size × 1.2 + 1.5 GB against that GPU.':'View-only: '+(PUBLIC_VIEW?'model changes are not available on the public dashboard.':(m.manage_note||'not allowed from here')));
+  setText($('#pmanage'),pmCanManage()?'Home machines: the dashboard is the source of truth. Remove also disables the model on that machine (fleet-sync will not pull it back); Install re-enables it. Enable / Disable change the policy only. Update re-pulls the same tag; Pin freezes the installed digest (sync and Update skip it). vulcan-g0 and vulcan-g1 share one store: actions apply once to machine vulcan. '+(m.latest_checked_at?'Last update check '+new Date(m.latest_checked_at*1000).toLocaleString()+'. ':'No update check yet. ')+'Install pulls on that host (cafe groups: pulled into the NAS main store if missing, then linked into the profile; the PCs see it within seconds). A cafe PC column is managed once it has its own model set; changing its set applies at its next restart, done for you when it is idle. Fit = size × 1.2 + 1.5 GB against that GPU.':'View-only: '+(PUBLIC_VIEW?'model changes are not available on the public dashboard.':(m.manage_note||'not allowed from here')));
   setHTML($('#pjobs'),(m.jobs||[]).slice().reverse().map(j=>{const pct=j.total?Math.round(100*(j.completed||0)/j.total)+'%':'';const cls=j.state==='done'?'p-ok':j.state==='failed'?'p-bad':'p-warn';
     return `<div style="margin:.2rem 0"><span class="pill ${cls}">${esc(j.state)}</span> ${esc(j.action)} ${esc(j.model)} on ${esc(j.target)} <span class="muted">${esc(j.status||'')} ${pct}${j.error?' · '+esc(j.error):''}</span></div>`}).join(''));
 }
-async function pmPost(url,body){const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body)});return [r,await r.json().catch(()=>({}))]}
+const FLEET_CSRF='__FLEET_CSRF__';
+async function pmPost(url,body){const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json','x-fleet-csrf':FLEET_CSRF},body:JSON.stringify(body)});return [r,await r.json().catch(()=>({}))]}
 $('#placement').addEventListener('toggle',()=>{if($('#placement').open)loadPlacement()});
-$('#prefresh').onclick=loadPlacement;['#psearch','#pinst','#punsloth'].forEach(s=>$(s).addEventListener('input',renderPlacement));
+$('#prefresh').onclick=loadPlacement;
+$('#pcheckupd').onclick=async()=>{if(!pmCanManage())return;const [r,j]=await pmPost('/gpu/models/check-updates',{});setText($('#pnote'),r.ok?'Checking the registries for newer digests…':'Not started: '+(j.error||'HTTP '+r.status));setTimeout(loadPlacement,1500)};['#psearch','#pinst','#punsloth'].forEach(s=>$(s).addEventListener('input',renderPlacement));
 $('#pt').addEventListener('click',async ev=>{
   const p=ev.target.closest('.pm-pc');
   if(p){if(p.disabled||!pmCanManage())return;const d=p.dataset,body={pc:d.pc,mode:d.mode};
@@ -1795,15 +1819,26 @@ $('#pt').addEventListener('click',async ev=>{
     p.disabled=true;const [r,j]=await pmPost('/gpu/models/pc-profile',body);
     setText($('#pnote'),r.ok?(j.already?j.note:`${d.mode==='own'?'Own model set':'Back to group'} for ${d.pc} started: ${j.note||''}`):'Not started: '+(j.error||'HTTP '+r.status));
     loadPlacement();return}
+  const pol=ev.target.closest('.pm-pol,.pm-upd,.pm-pin,.pm-updall');
+  if(pol){if(pol.disabled||!pmCanManage())return;const d=pol.dataset;let r,j;
+    if(pol.classList.contains('pm-pol')){const on=d.on==='1',body={host:d.col,model:d.model,enabled:on};
+      if(!on){if(!window.confirm(`Disable ${d.model} on ${d.col}?\n\nRouting stops using it there and fleet-sync will not pull it. ${d.inst?'It stays on disk (Remove deletes it).':''}`))return;body.confirm=true}
+      pol.disabled=true;[r,j]=await pmPost('/gpu/models/policy',body);setText($('#pnote'),r.ok?`${d.model} on ${j.machine||d.col}: ${j.note}`:'Not changed: '+(j.error||'HTTP '+r.status))}
+    else if(pol.classList.contains('pm-upd')){pol.disabled=true;[r,j]=await pmPost('/gpu/models/update',{host:d.col,model:d.model});setText($('#pnote'),r.ok?`Update of ${d.model} on ${d.col} started.`:'Not updated: '+(j.error||'HTTP '+r.status))}
+    else if(pol.classList.contains('pm-updall')){if(!window.confirm(`Re-pull ${d.model} on every home machine that has it (pinned machines are skipped)?`))return;pol.disabled=true;[r,j]=await pmPost('/gpu/models/update',{model:d.model,all:true});
+      setText($('#pnote'),r.ok?`Update of ${d.model} started on ${(j.jobs||[]).length} machine(s)`+((j.skipped||[]).length?'; skipped: '+j.skipped.map(x=>x.machine+' ('+x.why+')').join(', '):''):'Not updated: '+(j.error||'HTTP '+r.status))}
+    else{const p=d.pin==='1';if(!window.confirm(p?`Pin ${d.model} on ${d.col} at its installed digest?\n\nfleet-sync and Update will not change it there until you unpin.`:`Unpin ${d.model} on ${d.col}?`))return;
+      pol.disabled=true;[r,j]=await pmPost('/gpu/models/pin',{host:d.col,model:d.model,pin:p});setText($('#pnote'),r.ok?`${d.model} on ${j.machine}: ${p?'pinned at '+j.pin:'unpinned'}`:'Not changed: '+(j.error||'HTTP '+r.status))}
+    loadPlacement();return}
   const b=ev.target.closest('.pm-act');if(!b||b.disabled||!pmCanManage())return;
   const d=b.dataset,key=d.kind==='cafe'?'group':d.kind==='cafe_pc'?'pc':'host',body={[key]:d.kind==='cafe_pc'?d.col.replace(/^pc-/,''):d.col,model:d.model};
   if(d.act==='install'){
     if(d.fits==='0'&&!window.confirm(`${d.model} does not fit ${d.col} by the VRAM rule. Install anyway?`))return;
     if(d.fits==='0')body.force=true;
     b.disabled=true;const [r,j]=await pmPost('/gpu/models/install',body);
-    setText($('#pnote'),r.ok?(j.already?j.note:`Install of ${d.model} on ${d.col} started.`):'Not started: '+(j.error||'HTTP '+r.status));
+    setText($('#pnote'),r.ok?(j.already?j.note:`Install of ${d.model} on ${d.col} started.`+(j.policy&&j.policy.changed?' Re-enabled on this machine.':'')):'Not started: '+(j.error||'HTTP '+r.status));
   }else{
-    if(!window.confirm(`Remove ${d.model} from ${d.col}?\n\nThis deletes the model from that ${d.kind==='cafe'?'cafe profile store (the PCs lose it within seconds)':d.kind==='cafe_pc'?'PC\'s own model set (it loses it within seconds)':'host'} and cannot be undone.`))return;
+    if(!window.confirm(`Remove ${d.model} from ${d.col}?\n\nThis deletes the model from that ${d.kind==='cafe'?'cafe profile store (the PCs lose it within seconds)':d.kind==='cafe_pc'?'PC\'s own model set (it loses it within seconds)':'machine and disables it there, so fleet-sync does not pull it back (Install or Enable undoes the policy)'} and cannot be undone.`))return;
     body.confirm=true;b.disabled=true;let [r,j]=await pmPost('/gpu/models/remove',body);
     if(r.status===409&&j.can_override){
       const msg=`${d.model} is named in ${j.hermes_ref_count||(j.hermes_refs||[]).length} Hermes config file(s), e.g.\n${(j.hermes_refs||[]).slice(0,5).join('\n')}\n\nStill installed on: ${(j.still_installed_on||[]).join(', ')||'nothing else'}.\n\nRemove anyway?`;
@@ -1812,6 +1847,74 @@ $('#pt').addEventListener('click',async ev=>{
     setText($('#pnote'),r.ok?`Remove of ${d.model} on ${d.col} started.`:'Not removed: '+(j.error||'HTTP '+r.status));
   }
   loadPlacement();
+});
+
+/* ---------- settings tab: GET /gpu/settings, POST /gpu/settings/<id> (LAN only; fleet_settings.py) ---------- */
+let SET=null;
+async function loadSettings(){
+  try{const r=await fetch('/gpu/settings',{cache:'no-store'});if(!r.ok)throw new Error('HTTP '+r.status);SET=await r.json()}catch(e){setText($('#setnote'),'Settings unavailable: '+e.message);return}
+  renderSettings();
+}
+function setCan(){return SET&&SET.can_manage&&!PUBLIC_VIEW}
+function setPre(v){return v==null?'<span class="muted">unknown</span>':typeof v!=='object'?esc(String(v)):'<pre style="white-space:pre-wrap;overflow-wrap:anywhere;font-size:.72rem;margin:.3rem 0">'+esc(JSON.stringify(v,null,1))+'</pre>'}
+function setEditor(it){
+  const dis=setCan()&&it.writable?'':' disabled title="'+esc(PUBLIC_VIEW?'read-only on the public dashboard':(SET.manage_note||'read-only here'))+'"',v=it.value;
+  if(it.id==='host_models'&&v){
+    const rows=Object.entries(v.machines||{}).map(([m,r])=>`<tr data-machine="${esc(m)}"><td>${esc(m)}</td>
+      <td><input class="in set-en" value="${esc((r.enable||[]).join(', '))}" style="width:100%"${dis}></td>
+      <td><input class="in set-dis" value="${esc((r.disable||[]).join(', '))}" style="width:100%"${dis}></td>
+      <td>${Object.entries(r.pin||{}).map(([k,d])=>`<span class="pill p-vio" title="${esc(d)}">${esc(k)} @ ${esc(String(d).replace('sha256:','').slice(0,12))}</span> <button class="chipbtn" data-act="unpin" data-machine="${esc(m)}" data-model="${esc(k)}"${dis}>Unpin</button>`).join('<br>')||'<span class="muted">none</span>'}</td>
+      <td><button class="chipbtn" data-act="save-machine" data-machine="${esc(m)}"${dis}>Save</button></td></tr>`).join('');
+    return `<div class="tbl-wrap"><table><thead><tr><th>Machine</th><th>Enable (globs, comma separated)</th><th>Disable (globs; wins)</th><th>Pins</th><th></th></tr></thead><tbody>${rows}</tbody></table></div>
+      <div class="muted" style="font-size:.72rem">Host to machine map: ${esc(Object.entries(v.hosts||{}).map(([h,m])=>h+' → '+m).join(', ')||'none')}. An unlisted machine has everything enabled. Pins are set per model from the Model placement card.</div>`}
+  if(it.id==='models_txt'){
+    return `<div style="display:flex;flex-wrap:wrap;gap:.3rem;margin:.3rem 0">${(v||[]).map(x=>`<span class="pill p-dim">${esc(x)} <button class="chipbtn" data-act="cat-remove" data-model="${esc(x)}" style="padding:0 .3rem"${dis} title="remove from models.txt (deletes nothing on disk)">×</button></span>`).join('')}</div>
+      <div class="toolbar"><input class="in" id="set-cat-add" placeholder="model:tag (e.g. qwen3:8b)" style="max-width:280px"${dis}><button class="chipbtn" data-act="cat-add"${dis}>Add to catalogue</button></div>`}
+  if(it.id==='autopublish_timer'){
+    const cur=(v&&v.OnUnitActiveSec)||'';
+    return `<div class="toolbar">Every <select class="in" id="set-autopub"${dis}>${['6h','12h','24h'].map(o=>`<option${o===cur?' selected':''}>${o}</option>`).join('')}</select><button class="chipbtn" data-act="autopub"${dis}>Save</button><span class="muted" style="font-size:.72rem">now: ${esc(v&&v.interval||'unknown')}</span></div>`}
+  if(it.id==='site_settings'&&v){
+    const k=v.known||{};
+    return `<div class="muted" style="font-size:.72rem">Last known from the site: ${v.known_at?new Date(v.known_at*1000).toLocaleString():'never reported (it is returned by a site_settings op)'}</div>${setPre(v.known)}
+      ${v.asset_rollout?'<div style="font-size:.74rem">Asset rollout:</div>'+setPre(v.asset_rollout):''}
+      <div class="toolbar">asset_canary <input class="in" id="set-canary" value="${esc(k.asset_canary||'')}" placeholder="PC name, empty = automatic" style="max-width:220px"${dis}><button class="chipbtn" data-act="canary"${dis}>Queue signed op</button></div>`}
+  if(it.id==='ollama_versions'){
+    return `<div class="tbl-wrap"><table><thead><tr><th>Host</th><th>Machine</th><th>Ollama</th></tr></thead><tbody>${(v||[]).map(x=>`<tr><td>${esc(x.host)}</td><td>${esc(x.machine||'')}</td><td>${x.version?esc(x.version):'<span class="muted">'+esc(x.error||'?')+'</span>'}</td></tr>`).join('')||'<tr><td colspan="3" class="empty">No hosts answered.</td></tr>'}</tbody></table></div>`}
+  if(it.id==='front_tunables'&&v){
+    return `<div class="tbl-wrap"><table><thead><tr><th>Variable</th><th>Value</th><th>File</th></tr></thead><tbody>${Object.entries(v.env||{}).map(([k,x])=>`<tr><td><code>${esc(k)}</code></td><td>${esc(x)}</td><td class="muted">${esc(String((v.source||{})[k]||'').split('/').pop())}</td></tr>`).join('')}</tbody></table></div>`+((v.environment_files||[]).length?'<div class="muted" style="font-size:.72rem">Also loads (not read here): '+esc(v.environment_files.join(', '))+'</div>':'')}
+  return setPre(v);
+}
+function renderSettings(){
+  const items=(SET&&SET.settings)||[],groups=[...new Set(items.map(x=>x.group))];
+  setHTML($('#setlist'),groups.map(g=>`<h3 style="margin:1rem 0 .4rem">${esc(g)}</h3>`+items.filter(x=>x.group===g).map(it=>`<div class="card" style="margin-bottom:.7rem" data-setting="${esc(it.id)}">
+    <div style="display:flex;gap:.5rem;align-items:baseline;flex-wrap:wrap"><strong>${esc(it.label)}</strong>${it.writable&&setCan()?'<span class="pill p-info">editable</span>':'<span class="pill p-dim">read-only</span>'}${it.needs_restart?'<span class="pill p-warn">needs restart</span>':''}</div>
+    <div class="muted" style="font-size:.74rem;margin:.2rem 0">${esc(it.description)}</div>
+    <div class="muted" style="font-size:.7rem">Source: <code>${esc(it.source)}</code></div>
+    ${(it.warnings||[]).map(w=>`<div class="pill p-warn" style="margin:.3rem 0;white-space:normal">${esc(w)}</div>`).join('')}
+    ${it.needs_sudo?`<div style="font-size:.72rem;margin:.3rem 0">Needs sudo: <code>${esc(it.needs_sudo)}</code></div>`:''}
+    <div>${setEditor(it)}</div></div>`).join('')).join(''));
+  setText($('#setnote'),setCan()?'Changes are written immediately and audited.':'Read-only: '+(PUBLIC_VIEW?'the public dashboard cannot change settings.':(SET.manage_note||'not allowed from here')));
+}
+async function setPost(id,body){const r=await fetch('/gpu/settings/'+encodeURIComponent(id),{method:'POST',headers:{'content-type':'application/json','x-fleet-csrf':FLEET_CSRF},body:JSON.stringify(body)});return [r,await r.json().catch(()=>({}))]}
+$('#setrefresh').onclick=loadSettings;
+$('#setlist').addEventListener('click',async ev=>{
+  const b=ev.target.closest('button[data-act]');if(!b||b.disabled||!setCan())return;const d=b.dataset;let r,j,msg='';
+  const list=x=>String(x||'').split(',').map(s=>s.trim()).filter(Boolean);
+  if(d.act==='save-machine'){const tr=b.closest('tr'),en=list(tr.querySelector('.set-en').value),di=list(tr.querySelector('.set-dis').value);
+    if(!window.confirm(`Save the policy of ${d.machine}?\n\nenable: ${en.join(', ')||'(nothing)'}\ndisable: ${di.join(', ')||'(nothing)'}\n\nRouting re-reads it at once; fleet-sync uses it on its next run. Nothing is deleted from disk.`))return;
+    [r,j]=await setPost('host_models',{machine:d.machine,enable:en,disable:di});msg=r.ok?(j.changed?'Saved '+d.machine+'.':'No change.'):''}
+  else if(d.act==='unpin'){if(!window.confirm(`Unpin ${d.model} on ${d.machine}?`))return;
+    const cur=((SET.settings.find(x=>x.id==='host_models')||{}).value||{}).machines||{},pins=Object.assign({},(cur[d.machine]||{}).pin||{});delete pins[d.model];
+    [r,j]=await setPost('host_models',{machine:d.machine,pin:pins});msg=r.ok?'Unpinned '+d.model+' on '+d.machine+'.':''}
+  else if(d.act==='cat-remove'){if(!window.confirm(`Remove ${d.model} from fleet/models.txt?\n\nfleet-sync stops pulling it; nothing already installed is deleted.`))return;
+    [r,j]=await setPost('models_txt',{remove:[d.model]});msg=r.ok?'Removed '+((j.removed||[]).join(', ')||'nothing')+'.':''}
+  else if(d.act==='cat-add'){const v=($('#set-cat-add').value||'').trim();if(!v)return;[r,j]=await setPost('models_txt',{add:[v]});msg=r.ok?((j.added||[]).length?'Added '+j.added.join(', ')+'.':'Already listed.'):''}
+  else if(d.act==='autopub'){const v=$('#set-autopub').value;if(!window.confirm(`Run the fleet release / update check every ${v}?`))return;[r,j]=await setPost('autopublish_timer',{interval:v});msg=r.ok?'Timer set to every '+v+'.':''}
+  else if(d.act==='canary'){const v=($('#set-canary').value||'').trim();if(!window.confirm(`Queue the signed site_settings op asset_canary=${v||'(automatic)'} to the site controller?`))return;
+    [r,j]=await setPost('site_settings',{values:{asset_canary:v}});msg=r.ok?'Queued as '+j.queued+': '+j.note:''}
+  else return;
+  setText($('#setnote'),r.ok?msg:'Not changed: '+(j.error||'HTTP '+r.status));
+  loadSettings();
 });
 
 /* ---------- nodes: servers -> workers ---------- */
@@ -3740,7 +3843,7 @@ async function routeHash(){
   if(parts[0]==='device'||parts[0]==='gpu'){
     show('nodes');history.replaceState(null,'','#'+h);$('#tab-nodes').classList.add('hide');const panel=$('#device-detail');panel.classList.remove('hide');panel.textContent='Loading device…';
     try{const r=await fetch('/gpu/devices/'+encodeURIComponent(decodeURIComponent(parts[1])));if(!r.ok)throw Error('Device unavailable');const d=await r.json();d._receivedAt=performance.now();if(location.hash==='#'+h)renderDeviceDetail(d,parts[0]==='gpu'?decodeURIComponent(parts[2]):null,'#'+h)}catch(e){if(location.hash==='#'+h)panel.textContent=String(e)}
-  }else{if(h==='events'&&raw.includes('?')){const q=new URLSearchParams(raw.split('?')[1]);for(const [key,id] of [['type','evtype'],['severity','evseverity'],['device','evdevice'],['gpu','evgpu'],['model','evmodel'],['q','evq']])if(q.has(key))$('#'+id).value=q.get(key);eventsPage=Number(q.get('page')||1)}show(['overview','live','nodes','models','tests','events','achievements'].includes(h)?h:'overview')}
+  }else{if(h==='events'&&raw.includes('?')){const q=new URLSearchParams(raw.split('?')[1]);for(const [key,id] of [['type','evtype'],['severity','evseverity'],['device','evdevice'],['gpu','evgpu'],['model','evmodel'],['q','evq']])if(q.has(key))$('#'+id).value=q.get(key);eventsPage=Number(q.get('page')||1)}show(['overview','live','nodes','models','tests','events','achievements','settings'].includes(h)?h:'overview')}
 }
 window.addEventListener('hashchange',routeHash);
 
@@ -3788,7 +3891,7 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden){tick();sc
 function show(t){
   if(tab!==t){routing.suppressMotion=true;rtStopMotion()}
   tab=t;document.querySelectorAll('.tab').forEach(b=>{const on=b.dataset.tab===t;if(b.classList.contains('active')!==on)b.classList.toggle('active',on)});
-  ['overview','live','nodes','models','tests','events','achievements'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
+  ['overview','live','nodes','models','tests','events','achievements','settings'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
   if(t==='overview'&&OV){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);loadHistory();loadMiniEvents();Object.values(charts).forEach(c=>c.resize())}
   if(t==='live'){routingLayout();refreshDevices().then(routingLayout);loadWorkloads();FL.primed=false;flKick()}
   if(t==='models')loadRouterStats(true).then(renderModels);
@@ -3796,6 +3899,7 @@ function show(t){
   if(t==='events')refreshDevices().then(loadEvents);
   if(t==='tests')loadDevices();
   if(t==='achievements'){renderAchievements();loadAchievements()}
+  if(t==='settings')loadSettings();
   $('#device-detail').classList.add('hide');
   liveTick($('#tab-'+t));
   history.replaceState(null,'','#'+t);
@@ -3849,3 +3953,8 @@ import hashlib  # noqa: E402
 
 PAGE_BUILD = hashlib.sha256(DASHBOARD_HTML.encode("utf-8")).hexdigest()[:12]
 DASHBOARD_HTML = DASHBOARD_HTML.replace("__PAGE_BUILD__", PAGE_BUILD)
+try:  # write guard: the page token every dashboard POST to /gpu/models/* and /gpu/settings/* sends (fleet_modelctl.write_allowed)
+    from fleet_modelctl import CSRF_TOKEN as _CSRF
+except Exception:  # noqa: BLE001 - a page without the token can still read; writes are refused
+    _CSRF = ""
+DASHBOARD_HTML = DASHBOARD_HTML.replace("__FLEET_CSRF__", _CSRF)

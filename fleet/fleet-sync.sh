@@ -13,6 +13,9 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 # shellcheck disable=SC1091
 [ -f "$HERE/fleet.env" ] && . "$HERE/fleet.env"
+# model_hub.py and host_models.py read these from the environment: fleet.env only sets them, so export them, or the
+# per-machine policy (host-models.json: disabled models, pins) silently falls back to "everything enabled" there.
+export FLEET_MODEL_HUB FLEET_MODEL_STORES FLEET_HOST_MACHINES FLEET_HOST_VRAM_GB 2>/dev/null || true
 
 FLEET_HOSTS="${FLEET_HOSTS:-}"
 FLEET_USER="${FLEET_USER:-$USER}"
@@ -195,6 +198,10 @@ converge_models() {
     cp "$MODELS_FILE" "$want_file"
   fi
   log "[$h] host-models.json: $(grep -c . "$want_file") of $(grep -cv '^[[:space:]]*\(#\|$\)' "$MODELS_FILE") catalogue model(s) enabled for this machine"
+  # Pinned models (host-models.json machines.<m>.pin) are frozen on this machine: a missing pinned model is not pulled,
+  # because an internet pull fetches the newest digest, not the pinned one. Installed models are never re-pulled here.
+  local pinned_file; pinned_file="$(mktemp)"
+  python3 "$REPO/host_models.py" pinned "$h" 2>/dev/null | cut -f1 > "$pinned_file" || true
   while IFS= read -r line; do
     line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
     [ -z "$line" ] && continue
@@ -204,6 +211,10 @@ converge_models() {
     fi
     if _memo_skip "$h" "$line"; then
       skipped=$((skipped + 1))
+      continue
+    fi
+    if grep -qixF "$line" "$pinned_file" || { [ "${line##*:}" = "$line" ] && grep -qixF "$line:latest" "$pinned_file"; }; then
+      log "[$h] skipping $line: pinned on this machine (a pull would fetch the newest digest, not the pinned one)"
       continue
     fi
     if [ -n "${FLEET_MODEL_HUB:-}" ] && ! python3 "$HERE/model_hub.py" fits "$h" "$line" 2>/dev/null; then
@@ -251,7 +262,7 @@ converge_models() {
     printf '%s\n' "$now_have" | grep -qxF "$line" || missing_n=$((missing_n + 1))
   done < "$want_file"
   log "[$h] still missing after this run: $missing_n model(s)"
-  rm -f "$want_file"
+  rm -f "$want_file" "$pinned_file"
   return 0
 }
 
