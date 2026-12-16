@@ -97,20 +97,29 @@ class FleetStore:
     INVENTORY_PRUNE_EVERY_S = 300
     _inventory_pruned_at = 0.0
 
-    def prune_inventory(self, now=None):
+    INVENTORY_PRUNE_BATCH = int(os.environ.get('FLEET_INVENTORY_PRUNE_BATCH', '2000'))
+
+    def prune_inventory(self, now=None, batch=None):
+        """Delete at most `batch` of the oldest expired rows, keeping each device's latest row.
+        Bounded on purpose: one unbounded DELETE over a 30 GB backlog held the lock for minutes,
+        grew the WAL to 9.6 GB (disk full) and the front never answered (2026-12-16).
+        Returns the number of rows deleted; a full batch means more backlog remains."""
         now = time.time() if now is None else now
+        batch = self.INVENTORY_PRUNE_BATCH if batch is None else batch
         with self.lock, self.db:
             return self.db.execute(
-                'DELETE FROM inventory_snapshots WHERE observed_at < ? AND id NOT IN '
-                '(SELECT max(id) FROM inventory_snapshots GROUP BY device_id)',
-                (now - self.INVENTORY_KEEP_S,)).rowcount
+                'DELETE FROM inventory_snapshots WHERE id IN (SELECT id FROM inventory_snapshots '
+                'WHERE observed_at < ? AND id NOT IN (SELECT max(id) FROM inventory_snapshots GROUP BY device_id) '
+                'ORDER BY id LIMIT ?)',
+                (now - self.INVENTORY_KEEP_S, batch)).rowcount
 
     def inventory(self, data):
         now = time.time()
         if self.INVENTORY_KEEP_S > 0 and now - self._inventory_pruned_at >= self.INVENTORY_PRUNE_EVERY_S:
             self._inventory_pruned_at = now
             try:
-                self.prune_inventory(now)
+                if self.prune_inventory(now) >= self.INVENTORY_PRUNE_BATCH:
+                    self._inventory_pruned_at = now - self.INVENTORY_PRUNE_EVERY_S + 2   # backlog: next batch in ~2 s
             except sqlite3.Error as e:
                 print(f'fleet_store: inventory prune failed: {e}', flush=True)
         with self.lock, self.db:
