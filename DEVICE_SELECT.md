@@ -167,3 +167,23 @@ OLLAMA_NUM_PARALLEL in that host's environment), else the front default.
 |---|---|---|
 | `FLEET_ACCEPT_LEGACY_CONTROLLER_INVENTORY` | `1` | Accept an old controller's per-PC model list (no provenance keys at all) as `controller_legacy`, status `reported`: routable, listed in `/api/tags`, labelled "Reported by controller, not verified by agent", never `verified`. With no per-PC list, the controller-level list is used as `controller_aggregate`. An agent's `own_ollama` list always wins; a row carrying any provenance key is judged strictly. |
 | `FLEET_REMOTE_DEFAULT_SLOTS` | `1` | Capacity for a remote host that declares neither fleet_hosts `slots` nor `OLLAMA_NUM_PARALLEL` (it no longer inherits this host's VRAM default). |
+
+## llama-server hosts (Unsloth, CPU + RAM)
+
+A `llama-server` instance (for example two Unsloth GGUF servers running on Raider itself) is a registry entry with
+`"backend": "llama_server"`. It is polled with `GET {url}/health` and `GET {url}/v1/models` (3 s timeouts), never via
+`/gpu/status` or `/api/tags`; the ids it lists are its verified inventory (`model_inventory_source`
+`llama_server_v1_models`). It reports no GPU, so it is a CPU/RAM server: it passes placement only for models it lists,
+is never reserved-heavy even when its name contains `raider`, and ranks after every GPU host that has the model
+(it is marked RAM-offload, so its timeouts are the longer offload ones). Optional `"model_sizes": {"<id>": <GB>}` gives
+sizes for the dashboard; nothing is invented when absent.
+
+```json
+{"name": "raider-unsloth-inkling", "url": "http://127.0.0.1:8090", "backend": "llama_server", "slots": 1, "power_rank": 9},
+{"name": "raider-unsloth-qwen4",   "url": "http://127.0.0.1:8091", "backend": "llama_server", "slots": 1, "power_rank": 9}
+```
+
+Clients call the front's OpenAI endpoints: `POST /v1/chat/completions` or `/v1/completions` with the model id
+(`inkling-2-mini`, `qwen4-35b-a3b`); path and body go to the server unchanged. The Ollama API (`/api/chat`,
+`/api/generate`) answers 400 for these models and names the `/v1` endpoint. `/api/tags` and `/v1/models` list them with
+`"backend": "llama_server"`.

@@ -11,6 +11,14 @@ DEFAULTS = dict(targets=dict(trivial=40, light=30, standard=20, heavy=10),
                 band_boundaries=None)
 
 
+def is_reserved(d):
+    """Raider-named hosts keep the heavy-work reserve, except a llama-server (CPU/RAM) instance that merely
+    runs on Raider: it has its own slots and is never the reserved GPU."""
+    if d.get('backend') == 'llama_server':
+        return bool(d.get('reserved_heavy'))
+    return bool(d.get('reserved_heavy') or 'raider' in d.get('name', '').lower())
+
+
 def parse_hint(value):
     try:
         value = json.loads(value) if isinstance(value, str) else value
@@ -86,8 +94,7 @@ def capability_bands(devices, tier, cfg):
     bands, anchors = {}, {}
     boundaries = cfg.get('band_boundaries')
     for d in sorted(devices, key=power_rank):
-        reserved = bool(tier != 'heavy' and
-                        (d.get('reserved_heavy') or 'raider' in d.get('name', '').lower()))
+        reserved = bool(tier != 'heavy' and is_reserved(d))
         rank = power_rank(d)
         if boundaries is not None:
             band = bisect_left(sorted(boundaries), rank)
@@ -128,7 +135,7 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
     cursors = cursors if cursors is not None else {}
     scored, known, unknown = [], [], []
     for d in devices:
-        reserved = d.get('reserved_heavy') or 'raider' in d.get('name', '').lower()
+        reserved = is_reserved(d)
         slots = slots_for(d, model_size_gb, c)
         if reserved and tier != 'heavy':
             slots = max(0, slots - c['reserve_slots_self'])
@@ -167,16 +174,21 @@ def select_device(devices, model, model_size_gb, tier, hint=None, pin=None, cfg=
         if why is None:
             (unknown if unproven else known).append((d, slots))
     sequence = c.get('request_index', 0)
-    # Reserved devices remain last resort even when they have proven history.
-    for reserved in (False, True):
-        proven = [entry for entry in known if bands[entry[0]['url']][0] == reserved]
-        fresh = [entry for entry in unknown if bands[entry[0]['url']][0] == reserved]
-        if proven and fresh and sequence > 0 and sequence % max(1, c['probe_every']) == 0:
-            return round_robin(fresh, bands, model, cursors), 'UNKNOWN recovery probe', scored
-        if proven:
-            return round_robin(proven, bands, model, cursors), 'weakest capable', scored
-        if fresh:
-            return round_robin(fresh, bands, model, cursors), 'UNKNOWN fallback', scored
+    # A llama-server host (CPU/RAM, slow) is tried only when no GPU host can take the request.
+    slow = lambda entry: entry[0].get('backend') == 'llama_server'
+    for pool in (False, True):
+        pk = [e for e in known if slow(e) == pool]
+        pu = [e for e in unknown if slow(e) == pool]
+        # Reserved devices remain last resort even when they have proven history.
+        for reserved in (False, True):
+            proven = [entry for entry in pk if bands[entry[0]['url']][0] == reserved]
+            fresh = [entry for entry in pu if bands[entry[0]['url']][0] == reserved]
+            if proven and fresh and sequence > 0 and sequence % max(1, c['probe_every']) == 0:
+                return round_robin(fresh, bands, model, cursors), 'UNKNOWN recovery probe', scored
+            if proven:
+                return round_robin(proven, bands, model, cursors), 'weakest capable', scored
+            if fresh:
+                return round_robin(fresh, bands, model, cursors), 'UNKNOWN fallback', scored
     reason = 'pinned device unavailable' if pin is not None else 'no capable device available'
     reasons = ', '.join(f"{d['name']}:{d['reason']}" for d in scored)
     return None, f"{reason}; {reasons or 'no devices'}", scored

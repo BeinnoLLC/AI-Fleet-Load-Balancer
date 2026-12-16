@@ -221,7 +221,9 @@ def inventory(hosts, nodes, sessions):
             inventory_rows = p["model_inventory"]  # the PC's last own list, shown with its age; never routed while stale
         elif kind in ("pc", "server") and inventory_status != "verified":
             inventory_rows = []
+        llama = p.get("backend") == "llama_server"   # CPU/RAM server: no GPU board, its health is the poll
         return {"id": identity, "name": p.get("name"), "kind": kind, "controller": controller,
+                **({"backend": "llama_server"} if llama else {}),
                 "site": controller["name"] if controller else "home", "host_label": p.get("name"), "machine_id": physical_host(p, controller),
                 "model_limit_bytes": limit_bytes, "model_limit_reason": limit_why,
                 "last_error": p.get("last_error"), "tokens_per_s": p.get("tokens_per_s"),
@@ -245,7 +247,7 @@ def inventory(hosts, nodes, sessions):
                           "gpu_util_pct": g.get("utilization_pct"), "outcomes": g.get("outcomes")} for g in gs], "models": models(inventory_rows),
                 "states": {"gizmo_available": gz.get("connected") if gz.get("known") else None,
                            "installer_ok": p.get("installer_ok"), "heartbeat_online": p.get("online"),
-                           "inference_ready": (p.get("ollama_ok") if p.get("ollama_ok") is False else None) if offline else p.get("ollama_ok"),
+                           "inference_ready": (p.get("ollama_ok") if p.get("ollama_ok") is False else None) if offline else (p.get("online") if llama else p.get("ollama_ok")),
                            "user_active": p.get("user_active", p.get("customer_active", p.get("yielded")))},
                 "last_seen": {"heartbeat": iso(p.get("heartbeat_at") or (time.time() - p["last_seen_s_ago"] if isinstance(p.get("last_seen_s_ago"), (int, float)) else None)), "inventory": iso(p.get("model_inventory_at") if kind in ("pc", "server") else p.get("inventory_at")),
                               "gizmo": iso(p.get("gizmo_at"))}, "status_text": p.get("status") or p.get("yield_reason") or "not collected"}

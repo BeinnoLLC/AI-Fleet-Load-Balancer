@@ -1265,6 +1265,7 @@ def _build_app() -> FastAPI:
                         circuit = None
                 rows.append({**h, "route": cfg.get("route"), "max_model_gb": cfg.get("max_model_gb"),
                              "reserved_heavy": cfg.get("reserved_heavy"), "power_rank": cfg.get("power_rank"),
+                             "backend": cfg.get("backend"), "ram_offload_mb": cfg.get("ram_offload_mb"),
                              "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
                              "temp": max(temps) if temps else None, "cap": _target_cap(gpu, url),
                              "circuit": circuit,
@@ -1635,6 +1636,33 @@ def _build_app() -> FastAPI:
                    why=f"model not found: no fleet host lists {model} ({len(names)} names known)")
         return JSONResponse({"error": client_errors.not_found_message(model)}, status_code=404)
 
+    def _llama_only_model(model) -> bool:
+        """True when `model` is listed by a llama-server host and by no Ollama host (so /api/* cannot serve it)."""
+        gpu = state.get("gpu")
+        if gpu is None or not callable(getattr(gpu, "snapshot", None)) or not isinstance(model, str) or not model:
+            return False
+        key = fleet_lb.model_key(model)
+        on_llama = on_other = False
+        for h in gpu.snapshot():
+            names = {fleet_lb.model_key(m.get("name") if isinstance(m, dict) else m)
+                     for m in (gpu_monitor.usable_models(h) or []) if (m.get("name") if isinstance(m, dict) else m)}
+            if key in names:
+                if h.get("backend") == "llama_server":
+                    on_llama = True
+                else:
+                    on_other = True
+        return on_llama and not on_other
+
+    def _llama_api_refusal(model):
+        """Clear 400 for an Ollama-API call (/api/chat, /api/generate) naming a llama-server-only model."""
+        if not _llama_only_model(model):
+            return None
+        events.log("routing", chosen_upstream="refused", model=model, status=400,
+                   why="model is served by a llama-server host: OpenAI /v1 API only")
+        return JSONResponse({"error": f"model {model} is served by a llama-server backend that speaks only the OpenAI API: "
+                                      "call POST /v1/chat/completions or /v1/completions, not the Ollama /api/* endpoints"},
+                            status_code=400)
+
     def _fleet_tag_rows() -> list:
         """Models other fleet hosts can serve right now: verified inventories, and
         Medianet PCs' lists under the same rules routing uses (incl. an old
@@ -1647,6 +1675,7 @@ def _build_app() -> FastAPI:
         for h in gpu.snapshot():
             if h.get("is_self"):
                 continue
+            llama = h.get("backend") == "llama_server"
             members = (gpu.state.get(h.get("name")) or {}).get("members")
             lists = []
             if isinstance(members, list):
@@ -1668,7 +1697,8 @@ def _build_app() -> FastAPI:
                         d = m if isinstance(m, dict) else {}
                         out[name] = {"name": name, "model": name, "size": d.get("size") or 0,
                                      "digest": d.get("digest") or "", "modified_at": d.get("modified_at") or "2026-01-01T00:00:00Z",
-                                     "details": d.get("details") or {}}
+                                     "details": d.get("details") or {},
+                                     **({"backend": "llama_server", "api": "openai-v1"} if llama else {})}
         return list(out.values())
 
     @app.get("/api/tags")
@@ -1737,7 +1767,8 @@ def _build_app() -> FastAPI:
             for row in _fleet_tag_rows():
                 if row["name"] not in ids:
                     ids.add(row["name"])
-                    out.append({"id": row["name"], "object": "model", "created": 1767225600, "owned_by": "fleet"})
+                    out.append({"id": row["name"], "object": "model", "created": 1767225600, "owned_by": "fleet",
+                                **({"backend": row["backend"]} if row.get("backend") else {})})
         except Exception as exc:
             print(f"[fleet] /v1/models merge failed: {type(exc).__name__}: {exc}", flush=True)
         out.append({"id": STRATA_TAG, "object": "model", "created": 1767225600, "owned_by": "strata"})
@@ -1910,6 +1941,9 @@ def _build_app() -> FastAPI:
         if _is_jev_model(payload.get("model")):
             answers = await _run_engine(payload)
             return _chat_reply(answers, JEV_TAG, bool(payload.get("stream")), openai=False)
+        refusal = _llama_api_refusal(payload.get("model"))
+        if refusal is not None:
+            return refusal
         return await _proxy(request)
 
     @app.post("/gpu/diagnostic/generate")
@@ -1935,6 +1969,9 @@ def _build_app() -> FastAPI:
         if _is_jev_model(payload.get("model")):
             answers = await _run_engine(payload)
             return _chat_reply(answers, JEV_TAG, bool(payload.get("stream")), openai=False)
+        refusal = _llama_api_refusal(payload.get("model"))
+        if refusal is not None:
+            return refusal
         return await _proxy(request)
 
     @app.post("/v1/chat/completions")
@@ -3426,6 +3463,13 @@ def _build_app() -> FastAPI:
         async def _shape_for(target, body, with_suppress):
             """Per-target body (num_ctx variant / native /api/chat). Re-run when admission re-picks the host."""
             v1_native = None
+            try:
+                llama = bool(gpu is not None and target != UPSTREAM and (gpu.host_cfg(target) or {}).get("backend") == "llama_server")
+            except Exception:
+                llama = False
+            if llama:
+                # llama-server: same path, body untouched (no Ollama keep_alive, no pinned num_ctx variants).
+                return body, with_suppress, None
             if (routed and isinstance(with_suppress, dict) and with_suppress and not pinned and target != UPSTREAM
                     and "keep_alive" not in with_suppress):
                 # A remote host unloads after Ollama's 5 min default; a cold 22 GB glm load took 16 s and

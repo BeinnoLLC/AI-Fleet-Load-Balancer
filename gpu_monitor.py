@@ -251,6 +251,41 @@ def _inventory(models, source: str, received_at: float, reported: Optional[dict]
                   "model_inventory_at": _collected_at(reported, received_at), "model_inventory_error": None}
 
 
+LLAMA_SERVER = "llama_server"
+LLAMA_INVENTORY_SOURCE = "llama_server_v1_models"
+
+
+def is_llama_server(h) -> bool:
+    return isinstance(h, dict) and h.get("backend") == LLAMA_SERVER
+
+
+def parse_llama_models(body, model_sizes=None):
+    """Model rows from a llama-server GET /v1/models body ({"data":[{"id"}], "models":[{"name"}]}).
+    None when the body has no usable shape (inventory 'unavailable'); [] when it lists nothing.
+    model_sizes (host config, name -> GB) fills in a size; no size is ever invented."""
+    if not isinstance(body, dict):
+        return None
+    names = []
+    for key, fields in (("data", ("id", "model")), ("models", ("name", "model"))):
+        for m in (body.get(key) or []):
+            if not isinstance(m, dict):
+                continue
+            n = next((m[f] for f in fields if isinstance(m.get(f), str) and m[f].strip()), None)
+            if n and n not in names:
+                names.append(n)
+    if not names and not isinstance(body.get("data"), list) and not isinstance(body.get("models"), list):
+        return None
+    sizes = model_sizes if isinstance(model_sizes, dict) else {}
+    rows = []
+    for n in names:
+        row = {"name": n, "backend": LLAMA_SERVER}
+        gb = _finite(sizes.get(n))
+        if gb and gb > 0:
+            row["size"] = int(gb * 1e9)
+        rows.append(row)
+    return rows
+
+
 def reported_num_parallel(env=None) -> Optional[int]:
     """OLLAMA_NUM_PARALLEL as configured for THIS host's daemon (FLEET_NUM_PARALLEL wins), else None."""
     env = os.environ if env is None else env
@@ -484,12 +519,40 @@ class FleetMonitor:
             except Exception:
                 await asyncio.sleep(self.poll_interval)
 
+    async def _poll_llama_server(self, host: dict, url: str, prev: dict) -> None:
+        """Poll a llama-server host: GET /health then /v1/models (3 s each). The ids it serves are its verified
+        inventory (provenance llama_server_v1_models); it reports no GPU telemetry (a CPU/RAM server)."""
+        name = host["name"]
+        try:
+            h = await self._client.get(f"{url}/health", timeout=3.0)
+            hb = h.json() if h.status_code == 200 else {}
+            if h.status_code != 200 or (isinstance(hb, dict) and hb.get("status") not in (None, "ok")):
+                raise RuntimeError(f"/health {h.status_code} {hb}")
+            r = await self._client.get(f"{url}/v1/models", timeout=3.0)
+            r.raise_for_status()
+            rows = parse_llama_models(r.json(), host.get("model_sizes"))
+            now_ts = time.time()
+            models, inv = _inventory(rows, LLAMA_INVENTORY_SOURCE, now_ts)
+            self.state[name] = {"url": url, "gpus": [], "ts": now_ts, "reachable": True, "is_self": False,
+                                "backend": LLAMA_SERVER, "models": models, **inv}
+            for m in (models or []):
+                if m.get("size"):
+                    self.model_sizes[m["name"]] = float(m["size"]) / 1e9
+        except Exception:
+            self.state[name] = {**prev, "url": url, "reachable": False, "is_self": False,
+                                "backend": LLAMA_SERVER, "ts": prev.get("ts", 0.0)}
+
     async def _poll_once(self) -> None:
         hosts = self.hosts.pull_hosts()  # push-mode hosts arrive via ingest_sample() instead
         for host in hosts:
             name, url = host["name"], host["url"].rstrip("/")
-            is_self = self._is_self(host)
             prev = self.state.get(name, {})
+            if host.get("backend") == LLAMA_SERVER:
+                # A llama-server (Unsloth) instance has no /gpu/status or /api/tags, and may sit on this
+                # machine's own loopback: never treat it as the local Ollama.
+                await self._poll_llama_server(host, url, prev)
+                continue
+            is_self = self._is_self(host)
             if is_self:
                 gpus = await read_local_gpus()
                 models = None
@@ -640,6 +703,7 @@ class FleetMonitor:
                 "url": entry.get("url"),
                 "mode": entry.get("mode", "pull"),
                 "is_self": entry.get("is_self", False),
+                **({"backend": entry["backend"]} if entry.get("backend") else {}),
                 "online": fresh,
                 "last_seen_s_ago": round(time.time() - entry["ts"], 1) if entry.get("ts") else None,
                 "gpus": entry.get("gpus", []),
@@ -874,7 +938,8 @@ class FleetMonitor:
                        active_user=h.get("active_user", cfg.get("active_user", False)),
                        secondary=cfg.get("secondary", cfg.get("cafe", False)),
                        ram_offload_mb=cfg.get("ram_offload_mb"), backend=cfg.get("backend"),
-                       reserved_heavy=cfg.get("reserved_heavy", "raider" in h["name"].lower()), **metrics)
+                       reserved_heavy=cfg.get("reserved_heavy", "raider" in h["name"].lower() and cfg.get("backend") != LLAMA_SERVER),
+                       **metrics)
             # Successful model observations are also real health samples.
             row["health"] = "KNOWN" if metrics.get("samples") else status
             if not self._upstream_ok(url, time.time()) or not self._serve_probe_ok(url, time.time()):
@@ -975,12 +1040,14 @@ class FleetMonitor:
         # so both the hub front and every peer front enforce it with one edit.
         no_route = {h.get("name") for h in self.hosts.load() if h.get("route") is False}
         candidates = [h for h in self.snapshot()
-                      if h["online"] and h["score"] and h["score"]["gpu_count"] > 0
-                      and h["score"]["capacity"] > 0
+                      if h["online"] and (is_llama_server(h) or (h["score"] and h["score"]["gpu_count"] > 0
+                                                                   and h["score"]["capacity"] > 0))
                       and h.get("name") not in no_route
                       and not (exclude_self and h.get("is_self"))
                       and not h.get("leased")
                       and not h.get("yielded")]  # a human is using this host's GPU: stay off it
+        if not model:
+            candidates = [h for h in candidates if not is_llama_server(h)]   # only ever chosen for a model it lists
         if exclude_urls:
             # failover retry: never hand the job back to a host that just failed it
             candidates = [h for h in candidates if (h.get("url") or "").rstrip("/") not in exclude_urls]
@@ -1015,6 +1082,11 @@ class FleetMonitor:
                 mlist = usable_models(h, time.time()) or []
                 names = {m.get("name") if isinstance(m, dict) else m for m in mlist}
                 names.discard(None)
+                if is_llama_server(h):
+                    # A CPU/RAM server with no GPU data: only ever a candidate for a model it lists.
+                    if model in names or f"{model}:latest" in names:
+                        kept.append(h)
+                    continue
                 # declared-but-lacking -> reject; undeclared/empty -> keep as
                 # assumed pull-capable. Tolerate ollama's ":latest" suffix.
                 if names and model not in names and f"{model}:latest" not in names:
@@ -1025,13 +1097,15 @@ class FleetMonitor:
                 if not names and h.get("mode") == "push":
                     continue
                 kept.append(h)
+            if any(not is_llama_server(h) for h in kept):
+                kept = [h for h in kept if not is_llama_server(h)]   # slow CPU server: after every GPU host with the model
             if kept:
                 candidates = kept
             else:
                 # Nobody declares the model: only fall back to hosts with NO
                 # declared list (assumed pull-capable). Never route to a push
                 # host that explicitly lacks the model — that 404s instantly.
-                candidates = [h for h in candidates if not usable_models(h, time.time())]
+                candidates = [h for h in candidates if not usable_models(h, time.time()) and not is_llama_server(h)]
                 print(f"[pick_host] {model!r} nobody-declared fallback -> {[h['name'] for h in candidates]}", flush=True)
             if not candidates:
                 print(f"[pick_host] {model!r} raw={[h['name'] for h in candidates]} -> None", flush=True)

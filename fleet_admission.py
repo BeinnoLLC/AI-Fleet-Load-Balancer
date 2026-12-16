@@ -333,6 +333,8 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
 
 
 def is_reserved(row: dict) -> bool:
+    if row.get("backend") == "llama_server":   # a CPU/RAM llama-server on Raider is not Raider's reserved GPU
+        return bool(row.get("reserved_heavy"))
     return bool(row.get("reserved_heavy") or "raider" in (row.get("name") or "").lower())
 
 
@@ -422,8 +424,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             h = hold.get(url, k["default_hold_s"])
             est = max(1.0, h - oldest.get(url, 0.0)) + depth.get(url, 0) / max(1, eff or 1) * h
         why = None
-        offload = False
-        if size_gb and url not in members_of:
+        offload = r.get("backend") == "llama_server"   # CPU/RAM server: the slow tier, after every GPU host
+        if size_gb and url not in members_of and not offload:
             # RAM offload (fleet_vramfit.fit_class): too big for the largest card but inside VRAM + the reserved RAM
             # budget. Still eligible, just slower: sorted after every host that fits fully in VRAM.
             ram = r.get("ram_offload_mb")
