@@ -1,5 +1,6 @@
 """Append-only dashboard records, sharing the app event database."""
 import hashlib
+import os
 import json
 import sqlite3
 import threading
@@ -89,8 +90,29 @@ class FleetStore:
         with self.lock, self.db:
             self.insert('test_runs', values)
 
+    # inventory_snapshots is only ever read as "latest row per device", but a full copy of every
+    # device was appended every few seconds: 33 GB in 3 days on Vulcan, until events.db corrupted
+    # (2026-12-16). Keep a short window plus each device's latest row; freed pages are reused.
+    INVENTORY_KEEP_S = float(os.environ.get('FLEET_INVENTORY_KEEP_S', '3600'))
+    INVENTORY_PRUNE_EVERY_S = 300
+    _inventory_pruned_at = 0.0
+
+    def prune_inventory(self, now=None):
+        now = time.time() if now is None else now
+        with self.lock, self.db:
+            return self.db.execute(
+                'DELETE FROM inventory_snapshots WHERE observed_at < ? AND id NOT IN '
+                '(SELECT max(id) FROM inventory_snapshots GROUP BY device_id)',
+                (now - self.INVENTORY_KEEP_S,)).rowcount
+
     def inventory(self, data):
         now = time.time()
+        if self.INVENTORY_KEEP_S > 0 and now - self._inventory_pruned_at >= self.INVENTORY_PRUNE_EVERY_S:
+            self._inventory_pruned_at = now
+            try:
+                self.prune_inventory(now)
+            except sqlite3.Error as e:
+                print(f'fleet_store: inventory prune failed: {e}', flush=True)
         with self.lock, self.db:
             for d in data['devices']:
                 self.insert('inventory_snapshots', dict(observed_at=now, device_id=d['id'], states_json=json.dumps(d['states']), gpus_json=json.dumps(d['gpus']), models_json=json.dumps(d['models']), device_json=json.dumps(d)))
