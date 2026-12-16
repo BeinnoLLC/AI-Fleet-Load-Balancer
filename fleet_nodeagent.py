@@ -22,6 +22,10 @@ import fleet_models as fm
 import fleet_platform as fp
 import fleet_vramfit as vf
 
+# Must list the same files as fleet_site.NODE_FILES (the agent's own hash when the VM has not told it the list yet).
+NODE_FILES = ("fleet_idle.py", "fleet_nodeagent.py", "fleet_vramfit.py", "fleet_diagnostic.py", "fleet_models.py", "fleet_platform.py", "user_gpu.py", "fleet_client.py", "fleet_sign.py", "VERSION")
+# Runtime zips enroll.ps1 unpacks into <work root>\<folder>; it records the zip's sha256 in <folder>\.asset-sha256.
+ASSET_DIRS = {"python-embed.zip": "python", "ollama-windows-amd64.zip": "ollama"}
 BLOCKED = ("/api/pull", "/api/push", "/api/create", "/api/delete", "/api/copy", "/api/blobs")
 VERSION = "node-2"
 WARM_IDLE_S = 600.0          # another model served: re-warm the group default only after this long without requests
@@ -50,6 +54,11 @@ def files_hash(base: str, files) -> str:
             continue
         h.update(f.encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
     return h.hexdigest()
+
+
+def _hex64(v) -> str:
+    v = str(v or "").strip().lower()
+    return v if len(v) == 64 and all(c in "0123456789abcdef" for c in v) else ""
 
 
 def same_model(a, b) -> bool:
@@ -207,7 +216,110 @@ class Agent:
                 "loaded": loaded, "gpus": gpus, "yielded": self.yielded,
                 "yield_reason": self.yield_reason, "yield_until": getattr(self, "yield_until", None), "version": VERSION, "uptime_s": uptime_s(), "ollama_ok": ok, "user": os.environ.get("USERNAME") or os.environ.get("USER"),
                 "warm": dict(getattr(self, "warm_status", {}) or {}), "node_version": dict(getattr(self, "node_version", {}) or {}),
-                "nas_mode": bool(getattr(self, "nas_mode", False))}
+                "nas_mode": bool(getattr(self, "nas_mode", False)),
+                **self.build_fields(alive)}
+
+    def build_fields(self, alive: bool = True) -> dict:
+        """agent_hash / ollama_version / asset_sha for the panel; never breaks the status sync."""
+        out = {}
+        for key, fn_ in (("agent_hash", self.agent_hash), ("ollama_version", lambda: self.ollama_version(alive)), ("asset_sha", self.local_asset_sha)):
+            try:
+                out[key] = fn_()
+            except Exception:
+                out[key] = None
+        return out
+
+    # ---- what this PC runs (shown on the panel; compared with /pc/node-version) ----
+    def agent_hash(self) -> str:
+        """The agent's own files hash, as check_version computes it (the VM's file list once known)."""
+        files = tuple((getattr(self, "node_version", {}) or {}).get("files") or ()) or NODE_FILES
+        c = getattr(self, "_agent_hash", None)
+        if c and c[0] == files:
+            return c[1]
+        h = files_hash(os.path.dirname(os.path.abspath(__file__)), files)
+        self._agent_hash = (files, h)
+        return h
+
+    def ollama_version(self, alive: bool = True):
+        """GET /api/version of the local Ollama (2 s timeout), cached 10 min (1 min after a failure)."""
+        c = getattr(self, "_ollama_ver", None)
+        now = time.monotonic()
+        if c and now < c[1]:
+            return c[0]
+        ver = c[0] if c else None
+        if alive:
+            try:
+                v = jget(self.ollama + "/api/version", timeout=2).get("version")
+                if isinstance(v, str) and v:
+                    self._ollama_ver = (v[:40], now + 600)
+                    return v[:40]
+            except Exception:
+                pass
+        self._ollama_ver = (ver, now + 60)
+        return ver
+
+    def work_root(self) -> str:
+        """C:\\ProgramData\\OpenJevFleet: the parent of the node folder (FLEET_WORK_ROOT overrides)."""
+        cfg = getattr(self, "cfg", None) or {}
+        return cfg.get("FLEET_WORK_ROOT") or os.path.dirname(os.path.abspath(self.work))
+
+    def local_asset_sha(self) -> dict:
+        """{asset zip: sha256} enroll.ps1 recorded after unpacking it; unreadable / malformed entries are left out."""
+        out = {}
+        for name, sub in ASSET_DIRS.items():
+            try:
+                with open(os.path.join(self.work_root(), sub, ".asset-sha256"), encoding="utf-8-sig") as fh:
+                    sha = _hex64((fh.read().split() or [""])[0])
+            except OSError:
+                sha = ""
+            if sha:
+                out[name] = sha
+        return out
+
+    def _asset_tries_path(self) -> str:
+        return os.path.join(self.work, "asset-update.json")
+
+    def assets_changed(self, v: dict) -> list:
+        """Asset zips the VM serves in a different build than this PC unpacked. A VM without "assets", an asset
+        without a valid sha on either side, and an asset this PC already tried to update to that same sha within
+        the last check interval (enroll could not fetch it) never count: no update loops."""
+        site = v.get("assets") if isinstance(v, dict) else None
+        if not isinstance(site, dict):
+            return []
+        mine = self.local_asset_sha()
+        try:
+            tried = json.load(open(self._asset_tries_path()))
+            tried = tried if isinstance(tried, dict) else {}
+        except (OSError, ValueError):
+            tried = {}
+        every = float(self.cfg.get("FLEET_VERSION_CHECK_S", "21600"))
+        out = []
+        for name in ASSET_DIRS:
+            want, have = _hex64(site.get(name)), mine.get(name)
+            if not want or not have or want == have:
+                continue
+            t = tried.get(name) if isinstance(tried.get(name), dict) else {}
+            try:
+                recent = t.get("sha") == want and 0 <= time.time() - float(t.get("at") or 0) < every
+            except (TypeError, ValueError):
+                recent = False
+            if not recent:
+                out.append(name)
+        return out
+
+    def _note_asset_tries(self, names: list, site_assets: dict) -> None:
+        try:
+            tried = json.load(open(self._asset_tries_path()))
+            tried = tried if isinstance(tried, dict) else {}
+        except (OSError, ValueError):
+            tried = {}
+        for n in names:
+            tried[n] = {"sha": _hex64(site_assets.get(n)), "at": time.time()}
+        try:
+            with open(self._asset_tries_path(), "w") as fh:
+                json.dump(tried, fh)
+        except OSError as e:
+            log(f"asset update note not written: {e}")
 
     def tick_yield(self):
         if not self.ystate:
@@ -510,10 +622,14 @@ class Agent:
             self.node_version = {**self.node_version, "error": type(e).__name__, "checked": time.time()}
             return False
         here = os.path.dirname(os.path.abspath(__file__))
-        mine = files_hash(here, v.get("files") or [])
+        files = [f for f in (v.get("files") or []) if isinstance(f, str)]
+        mine = files_hash(here, files)
         base = self.node_version.get("enroll_at_start") or v.get("enroll")
-        self.node_version = {"local": mine[:12], "site": str(v.get("node", ""))[:12], "enroll_at_start": base, "checked": time.time()}
-        return bool(v.get("node")) and (mine != v.get("node") or (v.get("enroll") and v.get("enroll") != base))
+        assets = self.assets_changed(v) if v.get("node") else []
+        self.node_version = {"local": mine[:12], "site": str(v.get("node", ""))[:12], "enroll_at_start": base, "checked": time.time(),
+                             "files": files, "assets_changed": assets}
+        self._pending_assets = (assets, dict(v.get("assets") or {})) if assets else None
+        return bool(v.get("node")) and (mine != v.get("node") or bool(v.get("enroll") and v.get("enroll") != base) or bool(assets))
 
     def flag_update_when_idle(self, poll: float = 10.0) -> bool:
         """Write update.flag (the supervisor then restarts the agent) only when no request is in flight AND no
@@ -539,8 +655,11 @@ class Agent:
         while not self.stop.is_set():
             if self.check_version():
                 self.update_pending = True
-                log("node bundle changed on the site VM: refreshing when idle")
+                pend = getattr(self, "_pending_assets", None)
+                log("node bundle or runtime assets changed on the site VM: refreshing when idle" + (f" ({', '.join(pend[0])})" if pend else ""))
                 if self.flag_update_when_idle():
+                    if pend:
+                        self._note_asset_tries(*pend)
                     return
             self.stop.wait(30 if first and not self.node_version.get("site") else every + random.uniform(0, jitter))
             first = False

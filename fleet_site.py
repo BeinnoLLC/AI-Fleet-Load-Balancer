@@ -69,6 +69,44 @@ SMALL_CARD_EXTRA = "qwen3:0.6b"
 # agent hiccup. The list is never copied between PCs and never relabelled verified.
 ROUTE_STALE_MAX_S = float(os.environ.get("FLEET_INVENTORY_ROUTE_MAX_AGE_S", "600"))
 SLUG = re.compile(r"[^a-z0-9_-]+")
+# Runtime assets the PCs unpack (enroll.ps1): their sha256 is part of /pc/node-version, so a PC whose work folder
+# survives a reboot still picks up a new Ollama. Python embed stays pinned; Ollama follows GitHub releases/latest,
+# checked by the VM at most every 6 h.
+OLLAMA_ASSET = "ollama-windows-amd64.zip"
+OLLAMA_LATEST_URL = "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"
+PC_ASSETS = ("python-embed.zip", OLLAMA_ASSET)
+ASSET_EXE = {"python-embed.zip": "python.exe", OLLAMA_ASSET: "ollama.exe"}
+ASSET_REFRESH_MIN_S = 21600.0
+SHA_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _sha_file(path: str) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for c in iter(lambda: fh.read(1 << 20), b""):
+            h.update(c)
+    return h.hexdigest()
+
+
+def _read_sha(path: str):
+    """The hex sha256 in a .sha256 file (first token), or None when missing / malformed."""
+    try:
+        tok = (open(path).read().split() or [""])[0].strip().lower()
+    except OSError:
+        return None
+    return tok if SHA_RE.fullmatch(tok) else None
+
+
+def _zip_has(path: str, exe: str, full: bool = True) -> bool:
+    """A readable zip with `exe` at its root (case-insensitive); full=True also CRC-checks every member."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            if exe.lower() not in {n.lower() for n in z.namelist()}:
+                return False
+            return z.testzip() is None if full else True
+    except (OSError, zipfile.BadZipFile, ValueError):
+        return False
 
 
 def pc_key(name) -> str:
@@ -107,6 +145,18 @@ def node_files_hash(base: str, files) -> tuple[str, list]:
         present.append(f)
         h.update(f.encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
     return h.hexdigest(), present
+
+
+def _pc_build_fields(status: dict) -> dict:
+    """What code and runtime a PC reports (agent files hash, Ollama version, asset sha256 per runtime zip), sanitised:
+    hex hashes only, known asset names only, a short version string. Older agents send none of it (all None)."""
+    ah = str(status.get("agent_hash") or "").lower()
+    ov = status.get("ollama_version")
+    raw = status.get("asset_sha") if isinstance(status.get("asset_sha"), dict) else {}
+    assets = {n: str(raw[n]).lower() for n in PC_ASSETS if isinstance(raw.get(n), str) and SHA_RE.fullmatch(str(raw[n]).lower())}
+    return {"agent_hash": ah if SHA_RE.fullmatch(ah) else None,
+            "ollama_version": re.sub(r"[^0-9A-Za-z.+_-]", "", ov)[:40] or None if isinstance(ov, str) else None,
+            "asset_sha": assets if "asset_sha" in status else None}
 
 
 def gz_key(name: str) -> str:
@@ -222,6 +272,7 @@ class Site:
         self.relay_leases: dict[str, tuple] = {}  # lease id -> (pc, expiry): relay-booked slots on the shared `inflight`
         self.conns: dict[str, set] = {}          # in-flight upstream connections per PC (cut when the PC stops being eligible)
         self.prov_status: dict = {}
+        self._prov_lock = threading.Lock()
         self.jobs: dict[str, dict] = {}
 
     # ---- persistent meta: install flags, settings ----
@@ -434,6 +485,7 @@ class Site:
                      ollama_ok=status.get("ollama_ok") is True, user=status.get("user"), uptime_s=status.get("uptime_s"),
                      warm=status.get("warm") if isinstance(status.get("warm"), dict) else None)
             p.update({key: status.get(key) for key in ("model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_age_s", "model_inventory_error")})
+            p.update(_pc_build_fields(status))
             p["_model_inventory_received_monotonic"] = time.monotonic()
             vram = max([g.get("memory_total_mb", 0) for g in p["gpus"]] + [0]) / 1024.0 or p.get("vram_gb", 0)
             p["vram_gb"] = round(vram, 1)
@@ -626,6 +678,8 @@ class Site:
                         "loaded": _loaded_view(p.get("loaded")) if self.online(p) else None, "loaded_at": p.get("ts") if self.online(p) else None, "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
+                        "agent_hash": p.get("agent_hash"), "ollama_version": p.get("ollama_version"), "asset_sha": dict(p.get("asset_sha") or {}),
+                        "up_to_date": self.up_to_date(p),
                         "warm_assigned": self.warm_for(n), "warm_model": ((p.get("warm") or {}).get("model") if self.online(p) else None),
                         "warm_state": ((p.get("warm") or {}).get("state") if self.online(p) else None),
                         "warm_reason": ((p.get("warm") or {}).get("reason") if self.online(p) else None),
@@ -634,7 +688,7 @@ class Site:
         return out
 
     NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
-                   "ts", "enrolled_id", "models_last_seen", "inventory_provenance")
+                   "ts", "enrolled_id", "models_last_seen", "inventory_provenance", "agent_hash", "ollama_version", "asset_sha", "up_to_date")
     PROTECTED_NODE_KEYS = frozenset(NODE_FIELDS) | {"name", "online", "yielded", "vram_gb", "locked", "session_user", "customer_active"}
 
     def _node_extra(self, n) -> dict:
@@ -1063,11 +1117,43 @@ class Site:
 
     # ---- node bundle ----
     def node_version(self) -> dict:
-        """What a running PC agent compares against (every 6 h): its own files' hash and the enroll script's."""
+        """What a running PC agent compares against (every 6 h): its own files' hash, the enroll script's, and the
+        sha256 of each runtime asset the PCs unpack (python-embed.zip, ollama-windows-amd64.zip; from the .sha256
+        files next to the cached assets, only those that have one)."""
         here = os.path.dirname(os.path.abspath(__file__))
         node, files = node_files_hash(here, NODE_FILES)
         enroll, _ = node_files_hash(here, ["fleet-pkg/windows/enroll.ps1"])
-        return {"node": node, "files": files, "enroll": enroll}
+        assets = {}
+        for n in PC_ASSETS:
+            sha = _read_sha(os.path.join(self.assets, n + ".sha256"))
+            if sha:
+                assets[n] = sha
+        out = {"node": node, "files": files, "enroll": enroll, "assets": assets}
+        self._nv_cache = (time.monotonic(), out)
+        return out
+
+    def node_version_cached(self, max_age: float = 30.0) -> dict:
+        """node_version() for the views (pc_list runs every couple of seconds): recomputed at most every max_age s."""
+        c = getattr(self, "_nv_cache", None)
+        if c and time.monotonic() - c[0] < max_age:
+            return c[1]
+        try:
+            return self.node_version()
+        except Exception:
+            return c[1] if c else {}
+
+    def up_to_date(self, p: dict):
+        """True when the PC runs the current node bundle AND the current runtime assets; None when unknown
+        (offline, or an older agent that does not report its hash)."""
+        if not p or not self.online(p) or not p.get("agent_hash"):
+            return None
+        nv = self.node_version_cached()
+        if not nv.get("node"):
+            return None
+        if p["agent_hash"] != nv["node"]:
+            return False
+        mine = p.get("asset_sha") or {}
+        return all(mine.get(n) == sha for n, sha in (nv.get("assets") or {}).items())
 
     def node_bundle(self) -> bytes:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -1080,7 +1166,200 @@ class Site:
         return buf.getvalue()
 
     ASSETS = {"python-embed.zip": "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip",
-              "ollama-windows-amd64.zip": "https://github.com/ollama/ollama/releases/latest/download/ollama-windows-amd64.zip"}
+              OLLAMA_ASSET: OLLAMA_LATEST_URL}
+    OLLAMA_RELEASE_API = "https://api.github.com/repos/ollama/ollama/releases/latest"
+
+    # ---- runtime assets (python embed pinned + self-healing, Ollama refreshed from GitHub at most every 6 h) ----
+    @staticmethod
+    def asset_refresh_s() -> float:
+        """Seconds between Ollama release checks: FLEET_ASSET_REFRESH_S, never below 6 h."""
+        try:
+            v = float(os.environ.get("FLEET_ASSET_REFRESH_S", str(ASSET_REFRESH_MIN_S)))
+        except ValueError:
+            v = ASSET_REFRESH_MIN_S
+        return max(ASSET_REFRESH_MIN_S, v)
+
+    def _refresh_state_path(self) -> str:
+        return os.path.join(self.assets, ".asset-refresh.json")
+
+    def _refresh_state(self) -> dict:
+        try:
+            st = json.load(open(self._refresh_state_path()))
+            return st if isinstance(st, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def _save_json(self, path: str, obj: dict) -> None:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump(obj, fh)
+        os.replace(tmp, path)
+
+    def _latest_ollama_release(self) -> dict:
+        """{tag, url, sha256 (None when GitHub publishes no digest), size} of ollama-windows-amd64.zip in releases/latest."""
+        import urllib.request
+        req = urllib.request.Request(self.OLLAMA_RELEASE_API, headers={"Accept": "application/vnd.github+json", "User-Agent": "openjev-fleet-site"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            rel = json.loads(r.read() or b"{}")
+        tag = str(rel.get("tag_name") or "")
+        for a in rel.get("assets") or []:
+            if isinstance(a, dict) and a.get("name") == OLLAMA_ASSET:
+                url = str(a.get("browser_download_url") or "")
+                if not url.startswith("https://"):
+                    break
+                dg = str(a.get("digest") or "")
+                sha = dg[7:].lower() if dg.lower().startswith("sha256:") else None
+                return {"tag": tag, "url": url, "sha256": sha if sha and SHA_RE.fullmatch(sha) else None,
+                        "size": a.get("size") if isinstance(a.get("size"), int) else None}
+        raise OSError(f"release {tag or '?'} has no {OLLAMA_ASSET}")
+
+    @staticmethod
+    def _fetch_part(url: str, dest: str, want_sha: str | None = None) -> str:
+        """Download url to dest.part; length check, re-read checksum from the share, and the published sha256 when
+        given. Returns the sha256. The .part is removed on any failure."""
+        import hashlib
+        import urllib.request
+        part = dest + ".part"
+        try:
+            h, n = hashlib.sha256(), 0
+            req = urllib.request.Request(url, headers={"User-Agent": "openjev-fleet-site"})
+            with urllib.request.urlopen(req, timeout=120) as r, open(part, "wb") as out:
+                want = int(r.headers.get("Content-Length") or 0)
+                for c in iter(lambda: r.read(1 << 20), b""):
+                    h.update(c); out.write(c); n += len(c)
+                out.flush(); os.fsync(out.fileno())
+            if want and n != want:
+                raise OSError(f"short download {n}/{want}")
+            if _sha_file(part) != h.hexdigest():   # re-read from the share: what was written is what was downloaded
+                raise OSError("checksum mismatch after writing to the cache")
+            if want_sha and h.hexdigest() != want_sha:
+                raise OSError("sha256 differs from the published digest")
+            return h.hexdigest()
+        except BaseException:
+            try:
+                os.remove(part)
+            except OSError:
+                pass
+            raise
+
+    def _install_asset(self, dest: str, sha: str, meta: dict, keep_prev: bool) -> None:
+        """dest.part -> dest. The previous file stays as dest.prev (one rollback copy); dest is never missing when
+        the share supports hard links. Writes dest.sha256 and dest.meta.json."""
+        part = dest + ".part"
+        if keep_prev and os.path.isfile(dest):
+            try:
+                if os.path.exists(dest + ".prev.tmp"):
+                    os.remove(dest + ".prev.tmp")
+                os.link(dest, dest + ".prev.tmp")
+                os.replace(dest + ".prev.tmp", dest + ".prev")
+            except OSError:
+                os.replace(dest, dest + ".prev")      # no hard links on this share: a short gap, PCs retry their fetch
+            old = _read_sha(dest + ".sha256")
+            if old:
+                with open(dest + ".prev.sha256", "w") as fh:
+                    fh.write(old + "\n")
+        with open(dest + ".sha256.tmp", "w") as fh:
+            fh.write(sha + "\n")
+        os.replace(part, dest)
+        os.replace(dest + ".sha256.tmp", dest + ".sha256")
+        self._save_json(dest + ".meta.json", {**meta, "sha256": sha, "fetched_at": time.time()})
+
+    def _provision_pinned(self, fnm: str, dest: str, url: str, base: str) -> str:
+        """Fixed-URL asset: download when missing; re-download when the file fails its .sha256 (self-heal); a legacy
+        file without .sha256 is checked (zip assets) and recorded. Failure keeps whatever is there."""
+        import shutil
+        healing = False
+        if os.path.isfile(dest):
+            rec = _read_sha(dest + ".sha256")
+            if rec is None:
+                if fnm not in ASSET_EXE or _zip_has(dest, ASSET_EXE[fnm], full=False):
+                    with open(dest + ".sha256", "w") as fh:
+                        fh.write(_sha_file(dest) + "\n")
+                    return "ready"
+                healing = True
+            elif _sha_file(dest) == rec:
+                return "ready"
+            else:
+                healing = True
+            log.warning("asset %s fails its check: re-downloading", fnm)
+        if shutil.disk_usage(base).free < 4 * 1024 ** 3:
+            return "skipped: <4 GB free on the VM" + (" cache" if self.cache_dir else "")
+        self.prov_status[fnm] = "re-downloading (failed check)" if healing else "downloading"
+        sha = self._retry(lambda: self._fetch_part(url, dest))
+        if fnm in ASSET_EXE and not _zip_has(dest + ".part", ASSET_EXE[fnm]):
+            os.remove(dest + ".part")
+            raise OSError(f"download is not a valid zip with {ASSET_EXE[fnm]}")
+        self._install_asset(dest, sha, {"url": url}, keep_prev=False)
+        return "ready"
+
+    def _provision_ollama(self, dest: str, base: str) -> str:
+        """Ollama for the PCs: at most every asset_refresh_s() (timestamp persisted on the share) ask GitHub for
+        releases/latest; a new build is downloaded, checked (published digest or re-read checksum, valid zip with
+        ollama.exe) and swapped in, the old one kept as .prev. A missing file is fetched at once. Any failure keeps
+        the current file."""
+        import shutil
+        have = os.path.isfile(dest)
+        cur = _read_sha(dest + ".sha256") if have else None
+        if have and cur is None:                       # cached before .sha256 existed: record it once
+            if _zip_has(dest, "ollama.exe", full=False):
+                cur = _sha_file(dest)
+                with open(dest + ".sha256", "w") as fh:
+                    fh.write(cur + "\n")
+        st = self._refresh_state()
+        ent = st.get(OLLAMA_ASSET) if isinstance(st.get(OLLAMA_ASSET), dict) else {}
+        now = time.time()
+        try:
+            last = float(ent.get("checked_at") or 0)
+        except (TypeError, ValueError):
+            last = 0.0
+        if have and 0 <= now - last < self.asset_refresh_s():
+            return "ready"
+        ent = {**ent, "checked_at": now}
+        st[OLLAMA_ASSET] = ent
+        self._save_json(self._refresh_state_path(), st)     # before the network: the cadence holds even when it fails
+        try:
+            meta = json.load(open(dest + ".meta.json")) if have else {}
+        except (OSError, ValueError):
+            meta = {}
+        try:
+            rel = self._latest_ollama_release()
+        except Exception as e:
+            if have:
+                ent["error"] = f"release check: {str(e)[:100]}"
+                self._save_json(self._refresh_state_path(), st)
+                return "ready"
+            rel = {"tag": "", "url": OLLAMA_LATEST_URL, "sha256": None, "size": None}
+        if have and cur:
+            if rel["sha256"] and rel["sha256"] == cur or not rel["sha256"] and rel["tag"] and meta.get("tag") == rel["tag"]:
+                if meta.get("tag") != rel["tag"] and rel["tag"]:
+                    self._save_json(dest + ".meta.json", {**meta, "tag": rel["tag"], "sha256": cur})
+                ent.pop("error", None)
+                self._save_json(self._refresh_state_path(), st)
+                return "ready"
+        need = max(4 * 1024 ** 3, int(rel.get("size") or 0) + 1024 ** 3)
+        if shutil.disk_usage(base).free < need:
+            return ("ready (update skipped: <4 GB free)" if have else "skipped: <4 GB free on the VM" + (" cache" if self.cache_dir else ""))
+        self.prov_status[OLLAMA_ASSET] = "downloading" + (f" {rel['tag']}" if rel["tag"] else "")
+        try:
+            sha = self._retry(lambda: self._fetch_part(rel["url"], dest, rel["sha256"]))
+            if have and sha == cur:                    # same build (no digest published): just remember the tag
+                os.remove(dest + ".part")
+                self._save_json(dest + ".meta.json", {**meta, "tag": rel["tag"], "sha256": cur})
+            else:
+                if not _zip_has(dest + ".part", "ollama.exe"):
+                    os.remove(dest + ".part")
+                    raise OSError("download is not a valid zip with ollama.exe")
+                self._install_asset(dest, sha, {"tag": rel["tag"], "url": rel["url"]}, keep_prev=have)
+                log.info("ollama asset updated to %s (%s)", rel["tag"] or "latest", sha[:12])
+            ent.pop("error", None)
+        except Exception as e:
+            ent["error"] = str(e)[:120]
+            self._save_json(self._refresh_state_path(), st)
+            if have:
+                return f"ready (update failed: {str(e)[:80]})"
+            raise
+        self._save_json(self._refresh_state_path(), st)
+        return "ready"
 
     # ---- cache share ----
     def cache_mounted(self) -> bool:
@@ -1128,9 +1407,17 @@ class Site:
                 time.sleep(wait * (i + 1))
 
     def provision_once(self):
-        import hashlib
+        """Cache the PC runtime assets and the models the PCs need. The 10-min loop and the panel's re-run never overlap."""
+        lock = self.__dict__.setdefault("_prov_lock", threading.Lock())
+        if not lock.acquire(blocking=False):
+            return
+        try:
+            self._provision_locked()
+        finally:
+            lock.release()
+
+    def _provision_locked(self):
         import shutil
-        import urllib.request
         cs = self.cache_state()
         names = list({**self.ASSETS, **(self.meta.get("assets") or {})}) + list(self.needed_models())
         if not cs["mounted"]:
@@ -1146,37 +1433,14 @@ class Site:
             os.makedirs(d, exist_ok=True)
         for fnm, url in {**self.ASSETS, **(self.meta.get("assets") or {})}.items():
             dest = os.path.join(self.assets, fnm)
-            if os.path.isfile(dest):
-                self.prov_status[fnm] = "ready"
-                continue
-            if shutil.disk_usage(base).free < 4 * 1024 ** 3:
-                self.prov_status[fnm] = "skipped: <4 GB free on the VM" + (" cache" if self.cache_dir else "")
-                continue
-            self.prov_status[fnm] = "downloading"
             try:
-                def get(url=url, dest=dest):
-                    h, n = hashlib.sha256(), 0
-                    with urllib.request.urlopen(url, timeout=120) as r, open(dest + ".part", "wb") as out:
-                        want = int(r.headers.get("Content-Length") or 0)
-                        for c in iter(lambda: r.read(1 << 20), b""):
-                            h.update(c); out.write(c); n += len(c)
-                        out.flush(); os.fsync(out.fileno())
-                    if want and n != want:
-                        raise OSError(f"short download {n}/{want}")
-                    h2 = hashlib.sha256()          # re-read from the share: what was written is what was downloaded
-                    with open(dest + ".part", "rb") as fh:
-                        for c in iter(lambda: fh.read(1 << 20), b""):
-                            h2.update(c)
-                    if h2.hexdigest() != h.hexdigest():
-                        os.remove(dest + ".part")
-                        raise OSError("checksum mismatch after writing to the cache")
-                    os.replace(dest + ".part", dest)
-                    with open(dest + ".sha256", "w") as fh:
-                        fh.write(h.hexdigest() + "\n")
-                self._retry(get)
-                self.prov_status[fnm] = "ready"
-            except Exception as e:
-                self.prov_status[fnm] = f"error: {str(e)[:100]}"
+                if fnm == OLLAMA_ASSET and url == OLLAMA_LATEST_URL:
+                    self.prov_status[fnm] = self._provision_ollama(dest, base)
+                else:
+                    self.prov_status[fnm] = self._provision_pinned(fnm, dest, url, base)
+            except Exception as e:     # any failure keeps the asset that is there
+                self.prov_status[fnm] = ("ready (kept: " + str(e)[:80] + ")") if os.path.isfile(dest) else f"error: {str(e)[:100]}"
+                log.warning("asset %s: %s", fnm, e)
         for m in self.needed_models():
             if fm.have(self.store, m):
                 self.prov_status[m] = "ready"
