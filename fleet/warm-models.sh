@@ -42,6 +42,9 @@ fi
 # canonical "name:tag" (an untagged name means :latest)
 canon() { case "$1" in *:*) printf '%s' "$1";; *) printf '%s:latest' "$1";; esac; }
 
+# a plain non-negative integer (at most 12 digits); '' and anything else is not a number
+is_num() { case "$1" in ''|*[!0-9]*) return 1;; esac; [ "${#1}" -le 12 ]; }
+
 # the front reports itself busy: in-flight work, an explicit busy flag, or a GPU already hard at work
 front_busy() {
   printf '%s' "$status" | grep -Eq '"(inflight|in_flight|inflight_requests)": *[1-9]' && return 0
@@ -71,6 +74,10 @@ model_bytes() {
 }
 
 for m in "$@"; do
+  # only plain model names ever reach the request body or a regex; the rejected name is never echoed
+  case "$m" in
+    ''|*[!A-Za-z0-9._:/@-]*) echo "$(date '+%F %T') warm: skipped: invalid model name"; continue;;
+  esac
   want=$(canon "$m")
   ps=$(curl -s --max-time 5 "$FRONT/api/ps")
   resident=$(printf '%s' "$ps" | sed 's/": */":/g' | grep -o '"name":"[^"]*"' | sed 's/^"name":"//; s/"$//')
@@ -85,10 +92,10 @@ for m in "$@"; do
       why="GPU busy"
     else
       bytes=$(model_bytes "$want"); free=$(free_mb)
-      if [ -n "$bytes" ] && [ -n "$free" ]; then
+      if is_num "$bytes" && is_num "$free"; then
         # needs size x 1.15 + 1 GB free next to what is loaded
-        need=$(awk -v b="$bytes" 'BEGIN {printf "%d", b / 1048576 * 1.15 + 1024}')
-        [ "$free" -lt "$need" ] && why="${free} MB free < ${need} MB needed"
+        need=$(awk -v b="$bytes" 'BEGIN {printf "%d", b / 1048576 * 1.15 + 1024}' 2>/dev/null)
+        if is_num "$need" && [ "$free" -lt "$need" ]; then why="${free} MB free < ${need} MB needed"; fi
       fi
     fi
     if [ -n "$why" ]; then
@@ -96,10 +103,10 @@ for m in "$@"; do
     fi
   fi
   t0=$(date +%s)
+  body=$(printf '{"model":"%s","max_tokens":1,"stream":false,"messages":[{"role":"user","content":"ok"}]}' "$m")
   code=$(curl -s -o /dev/null -w '%{http_code}' --max-time "$TIMEOUT" \
     -H 'X-Fleet-Hop: 1' -H 'X-Fleet-Priority: background' -H 'Content-Type: application/json' \
-    "$FRONT/v1/chat/completions" \
-    -d "{\"model\":\"$m\",\"max_tokens\":1,\"stream\":false,\"messages\":[{\"role\":\"user\",\"content\":\"ok\"}]}")
+    "$FRONT/v1/chat/completions" -d "$body")
   echo "$(date '+%F %T') warm $m -> HTTP $code in $(( $(date +%s) - t0 ))s"
 done
 exit 0

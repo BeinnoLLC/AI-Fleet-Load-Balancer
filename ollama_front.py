@@ -1321,7 +1321,7 @@ def _build_app() -> FastAPI:
                 if r.get("is_self") and ys.get("yielded") and fleet_admission.host_yield_blocks({"yielded": True, "name": r.get("name")}):
                     excluded[r["url"]] = f"yielded to its user ({ys.get('yield_reason') or 'user active'})"
                 elif u in failed:
-                    excluded[r["url"]] = "already failed this request"
+                    excluded[r["url"]] = fleet_admission.ALREADY_FAILED
                 elif model and gpu.site_refused(u, model, now):
                     excluded[r["url"]] = "site refused this model recently"
                 elif u in down:
@@ -1441,7 +1441,9 @@ def _build_app() -> FastAPI:
         return urls
 
     def _hold_target(urls):
-        gpu = state["gpu"]
+        gpu = state.get("gpu")
+        if gpu is None:
+            return urls[0]
         return UPSTREAM if urls[0] == _queue_key(UPSTREAM, gpu.snapshot()) else urls[0]
 
     def _hold_retry_after(plan, urls):
@@ -1453,9 +1455,10 @@ def _build_app() -> FastAPI:
         now, k = time.time(), fleet_admission.knobs()
         norm = lambda u: (u or "").rstrip("/")
         snap = {norm(h.get("url")): h for h in gpu.snapshot()}
+        report = getattr(plan, "report", None) or {}
         vals = []
         for u in urls:
-            h, row = snap.get(norm(u)) or {}, (plan.report.get(u) or {})
+            h, row = snap.get(norm(u)) or {}, (report.get(u) or {})
             until = h.get("yield_until")
             if h.get("yielded") and isinstance(until, (int, float)) and until > now:
                 vals.append(until - now)
@@ -1479,12 +1482,19 @@ def _build_app() -> FastAPI:
 
     def _refusal_503(model, plan):
         """The immediate 503 when nothing can start the request: "No GPU in the fleet can run X" only when
-        nothing could ever run it (permanent blockers only); otherwise the busy wording with a Retry-After
-        from the earliest temporary blocker. FLEET_HOLD_TRANSIENT=0 keeps the old absent wording."""
-        if not _hold_on() or getattr(plan, "permanent_only", True) is True:
+        nothing could ever run it (the plan says permanent_only, or there is no plan); otherwise the busy wording
+        with a Retry-After from the earliest temporary blocker. FLEET_HOLD_TRANSIENT=0 keeps the old absent
+        wording. The busy wording needs the plan to say so (a non-empty `transient`), or a crashed planner
+        (_PlanFailed makes no claim: never "no GPU can run it")."""
+        if not _hold_on() or plan is None or getattr(plan, "permanent_only", None) is True:
             return _short_503(model, 3, absent=True)
         urls = list(getattr(plan, "transient", None) or [])
-        return _short_503(model, _hold_retry_after(plan, urls) or 3)
+        if not urls and not isinstance(plan, _PlanFailed):
+            return _short_503(model, 3, absent=True)
+        return _short_503(model, (_hold_retry_after(plan, urls) if urls else None) or 3)
+
+    state["hold_helpers"] = {"held_urls": _held_urls, "hold_target": _hold_target,
+                             "hold_retry_after": _hold_retry_after, "refusal_503": _refusal_503}
 
     def _fleet_wide_on() -> bool:
         return fleet_admission.knobs()["enabled"] and hasattr(state.get("queue"), "acquire_any")
@@ -4150,10 +4160,17 @@ def _build_app() -> FastAPI:
                             yield piece
                 finally:
                     state.get("local_resps", set()).discard(resp)
-                    if not watch_task.done():
-                        watch_task.cancel()
-                    if chunk_task is not None and not chunk_task.done():
-                        chunk_task.cancel()
+                    # Cancel AND reap the pending chunk read and the disconnect watcher (no "Task was destroyed but
+                    # it is pending"), then close the upstream iterator. Never lets a cancellation skip the release below.
+                    pending = [t for t in (chunk_task, watch_task) if t is not None]
+                    for t in pending:
+                        if not t.done():
+                            t.cancel()
+                    try:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                        await upstream_iter.aclose()
+                    except BaseException:
+                        pass
                     if routed and gpu is not None:
                         gpu.end_request(queue_target, slot_token)
                         if completed:

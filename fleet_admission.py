@@ -61,6 +61,9 @@ from gpu_monitor import usable_models
 
 
 SOFT_EXCLUSIONS = ("circuit", "failing this model recently", "cooling down after an upstream error")
+# The exclusion reason the front records for a host that already failed THIS request (ollama_front._fleet_chooser):
+# never a trial and never transient. One text, shared by the front and plan().
+ALREADY_FAILED = "already failed this request"
 
 # A site controller (fleet_site.py) answers 503 "no PC available for this request" when none of
 # its PCs can take THIS model right now: a per-model capacity answer, never a sick host. Its
@@ -599,7 +602,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
                 and not (url == primary and (r.get("is_self") or usable_models(r) is None)))
             or (size_gb and r.get("max_model_gb") and size_gb > float(r["max_model_gb"])))
         transient = bool(why is not None and not permanent
-                         and not str(excluded.get(url) or "").startswith("already failed"))
+                         and not str(excluded.get(url) or "").startswith(ALREADY_FAILED))
         band = (bands.get(url) or (reserved, 0))[1]
         row = {"name": r.get("name") or url, "url": url, "inflight": inflight, "cap": cap, "eff_cap": eff,
                "est_wait_s": round(est, 1), "band": band,

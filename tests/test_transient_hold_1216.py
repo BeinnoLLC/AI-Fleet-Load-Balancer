@@ -4,6 +4,7 @@ held in the fleet-wide admission queue and served the moment a host frees; the "
 for requests nothing could ever run. Also covers fleet/warm-models.sh (no warm-up fight with real traffic).
 """
 import asyncio
+import gc
 import json
 import os
 import shutil
@@ -11,6 +12,7 @@ import stat
 import subprocess
 import threading
 import time
+import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -229,6 +231,41 @@ def test_controller_busy_card_is_transient_card_too_small_is_not():
     members[0]["gpus"][0]["memory_used_mb"] = 7800       # 8 GB card nearly full: it frees up later
     assert site_plan(members, size=4.5)[1]["transient"] is True
     assert site_plan(members, size=12.0)[1]["transient"] is False
+
+
+def test_controller_whose_only_model_pcs_are_offline_yielded_leased_or_busy_is_transient():
+    busy = pc(6)
+    busy["gpus"][0]["memory_used_mb"] = 7800            # 8 GB card nearly full: frees up later
+    members = [pc(3, online=False), pc(4, yielded=True), pc(5, leased=True), busy, pc(7, online=None)]
+    p, row = site_plan(members, size=4.5)
+    assert row["reason"].startswith("no Medianet PC can take it") and row["transient"] is True
+    assert p.transient == [row["url"]] and not p.candidates and not p.permanent_only
+    _, _, skipped = fa.controller_members(members, "qwen3:4b", 4.5, K)
+    assert {n: bool(getattr(w, "transient", False)) for n, w in skipped.items()} == {
+        "medianet3": True, "medianet4": True, "medianet5": True, "medianet6": True, "medianet7": True}
+    assert skipped["medianet3"] == "offline" and skipped["medianet7"] == "heartbeat not reported online"
+    for one in (pc(3, online=False), pc(4, yielded=True), pc(5, leased=True), pc(7, online=None)):
+        p, row = site_plan([one], size=4.5)
+        assert row["transient"] is True and p.transient == [row["url"]] and not p.permanent_only, one["name"]
+
+
+def test_controller_whose_pcs_lack_the_model_are_not_approved_or_too_small_is_permanent():
+    for members, size in (
+            ([pc(3, models=("other:1b",)), pc(4, models=("other:1b",), online=False)], 4.5),   # no PC carries the model
+            ([pc(3, status="pending"), pc(4, status="rejected")], 4.5),                        # carry it, not approved
+            ([pc(3), pc(4)], 40.0),                                                            # too small for it
+            ([pc(3, status="pending"), pc(4, models=("other:1b",), yielded=True)], 4.5)):      # mixed, none can ever run it
+        p, row = site_plan(members, size=size)
+        assert row["transient"] is False and p.permanent_only and not p.transient, (members, row["reason"])
+        _, _, skipped = fa.controller_members(members, "qwen3:4b", size, K)
+        assert not any(getattr(w, "transient", False) for w in skipped.values()), skipped
+
+
+def test_already_failed_text_is_shared_with_the_front():
+    assert fa.ALREADY_FAILED == "already failed this request"
+    rows = only("sonic")
+    p = plan(rows, GLM, "sonic", {}, 19.0, excluded={url("sonic", rows): fa.ALREADY_FAILED})
+    assert p.report[url("sonic", rows)]["transient"] is False and p.permanent_only
 
 
 def test_pc_blockers_still_compare_and_serialise_as_plain_text():
@@ -545,6 +582,69 @@ def test_e2e_held_request_is_served_when_the_yield_lifts(rig):
     assert r.b.posts == []
 
 
+def test_held_request_is_never_granted_a_yielded_host_without_the_explicit_exemption():
+    rows = only("sonic", yielded=True)
+    u = url("sonic", rows)
+    p = plan(rows, GLM, "sonic", {}, 19.0)                       # what a held request re-plans on every dispatch
+    assert p.choices == [] and p.candidates == [] and p.transient == [u]
+    assert p.report[u]["reason"] == "yielded to its user"
+    token = fa.YIELD_EXEMPT.set(frozenset({"vulcan-g0"}))        # an exemption for ANOTHER host changes nothing
+    try:
+        p = plan(rows, GLM, "sonic", {}, 19.0)
+        assert p.choices == [] and p.candidates == [] and p.transient == [u]
+    finally:
+        fa.YIELD_EXEMPT.reset(token)
+    token = fa.YIELD_EXEMPT.set(frozenset({"sonic"}))            # only the explicit per-host exemption lifts it
+    try:
+        p = plan(rows, GLM, "sonic", {}, 19.0)
+        assert [c[0] for c in p.choices] == [u] and p.candidates == [u] and p.transient == []
+    finally:
+        fa.YIELD_EXEMPT.reset(token)
+
+
+# --------------------------------------------------------------------------------------------------
+# the front's hold helpers tolerate a missing GPU monitor / plan report and pick the wording from the plan
+# --------------------------------------------------------------------------------------------------
+def hold_helpers(monkeypatch, tmp_path):
+    _, state, _ = F.build(monkeypatch, tmp_path, [])
+    return state, state["hold_helpers"]
+
+
+def stub_gpu():
+    return types.SimpleNamespace(snapshot=lambda: [], hold_estimate=lambda u, d: d, oldest_booking_age=lambda u: 0.0)
+
+
+def test_hold_helpers_survive_no_gpu_and_no_report(monkeypatch, tmp_path):
+    state, h = hold_helpers(monkeypatch, tmp_path)
+    for gpu in (None, stub_gpu()):
+        state["gpu"] = gpu
+        plan = types.SimpleNamespace(candidates=[], transient=["http://a:1"], report=None, permanent_only=False)
+        assert h["held_urls"](plan) == ["http://a:1"]
+        assert h["held_urls"](None) == [] and h["held_urls"](types.SimpleNamespace(candidates=["x"], transient=["y"])) == []
+        assert h["hold_target"](["http://a:1"]) == "http://a:1"
+        assert h["hold_retry_after"](plan, ["http://a:1"]) is None
+        assert h["hold_retry_after"](None, ["http://a:1"]) is None
+        assert h["hold_retry_after"](types.SimpleNamespace(transient=["u"]), ["u"]) is None        # no report attribute at all
+
+
+def test_refusal_503_wording_follows_the_plan(monkeypatch, tmp_path):
+    state, h = hold_helpers(monkeypatch, tmp_path)
+    state["gpu"] = None
+
+    def body(plan):
+        r = h["refusal_503"](MODEL, plan)
+        return r.status_code, json.loads(r.body)["error"], r.headers["retry-after"]
+    busy = (503, f"All GPUs that can run {MODEL} are busy or reserved; retry in 3 s", "3")
+    absent = (503, f"No GPU in the fleet can run {MODEL} right now; retry in 3 s or use another provider", "3")
+    assert body(types.SimpleNamespace(transient=["http://a:1"], permanent_only=False, report=None, candidates=[])) == busy
+    assert body(None) == absent                                                           # no plan: never claims "busy"
+    assert body(fa.Plan()) == absent                                                      # permanent_only
+    assert body(types.SimpleNamespace(transient=[], permanent_only=False)) == absent      # the plan does not say transient
+    assert body(types.SimpleNamespace(transient=["http://a:1"], permanent_only=True)) == absent
+    monkeypatch.setenv("FLEET_HOLD_TRANSIENT", "0")
+    assert body(types.SimpleNamespace(transient=["http://a:1"], permanent_only=False, report=None)) == absent
+
+
 # --------------------------------------------------------------------------------------------------
 # a peer front that answers with keepalive bytes only must not hold a hub slot for the whole budget
 # --------------------------------------------------------------------------------------------------
@@ -678,6 +778,105 @@ def test_no_content_guard_can_be_switched_off(monkeypatch, tmp_path):
     assert resp.status_code == 200 and "vulcan-s" in resp.text
 
 
+class ScriptPeer(StreamPeer):
+    """Streams `script` = [(seconds to wait first, chunk bytes), ...] and then ends the response."""
+
+    def __init__(self, name, script, **kw):
+        super().__init__(name, quiet_s=0, **kw)
+        base = self.srv.RequestHandlerClass
+        outer = self
+
+        class H(base):
+            def do_POST(self):
+                if not self.path.startswith("/api/chat"):
+                    return super().do_POST()
+                n = int(self.headers.get("content-length") or 0)
+                self.rfile.read(n)
+                outer.posts.append((self.path, {}))
+                self.send_response(200)
+                self.send_header("content-type", "application/x-ndjson")
+                self.send_header("transfer-encoding", "chunked")
+                self.end_headers()
+                try:
+                    for wait, b in script:
+                        time.sleep(wait)
+                        self.wfile.write(f"{len(b):x}\r\n".encode() + b + b"\r\n")
+                        self.wfile.flush()
+                    self.wfile.write(b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    outer.aborted = True
+
+        self.srv.RequestHandlerClass = H
+
+
+def line(content, done=False):
+    return json.dumps({"model": MODEL, "message": {"role": "assistant", "content": content}, "done": done}).encode() + b"\n"
+
+
+def test_no_content_timer_stops_at_the_first_real_byte_not_at_stream_open(monkeypatch, tmp_path):
+    noop = cf_keepalive.heartbeat(cf_keepalive.Kind("ollama", "ndjson", True, MODEL))
+    # 0.5 s of no-ops, ONE real chunk, then only no-ops until ~3.2 s (past the 1.5 s limit counted from stream open)
+    script = [(0.0, noop), (0.25, noop), (0.25, line("tok-a"))] + [(0.4, noop)] * 6 + [(0.2, line("tok-b", done=True))]
+    peer = ScriptPeer("vulcan-s", script)
+    app, state, db = stream_rig(monkeypatch, tmp_path, peer, {"FLEET_PEER_NOCONTENT_MAX_S": "1.5"})
+
+    async def go():
+        await F.start(app, state, wait_for=("vulcan-s",))
+        try:
+            async with F.client(app) as c:
+                t0 = time.monotonic()
+                resp = await c.post("/api/chat", json={"model": MODEL, **{**MSG, "stream": True}})
+                return resp, time.monotonic() - t0
+        finally:
+            await F.stop(state)
+
+    try:
+        resp, took = asyncio.run(go())
+    finally:
+        peer.close()
+    assert took > 2.8, took                                        # it really ran past the 1.5 s limit
+    assert resp.status_code == 200 and "tok-a" in resp.text and "tok-b" in resp.text
+    assert not [1 for (k, _u, _m, _s, w) in F.events(db) if k == "error" and "keepalive" in (w or "")]
+    assert not peer.aborted
+
+
+def test_abandoned_peer_stream_leaves_no_pending_chunk_or_watcher_task(monkeypatch, tmp_path, caplog):
+    peer = StreamPeer("vulcan-s", quiet_s=30)
+    app, state, db = stream_rig(monkeypatch, tmp_path, peer, {"FLEET_PEER_NOCONTENT_MAX_S": "1", "FLEET_REQUEST_MAX_S": "3600"})
+
+    def request_tasks():
+        out = []
+        for t in asyncio.all_tasks():
+            if t is asyncio.current_task() or t.done():
+                continue
+            r = repr(t.get_coro())
+            if "async_generator_asend" in r or "_poll_client_disconnect" in r:
+                out.append(r)
+        return out
+
+    async def go():
+        await F.start(app, state, wait_for=("vulcan-s",))
+        try:
+            async with F.client(app) as c:
+                resp = await c.post("/api/chat", json={"model": MODEL, **{**MSG, "stream": True}})
+            leftovers = request_tasks()
+            gc.collect()
+            return resp, leftovers
+        finally:
+            await F.stop(state)
+
+    try:
+        with caplog.at_level("ERROR"):
+            resp, leftovers = asyncio.run(go())
+            gc.collect()
+    finally:
+        peer.close()
+    assert leftovers == [], leftovers
+    assert not [r for r in caplog.records if "Task was destroyed" in r.getMessage() or "never retrieved" in r.getMessage()]
+    assert [1 for (k, _u, _m, _s, w) in F.events(db) if k == "error" and "keepalive" in (w or "")]
+
+
 # --------------------------------------------------------------------------------------------------
 # fleet/warm-models.sh with a PATH-shimmed curl and nvidia-smi
 # --------------------------------------------------------------------------------------------------
@@ -711,7 +910,7 @@ echo "$*" >> "$SHIM_DIR/smi.log"
 GLM_WARM = "glm-4.7-flash"
 
 
-def warm(tmp_path, ps=(), status=None, free_mb=None, env=None, smi=True, models=(GLM_WARM,)):
+def warm(tmp_path, ps=(), status=None, free_mb=None, env=None, smi=True, models=(GLM_WARM,), argv=None):
     shim, d = tmp_path / "shim", tmp_path / "state"
     for p in (shim, d):
         shutil.rmtree(p, ignore_errors=True)
@@ -728,7 +927,7 @@ def warm(tmp_path, ps=(), status=None, free_mb=None, env=None, smi=True, models=
         (d / "free_mb").write_text(f"{free_mb}\n")
     e = {k: v for k, v in os.environ.items() if not k.startswith("WARM_")}
     e.update({"PATH": f"{shim}:{os.environ['PATH']}", "SHIM_DIR": str(d), "WARM_FRONT": "http://127.0.0.1:11445", **(env or {})})
-    r = subprocess.run(["bash", SCRIPT, *models], env=e, capture_output=True, text=True, timeout=60)
+    r = subprocess.run(["bash", SCRIPT, *(models if argv is None else argv)], env=e, capture_output=True, text=True, timeout=60)
     log = (d / "curl.log").read_text() if (d / "curl.log").exists() else ""
     return r, [l for l in log.splitlines() if "/v1/chat/completions" in l]
 
@@ -801,3 +1000,38 @@ def test_warm_never_fails_the_unit(tmp_path):
     e = {"PATH": f"{tmp_path / 'shim'}:{os.environ['PATH']}", "SHIM_DIR": str(tmp_path / "state"), "WARM_FRONT": "http://x"}
     r = subprocess.run(["bash", SCRIPT, GLM_WARM], env=e, capture_output=True, text=True, timeout=60)
     assert r.returncode == 0 and "HTTP 000" in r.stdout
+
+
+@pytest.mark.parametrize("bad", ['x"y', "a b", "m;rm -rf /", "$(touch /tmp/opencode/pwned-warm)", "`id`", 'q","stream":true,"x":"', "m\nn",
+                                 "ünï", "a*", "a'b", "", "a\\b"])
+def test_warm_invalid_model_names_are_skipped_not_sent(tmp_path, bad):
+    r, posts = warm(tmp_path, ps=[], argv=[bad, GLM_WARM], models=(GLM_WARM,))
+    assert r.returncode == 0 and r.stderr == ""
+    assert "warm: skipped: invalid model name" in r.stdout
+    assert not bad or bad not in r.stdout                                  # the rejected text is never echoed
+    assert len(posts) == 1 and f'"model":"{GLM_WARM}"' in posts[0]       # the loop went on with the valid name
+    assert not os.path.exists("/tmp/opencode/pwned-warm")
+
+
+def test_warm_valid_name_characters_are_accepted_and_the_body_is_valid_json(tmp_path):
+    name = "hf.co/org/Model-7B_x:Q4_K_M@v1.2"
+    r, posts = warm(tmp_path, ps=[], argv=[name])
+    assert r.returncode == 0 and len(posts) == 1
+    body = json.loads(posts[0].split(" -d ", 1)[1])
+    assert body["model"] == name and body["max_tokens"] == 1 and body["stream"] is False
+
+
+@pytest.mark.parametrize("free", ["N/A", "[N/A]", "abc", ""])
+def test_warm_non_numeric_free_vram_skips_the_check_quietly(tmp_path, free):
+    r, posts = warm(tmp_path, ps=["qwen3:0.6b"], free_mb=free)
+    assert r.returncode == 0 and r.stderr == "" and len(posts) == 1 and "HTTP 200" in r.stdout
+
+
+def test_warm_non_numeric_model_size_skips_the_check_quietly(tmp_path):
+    shim = tmp_path / "state"
+    r, _ = warm(tmp_path, ps=["qwen3:0.6b"], free_mb=40000)
+    assert r.stderr == ""
+    (shim / "api_tags.json").write_text('{"models": [{"name": "glm-4.7-flash:latest", "size": "huge"}]}')
+    e = {"PATH": f"{tmp_path / 'shim'}:{os.environ['PATH']}", "SHIM_DIR": str(shim), "WARM_FRONT": "http://x"}
+    r = subprocess.run(["bash", SCRIPT, GLM_WARM], env=e, capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0 and r.stderr == "" and "HTTP 200" in r.stdout
