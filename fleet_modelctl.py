@@ -19,6 +19,14 @@ POST /gpu/models/pc-profile   {"pc", "mode": "own"}: profile_model pc_own (seede
                               {"pc", "mode": "group", "confirm": true}: profile_model pc_group (deletes only that PC's
                               folder). The site then re-runs that PC's node once it is idle (no customer, nothing in
                               flight) so it picks the folder again.
+GET  /gpu/models/enable-config  the effective per-machine enable/disable config (host_models.py), the file it came from
+                              and can_manage. The matrix carries the same as "host_models" and, per home-host column,
+                              "machine" + "enable_machine" (set when that machine is configured) and per cell "enabled".
+POST /gpu/models/enable       {"machine": raider|vulcan|sonic, "model", "enabled": bool}: minimal edit of that machine's
+                              lists in the UNTRACKED fleet/host-models.local.json (atomic write); then forwarded to every
+                              peer front with X-Fleet-Hop: 1 (a hop request applies locally only). -> {ok, changed, peers:[...]}
+PUT  /gpu/models/enable-config  the whole config ({"config": {...}} or the object itself), validated; same propagation.
+                              Disabling stops routing and syncing on that machine; it never deletes model files.
 GET  /gpu/models/jobs/{id}    progress of one job; GET /gpu/models/jobs lists recent ones.
 
 Security: the POST routes answer only direct LAN / loopback clients (FLEET_MODELS_LAN, default 192.168.1.0/24) and
@@ -41,6 +49,7 @@ import secrets
 import time
 
 import fleet_models as fm
+import host_models as hm
 import fleet_site_pcprofile as fpp
 import fleet_site_profiles as fsp
 import fleet_vramfit as vf
@@ -331,8 +340,37 @@ def build_matrix(hosts: list, host_cfg, state_entries: dict, upstream: str, site
                 r["cells"][c["id"]]["live"] = r["model"] in live.get(c["id"], set())
         r["size_gb"] = round(r["size"] / 1e9, 2) if r["size"] else None
     out_cols = [{k: v for k, v in c.items() if k not in ("base", "hop")} for c in cols]
-    return {"columns": out_cols, "rows": sorted(rows.values(), key=lambda r: r["model"].lower()),
-            "_cols": cols, "site": {"node": node, "inventory_at": (site_inv or {}).get("at"), "free_gb": (site_inv or {}).get("free_gb")}}
+    return annotate_enabled({"columns": out_cols, "rows": sorted(rows.values(), key=lambda r: r["model"].lower()),
+                             "_cols": cols, "site": {"node": node, "inventory_at": (site_inv or {}).get("at"), "free_gb": (site_inv or {}).get("free_gb")}})
+
+
+def annotate_enabled(m: dict) -> dict:
+    """Per-cell "enabled" for every home-host column (host_models.model_enabled on that column's host name) and the
+    column's "machine" / "enable_machine". Cheap and idempotent: called again on every request so a toggle shows at once."""
+    raw = hm.raw_config()
+    machines = {str(k).lower() for k in (raw.get("machines") or {})}
+    cols = m.get("columns") or []
+    homes = [c for c in cols if c.get("kind") in ("ollama", "llama_server", "push", "unknown")]
+    for c in homes:
+        mach = hm.machine_of_host(c["id"])
+        c["machine"] = mach
+        c["enable_machine"] = mach if mach in machines else None
+    for r in m.get("rows") or []:
+        for c in homes:
+            cell = (r.get("cells") or {}).get(c["id"])
+            if cell is not None:
+                cell["enabled"] = bool(hm.model_enabled(c["id"], r["model"]))
+    for c in m.get("_cols") or []:
+        mc_ = next((x for x in homes if x["id"] == c.get("id")), None)
+        if mc_:
+            c["machine"], c["enable_machine"] = mc_["machine"], mc_["enable_machine"]
+    return m
+
+
+def host_models_block(can_manage: bool, why: str = "") -> dict:
+    e = hm.effective()
+    return {"config": e["config"], "source": e["source"], "kind": e["kind"], "write_path": e["write_path"],
+            "machines": e["machines"], "can_manage": bool(can_manage), "manage_note": why}
 
 
 # ---------------------------------------------------------------- jobs
@@ -554,11 +592,13 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
     @app.get("/gpu/models/matrix")
     async def models_matrix(request: Request):
         m = dict(await matrix())
+        annotate_enabled(m)                 # the matrix is cached for CACHE_S; enabled flags must follow a toggle at once
         ok, why = manage_allowed(request.client.host if request.client else "", request.headers)
         if ok:
             maybe_refresh_site(m)
         m.pop("_cols", None)
         m["can_manage"], m["manage_note"] = ok, why
+        m["host_models"] = host_models_block(ok, why)
         m["jobs"] = [view(j) for j in sorted(jobs.d.values(), key=lambda j: j["started"])[-20:]]
         m["generated_at"] = time.time()
         return m
@@ -697,5 +737,101 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
                                                               "node re-run when idle")
         return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j),
                              "note": "applies at the PC's next restart; the site re-runs it when it is idle"}, status_code=202)
+
+
+    # ---- which models are enabled on which machine (host_models.py); edits go to the untracked local file
+    def peer_fronts(m):
+        """Base URLs of the other fronts (fleet_hosts entries that are fronts: not self, not site controllers, not
+        raw Ollama push hosts, not llama-server). Deduplicated, with the column id for reporting."""
+        out, seen = [], set()
+        for c in m.get("_cols") or []:
+            if c.get("kind") == "ollama" and c.get("hop") and c.get("base") and c["base"] not in seen:
+                seen.add(c["base"])
+                out.append((c["id"], c["base"]))
+        return out
+
+    async def forward(method, path, body):
+        """Send the same change to every peer front with X-Fleet-Hop: 1. Never raises; a dead peer is reported."""
+        try:
+            m = await matrix()
+            peers = peer_fronts(m)
+        except Exception:  # noqa: BLE001
+            peers = []
+
+        async def one(pid, base, c):
+            try:
+                r = await c.request(method, base + path, json=body, headers={"x-fleet-hop": "1"})
+                ok = r.status_code == 200
+                err = None
+                if not ok:
+                    try:
+                        err = str((r.json() or {}).get("error") or "")[:200]
+                    except Exception:  # noqa: BLE001
+                        err = ""
+                    err = f"HTTP {r.status_code}" + (f": {err}" if err else "")
+                return {"peer": pid, "url": base, "ok": ok, **({} if ok else {"error": err})}
+            except Exception as e:  # noqa: BLE001
+                return {"peer": pid, "url": base, "ok": False, "error": f"{type(e).__name__}: {e}"[:200]}
+
+        if not peers:
+            return []
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) if client_factory is None else client_factory() as c:
+            return list(await asyncio.gather(*(one(pid, base, c) for pid, base in peers)))
+
+    async def json_body(request):
+        try:
+            return await request.json()
+        except Exception:  # noqa: BLE001
+            return None
+
+    @app.get("/gpu/models/enable-config")
+    async def models_enable_config(request: Request):
+        ok, why = manage_allowed(request.client.host if request.client else "", request.headers)
+        return {"ok": True, **host_models_block(ok, why)}
+
+    @app.post("/gpu/models/enable")
+    async def models_enable(request: Request):
+        bad = refuse(request)
+        if bad is not None:
+            return bad
+        body = await json_body(request)
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "JSON body required"}, status_code=400)
+        hop = bool(request.headers.get("x-fleet-hop"))
+        known = body.get("known") if hop else None
+        if known is None:
+            known = [r["model"] for r in (await matrix())["rows"]]
+        try:
+            res = hm.apply_enable(body.get("machine"), body.get("model"), body.get("enabled"), known if isinstance(known, list) else [])
+        except ValueError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        except OSError as e:
+            return JSONResponse({"ok": False, "error": f"could not write the local file: {e}"[:300]}, status_code=500)
+        machine, model, enabled = str(body["machine"]).strip().lower(), str(body["model"]).strip(), body["enabled"]
+        log(path="/gpu/models/enable", model=model, why=f"{'enabled' if enabled else 'disabled'} on {machine}" + (" (from a peer)" if hop else ""))
+        peers = [] if hop else await forward("POST", "/gpu/models/enable",
+                                             {"machine": machine, "model": model, "enabled": enabled, "known": [k for k in known if isinstance(k, str)][:2000]})
+        return {"ok": True, "hop": hop, "machine": machine, "model": model, "enabled": enabled, "changed": res["changed"],
+                "path": res["path"], "peers": peers, "peers_ok": all(p["ok"] for p in peers), **host_models_block(True)}
+
+    @app.put("/gpu/models/enable-config")
+    async def models_enable_config_put(request: Request):
+        bad = refuse(request)
+        if bad is not None:
+            return bad
+        body = await json_body(request)
+        cfg = body.get("config") if isinstance(body, dict) and isinstance(body.get("config"), dict) else body
+        if not isinstance(cfg, dict):
+            return JSONResponse({"ok": False, "error": "JSON object body required"}, status_code=400)
+        hop = bool(request.headers.get("x-fleet-hop"))
+        try:
+            res = hm.replace_config(cfg)
+        except ValueError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        except OSError as e:
+            return JSONResponse({"ok": False, "error": f"could not write the local file: {e}"[:300]}, status_code=500)
+        log(path="/gpu/models/enable-config", model=None, why="whole config replaced" + (" (from a peer)" if hop else ""))
+        peers = [] if hop else await forward("PUT", "/gpu/models/enable-config", {"config": cfg})
+        return {"ok": True, "hop": hop, "path": res["path"], "peers": peers, "peers_ok": all(p["ok"] for p in peers), **host_models_block(True)}
 
     return jobs

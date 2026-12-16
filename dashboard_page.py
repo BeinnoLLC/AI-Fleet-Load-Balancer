@@ -344,6 +344,10 @@ th .sub{display:block;font-size:.6rem;font-weight:600;letter-spacing:.04em;color
 .chipbtn{appearance:none;border:1px solid var(--line);background:var(--card);color:var(--mut);font:600 .74rem/1 inherit;padding:.45rem .7rem;border-radius:999px;cursor:pointer;display:inline-flex;gap:.35rem;align-items:center}
 .chipbtn.on{color:var(--fg);border-color:var(--line2);background:var(--card2);box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--blue) 30%,transparent)}
 .chipbtn .n{font-size:.66rem;color:var(--mut);font-weight:700}
+.pm-en{min-width:2.9rem;justify-content:center;font-weight:700}
+.pm-en.on{color:var(--green,#3fb950);border-color:color-mix(in srgb,var(--green,#3fb950) 55%,transparent)}
+.pm-en.off{color:var(--mut);border-style:dashed}
+.pm-off>*:not(.pm-en){opacity:.4}
 select.in{max-width:220px;text-overflow:ellipsis}
 input.in,select.in{background:var(--card);border:1px solid var(--line);color:var(--fg);border-radius:10px;padding:.5rem .7rem;font:inherit;font-size:.82rem;min-width:0}
 input.in:focus,select.in:focus{outline:2px solid color-mix(in srgb,var(--blue) 45%,transparent);outline-offset:0}
@@ -1075,7 +1079,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
     <div class="tbl-wrap"><table id="hubt"><thead><tr><th>Model</th><th class="r">Size</th><th>Host</th><th>Installed</th><th>Fit</th><th></th></tr></thead><tbody></tbody></table></div>
   </details>
   <details class="card" style="margin-top:.9rem" id="placement">
-    <summary>Model placement: install / remove per host and cafe group</summary>
+    <summary>Model placement: enable, install / remove per host and cafe group</summary>
     <div class="toolbar" style="margin-top:.6rem">
       <input class="in" id="psearch" placeholder="Search model…" style="flex:1;min-width:160px;max-width:300px">
       <label class="chipbtn"><input type="checkbox" id="pinst" style="margin:0"> installed somewhere</label>
@@ -1758,7 +1762,12 @@ function pmCell(r,c){
   if(c.manageable){const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"';
     btn=x.installed?`<button class="chipbtn pm-act" data-act="remove" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}"${dis}>Remove</button>`
                    :`<button class="chipbtn pm-act" data-act="install" data-model="${esc(r.model)}" data-col="${esc(c.id)}" data-kind="${esc(c.kind)}" data-fits="${x.fits===false?'0':'1'}"${dis}>Install</button>`}
-  return `<td data-label="${esc(c.label)}"><div style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center">${inst}${fit}${btn}</div></td>`;
+  /* raider / vulcan / sonic: on/off = enabled for routing and syncing on that machine (host-models); off cells are dimmed */
+  let en='',off=false;
+  if(c.enable_machine&&x.enabled!==undefined){off=x.enabled===false;
+    const dis=pmCanManage()?'':' disabled';
+    en=`<button class="chipbtn pm-en ${off?'off':'on'}" data-model="${esc(r.model)}" data-machine="${esc(c.enable_machine)}" data-on="${off?'0':'1'}" aria-pressed="${off?'false':'true'}" title="${esc((off?'Disabled':'Enabled')+' on '+c.enable_machine+(pmCanManage()?': click to turn '+(off?'on':'off'):' ('+((PM&&PM.manage_note)||'view-only')+')'))}"${dis}>${off?'off':'on'}</button>`}
+  return `<td data-label="${esc(c.label)}"><div class="${off?'pm-off':''}" style="display:flex;gap:.3rem;flex-wrap:wrap;align-items:center">${en}${inst}${fit}${btn}</div></td>`;
 }
 /* one cafe PC column header: state, folder, own set or group, pending restart, own-set / back-to-group buttons */
 function pmPcHead(c){
@@ -1780,7 +1789,7 @@ function renderPlacement(){
   setHTML($('#pt tbody'),rows.map(r=>`<tr><td data-label="Model">${modelBadge(r.model)}${r.unsloth?' <span class="pill p-vio">Unsloth</span>':''}${r.in_main_store?' <span class="pill p-dim" title="in the cafe NAS main store">NAS</span>':''}</td><td class="r num" data-label="Size">${r.size_gb==null?'—':r.size_gb+' GB'}</td><td data-label="Quant">${esc(r.quant||'—')}</td>${cols.map(c=>pmCell(r,c)).join('')}</tr>`).join('')||`<tr><td colspan="${3+cols.length}" class="empty">No models match.</td></tr>`);
   const s=m.site||{};
   setText($('#pnote'),`${rows.length} model(s) · cafe inventory ${s.inventory_at?new Date(s.inventory_at*1000).toLocaleTimeString():'not received yet'}${s.pending_list?' (refresh requested)':''}${s.free_gb!=null?' · NAS free '+s.free_gb+' GB':''}`);
-  setText($('#pmanage'),pmCanManage()?'Install pulls on that host (cafe groups: pulled into the NAS main store if missing, then linked into the profile; the PCs see it within seconds). A cafe PC column is managed once it has its own model set; changing its set applies at its next restart, done for you when it is idle. Fit = size × 1.2 + 1.5 GB against that GPU.':'View-only: '+(PUBLIC_VIEW?'model changes are not available on the public dashboard.':(m.manage_note||'not allowed from here')));
+  setText($('#pmanage'),pmCanManage()?'Install pulls on that host (cafe groups: pulled into the NAS main store if missing, then linked into the profile; the PCs see it within seconds). A cafe PC column is managed once it has its own model set; changing its set applies at its next restart, done for you when it is idle. Fit = size × 1.2 + 1.5 GB against that GPU. The on / off switch on raider, vulcan and sonic says whether routing and syncing use that model on that machine; turning it off never deletes files.':'View-only: '+(PUBLIC_VIEW?'model changes are not available on the public dashboard.':(m.manage_note||'not allowed from here'))+' The on / off state of each model per machine is shown read-only (off = not routed to or synced there).');
   setHTML($('#pjobs'),(m.jobs||[]).slice().reverse().map(j=>{const pct=j.total?Math.round(100*(j.completed||0)/j.total)+'%':'';const cls=j.state==='done'?'p-ok':j.state==='failed'?'p-bad':'p-warn';
     return `<div style="margin:.2rem 0"><span class="pill ${cls}">${esc(j.state)}</span> ${esc(j.action)} ${esc(j.model)} on ${esc(j.target)} <span class="muted">${esc(j.status||'')} ${pct}${j.error?' · '+esc(j.error):''}</span></div>`}).join(''));
 }
@@ -1794,6 +1803,12 @@ $('#pt').addEventListener('click',async ev=>{
     if(d.mode==='group'){if(!window.confirm(`Put ${d.pc} back on its group cafe-${d.group}?\n\nThe PC keeps its own set until its node is re-run (done when it is idle), then its own folder (profiles/pc-${d.pc}: manifests and blob links; the NAS main store is never touched) is deleted. That deletion cannot be undone; until the re-run you can cancel.`))return;body.confirm=true}
     p.disabled=true;const [r,j]=await pmPost('/gpu/models/pc-profile',body);
     setText($('#pnote'),r.ok?(j.already?j.note:`${d.mode==='own'?'Own model set':'Back to group'} for ${d.pc} started: ${j.note||''}`):'Not started: '+(j.error||'HTTP '+r.status));
+    loadPlacement();return}
+  const e=ev.target.closest('.pm-en');
+  if(e){if(e.disabled||!pmCanManage())return;const d=e.dataset,want=d.on==='0';
+    e.disabled=true;const [r,j]=await pmPost('/gpu/models/enable',{machine:d.machine,model:d.model,enabled:want});
+    const bad=(j.peers||[]).filter(x=>!x.ok);
+    setText($('#pnote'),r.ok?`${d.model} ${want?'enabled':'disabled'} on ${d.machine}`+(bad.length?` (not reached: ${bad.map(x=>x.peer+(x.error?' '+x.error:'')).join(', ')})`:(j.peers||[]).length?' on every front':''):'Not changed: '+(j.error||'HTTP '+r.status));
     loadPlacement();return}
   const b=ev.target.closest('.pm-act');if(!b||b.disabled||!pmCanManage())return;
   const d=b.dataset,key=d.kind==='cafe'?'group':d.kind==='cafe_pc'?'pc':'host',body={[key]:d.kind==='cafe_pc'?d.col.replace(/^pc-/,''):d.col,model:d.model};

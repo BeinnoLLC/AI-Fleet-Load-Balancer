@@ -29,3 +29,4 @@ fleet/sonic-front/*.tgz
 fleet/sonic-front/pkg/
 fleet/sonic-front/pkg.old/
 fleet/sonic-front/test-*/
+fleet/host-models.local.json
