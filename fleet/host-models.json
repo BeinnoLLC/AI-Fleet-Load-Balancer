@@ -1,0 +1,17 @@
+{
+  "_doc": [
+    "Which models are enabled on each machine. Edit freely: routing re-reads this file on change, fleet-sync.sh and model_hub.py read it on every run.",
+    "machines.<name>.enable / .disable are lists of fnmatch globs matched (case-insensitive) against the model name; a missing tag means :latest, so 'glm-4.7-flash' == 'glm-4.7-flash:latest'.",
+    "A model is enabled on a machine when it matches any 'enable' glob and no 'disable' glob. A machine that is not listed here has everything enabled.",
+    "hosts maps a fleet host name (fleet_hosts.json 'name') to its machine, e.g. both Vulcan GPUs -> vulcan; an unmapped host name is its own machine.",
+    "Disabling a model stops routing to that machine and stops syncing it there. It never deletes anything already on disk.",
+    "A malformed file fails open (everything enabled, one log line). Override the path with env FLEET_HOST_MODELS. Medianet sites are not covered: they have their own per-GPU profile stores.",
+    "Example: \"vulcan\": {\"enable\": [\"*\"], \"disable\": [\"qwen3-coder:30b\", \"*-70b*\"]}  or  \"sonic\": {\"enable\": [\"qwen3:*\", \"gemma3:*\"], \"disable\": []}"
+  ],
+  "machines": {
+    "raider": {"enable": ["*"], "disable": []},
+    "vulcan": {"enable": ["*"], "disable": []},
+    "sonic": {"enable": ["*"], "disable": []}
+  },
+  "hosts": {"vulcan-g0": "vulcan", "vulcan-g1": "vulcan"}
+}

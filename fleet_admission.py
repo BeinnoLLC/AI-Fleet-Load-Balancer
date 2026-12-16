@@ -48,6 +48,7 @@ from dataclasses import dataclass, field
 from typing import Optional
 
 import device_select
+import host_models
 from fleet_lb import model_key, variant_key
 import fleet_vramfit as vf
 from fleet_vramfit import need_mb as _need_mb
@@ -468,6 +469,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             circuit_block = f"circuit {r['circuit']}"
         if r.get("route") is False:
             why = "routing disabled"
+        elif model and url not in members_of and not host_models.model_enabled(r.get("name"), model):
+            why = "model disabled on this host (host-models.json)"
         elif r.get("online") is False:
             why = "offline"
         elif r.get("leased"):

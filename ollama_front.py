@@ -41,6 +41,7 @@ import cf_keepalive
 import client_errors
 import fleet_admission
 import fleet_lb
+import host_models
 import fleet_vramfit as vramfit
 
 # Ollama real server (the thing we front). The front owns :11434.
@@ -452,7 +453,8 @@ def _warm_host(model, hosts, counts, affinity, now):
         affinity.pop(model, None)
         return None
     host = next((h for h in hosts if h.get("url") == hit["url"]), None)
-    if not host or not host.get("online") or host.get("leased") or fleet_admission.host_yield_blocks(host):
+    if (not host or not host.get("online") or host.get("leased") or fleet_admission.host_yield_blocks(host)
+            or not host_models.model_enabled(host.get("name"), model)):   # host-models.json may have disabled it since
         affinity.pop(model, None)
         return None
     # Never let the warm hint pin the strong self-host: once the local GPU
@@ -461,7 +463,8 @@ def _warm_host(model, hosts, counts, affinity, now):
     # weak-first directive. A peer that declares the model must get the job.
     if host.get("is_self"):
         for h in hosts:
-            if h.get("is_self") or not h.get("online") or h.get("leased") or fleet_admission.host_yield_blocks(h):
+            if (h.get("is_self") or not h.get("online") or h.get("leased") or fleet_admission.host_yield_blocks(h)
+                    or not host_models.model_enabled(h.get("name"), model)):
                 continue
             names = {(m.get("name") if isinstance(m, dict) else m) for m in (h.get("models") or [])}
             if model in names or f"{model}:latest" in names:
@@ -552,9 +555,9 @@ def _hosts_with_model(model, hosts) -> list[dict]:
     """
     if not model:
         return hosts
-    return [h for h in hosts if not h.get("models") or any(
+    return [h for h in hosts if host_models.model_enabled(h.get("name"), model) and (not h.get("models") or any(
         m.get("name") == model for m in h.get("models", [])
-    )]
+    ))]
 
 
 def _remember_model(affinity, model, url, now):
@@ -1230,7 +1233,8 @@ def _build_app() -> FastAPI:
         for h in snap:
             url = (h.get("url") or "").rstrip("/")
             if (url not in loaded or url in excl or not h.get("online") or h.get("leased")
-                    or fleet_admission.host_yield_blocks(h) or h.get("name") in no_route or not h.get("score")):
+                    or fleet_admission.host_yield_blocks(h) or h.get("name") in no_route or not h.get("score")
+                    or not host_models.model_enabled(h.get("name"), model)):   # fleet/host-models.json
                 continue
             cap = _target_cap(gpu, url)
             used = counts.get(url, 0)
@@ -1419,7 +1423,28 @@ def _build_app() -> FastAPI:
     def _fleet_wide_on() -> bool:
         return fleet_admission.knobs()["enabled"] and hasattr(state.get("queue"), "acquire_any")
 
+    def _self_model_off(model) -> bool:
+        """True when fleet/host-models.json disables `model` on THIS front's own machine."""
+        if not model:
+            return False
+        gpu = state.get("gpu")
+        name = next((h.get("name") for h in (gpu.snapshot() if gpu else []) if h.get("is_self")), None) or FLEET_SELF_NAME
+        return bool(name) and not host_models.model_enabled(name, model)
+
     def _pick_upstream(model=None, expect_tokens=None, hint=None) -> str | None:
+        """_pick_upstream_raw, but never this host's own Ollama for a model host-models.json disables here.
+
+        Every "fail soft to local" / local-wins / warm-pin answer funnels through UPSTREAM, so one guard
+        covers them; None is the existing "no host can take it now" result the callers already handle
+        (fleet-wide queue or the usual "No GPU in the fleet can run X" 503/404)."""
+        target = _pick_upstream_raw(model, expect_tokens=expect_tokens, hint=hint)
+        if target == UPSTREAM and _self_model_off(model):
+            events.log("routing", chosen_upstream="none", model=model,
+                       why="model disabled on this host (host-models.json): not served locally")
+            return None
+        return target
+
+    def _pick_upstream_raw(model=None, expect_tokens=None, hint=None) -> str | None:
         """Which host's front should answer the next plain request.
 
         Returns UPSTREAM (this host's raw Ollama, :11435) for local, or the
@@ -3425,7 +3450,7 @@ def _build_app() -> FastAPI:
             except Exception:
                 _big = False
             if (os.environ.get("DEVICE_SELECT") != "weakest_capable" and not _big and target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
-                    and not _self_yield_blocks()
+                    and not _self_yield_blocks() and not _self_model_off(model)
                     and path.startswith("/v1/") and isinstance(opts, dict)
                     and isinstance(opts.get("num_ctx"), int) and opts["num_ctx"] > 4096 and not _read_lease()):
                 events.log("routing", chosen_upstream="local", model=model,

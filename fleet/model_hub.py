@@ -567,6 +567,18 @@ def default_models():
     return read_models(Path(__file__).resolve().parent / "models.txt")
 
 
+def enabled_for(machine, refs):
+    """refs minus the models fleet/host-models.json disables on `machine` (a machine name, or a host IP from FLEET_HOST_MACHINES).
+
+    Fails open: if host_models cannot be imported or read, every ref stays. Only narrows what is copied; nothing is ever deleted."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import host_models
+        return host_models.enabled_models(machine, refs)
+    except Exception:  # noqa: BLE001
+        return list(refs)
+
+
 # ----------------------------------------------------------------------------------------------- commands
 def cmd_seed(a, log=print):
     hub = hub_node()
@@ -583,7 +595,7 @@ def cmd_seed(a, log=print):
 def cmd_sync(a, log=print):
     hub, host = hub_node(), host_node(a.host)
     vram = kv_map(os.environ.get("FLEET_HOST_VRAM_GB", "")).get(a.host)
-    refs = a.refs or default_models()
+    refs = a.refs or enabled_for(a.host, default_models())     # explicit refs are an operator's choice; the default set honours host-models.json
     plan = plan_models(hub, host, refs, float(vram) if vram else None)
     for p in plan:
         log(f"[{a.host}] {p['ref']}: {p['state']}" + (f" ({p['size_gb']:.1f} GB)" if p.get("size_gb") else "") + (f" - {p['reason']}" if p["reason"] else ""))
@@ -716,7 +728,7 @@ def cmd_run(a, log=print):
         if h is None:
             log(f"[{name}] skipped: no ssh/models_path in hub.yaml")
             continue
-        refs = cfg["models"] if h["models"] == "all-that-fit" else list(h["models"] or [])
+        refs = enabled_for(name, cfg["models"]) if h["models"] == "all-that-fit" else list(h["models"] or [])   # all-that-fit also honours host-models.json
         if not refs:
             log(f"[{name}] no models listed")
             continue

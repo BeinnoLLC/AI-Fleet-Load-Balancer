@@ -86,6 +86,15 @@ Sonic is a bare Ollama on 192.168.1.68:11435, registered as a push host with `se
 
 Vulcan (192.168.1.12) runs one Ollama and one front per GPU: g0 on :11444 (Ollama :11436, GPU 0, 2 slots, max_model_gb 9) and g1 on :11445 (GPU 1, 3 slots, max_model_gb 23), see `fleet/vulcan-split/`. Both set `OLLAMA_KEEP_ALIVE=-1` and 64k context, so models stay resident (they appear as "warm" to the planner). The hub treats them as two peers; the peer front recurses the routing and the hop header stops loops (:2603).
 
+## 8b. Which models run on which machine (`fleet/host-models.json`)
+
+One file says which models are enabled on **raider**, **vulcan** and **sonic**. A model is enabled on a machine when it matches an `enable` glob and no `disable` glob (names are case-insensitive, a missing tag means `:latest`, a `-ctx64k` suffix is ignored). `hosts` maps fleet host names to machines (`vulcan-g0` and `vulcan-g1` are both `vulcan`); an unlisted machine or host has everything enabled, which is also the shipped default. Path override: `FLEET_HOST_MODELS`. The file is re-read when it changes, so edits apply without a restart; a malformed file fails open (everything enabled, one log line). Medianet sites are not covered (they keep their per-GPU profile stores).
+
+It changes **routing and syncing only**. A disabled model is never routed to that machine: `pick_host`/`device_candidates` (`gpu_monitor.py`), the planner (`fleet_admission.plan`, reason "model disabled on this host (host-models.json)") and the front's warm, loaded and local-pin pickers (`ollama_front.py`) all skip it, and if this front's own machine disables it the request goes to another host or gets the usual "No GPU in the fleet can run X" 503/404. `/api/tags` and `/v1/models` still list the fleet union, and a request a peer already forwarded (hop header) is served where it lands. `fleet-sync.sh` and `model_hub.py` (`all-that-fit` and the default sync set) only pull or copy the enabled models and never delete a disabled one that is already on disk. `fleet.env` `FLEET_HOST_MACHINES` maps host IPs to machines for the sync scripts.
+
+    python3 host_models.py list  vulcan            # models.txt entries enabled on vulcan
+    python3 host_models.py check sonic qwen3:14b   # exit 0 = enabled, 1 = disabled
+
 ## 9. Acasia VM
 
 Nothing in this repo references 192.168.1.178 or the Acasia model router. Not implemented here; Banner owns it.
