@@ -206,7 +206,7 @@ def test_front_spoofed_header_cannot_bypass_lease_or_pin_elsewhere(pinned, manua
         captured.append((url, kwargs))
         raise ReachedBackend()
     scope = dict(Request=Request, StreamingResponse=StreamingResponse, Response=Response, JSONResponse=JSONResponse,
-                 time=time, json=json, HOP=set(), HOP_HEADER='x-fleet-hop', UPSTREAM='http://local',
+                 time=time, json=json, HOP=set(), HOP_HEADER='x-fleet-hop', YIELD_EXEMPT_HEADER='x-fleet-yield-exempt', UPSTREAM='http://local',
                  state={'gpu': None, 'client': SimpleNamespace(build_request=build_request)},
                  _read_lease=lambda: {'holder': 'user'}, events=Mock(), _proxy_lease_retry_after=lambda: 10,
                  _proxy_read_timeout=lambda: 120, _request_max_s=lambda: 3600, _host_cfg_for=lambda _: {},

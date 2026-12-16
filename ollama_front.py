@@ -244,6 +244,7 @@ _PROXY_CAP: list[int] = []
 import contextvars
 _EXCLUDE_URLS: "contextvars.ContextVar[frozenset]" = contextvars.ContextVar("fleet_exclude_urls", default=frozenset())
 HOP_HEADER = "x-fleet-hop"
+YIELD_EXEMPT_HEADER = "x-fleet-yield-exempt"   # "1" on a hop forwarded for a Zed request; honoured only with HOP_HEADER
 
 
 def _proxy_cap() -> int:
@@ -451,7 +452,7 @@ def _warm_host(model, hosts, counts, affinity, now):
         affinity.pop(model, None)
         return None
     host = next((h for h in hosts if h.get("url") == hit["url"]), None)
-    if not host or not host.get("online") or host.get("leased") or host.get("yielded"):
+    if not host or not host.get("online") or host.get("leased") or fleet_admission.host_yield_blocks(host):
         affinity.pop(model, None)
         return None
     # Never let the warm hint pin the strong self-host: once the local GPU
@@ -460,7 +461,7 @@ def _warm_host(model, hosts, counts, affinity, now):
     # weak-first directive. A peer that declares the model must get the job.
     if host.get("is_self"):
         for h in hosts:
-            if h.get("is_self") or not h.get("online") or h.get("leased") or h.get("yielded"):
+            if h.get("is_self") or not h.get("online") or h.get("leased") or fleet_admission.host_yield_blocks(h):
                 continue
             names = {(m.get("name") if isinstance(m, dict) else m) for m in (h.get("models") or [])}
             if model in names or f"{model}:latest" in names:
@@ -1129,6 +1130,34 @@ def _build_app() -> FastAPI:
         return w.status() if w else {"yielded": False, "yield_until": None, "yield_reason": None,
                                      "user_yield_enabled": False}
 
+    def _self_yield_blocks() -> bool:
+        """This host is yielded to its user AND the current request is not exempt for this host."""
+        if not _yield_status().get("yielded"):
+            return False
+        g = state.get("gpu")
+        nm = FLEET_SELF_NAME or next((h.get("name") for h in (g.snapshot() if g else []) if h.get("is_self")), None)
+        return fleet_admission.host_yield_blocks({"yielded": True, "name": nm or socket.gethostname()})
+
+    def _yield_exempt_note(target=None) -> str:
+        """" (yield exempt (zed))" when this request's exemption let it onto a host that is yielded to its
+        user (the chosen `target`, or this host when target is UPSTREAM/None), else ''."""
+        ex = fleet_admission.YIELD_EXEMPT.get()
+        if not ex:
+            return ""
+        g = state.get("gpu")
+        t = str(target).rstrip("/") if target not in (None, UPSTREAM) else None
+        for h in (g.snapshot() if g else []):
+            if t is None and not h.get("is_self"):
+                continue
+            if t is not None and (h.get("url") or "").rstrip("/") != t:
+                continue
+            if h.get("is_self"):
+                if _yield_status().get("yielded") and h.get("name") in ex:
+                    return "; yield exempt (zed)"
+            elif h.get("yielded") and h.get("name") in ex:
+                return "; yield exempt (zed)"
+        return ""
+
     async def _unload_local_models(why: str) -> None:
         """keep_alive 0 for everything resident: in-flight requests finish first (Ollama defers the unload)."""
         try:
@@ -1201,7 +1230,7 @@ def _build_app() -> FastAPI:
         for h in snap:
             url = (h.get("url") or "").rstrip("/")
             if (url not in loaded or url in excl or not h.get("online") or h.get("leased")
-                    or h.get("yielded") or h.get("name") in no_route or not h.get("score")):
+                    or fleet_admission.host_yield_blocks(h) or h.get("name") in no_route or not h.get("score")):
                 continue
             cap = _target_cap(gpu, url)
             used = counts.get(url, 0)
@@ -1275,7 +1304,7 @@ def _build_app() -> FastAPI:
             ys = _yield_status() if any(r.get("is_self") for r in rows) else {}
             for r in rows:
                 u = norm(r["url"])
-                if r.get("is_self") and ys.get("yielded"):
+                if r.get("is_self") and ys.get("yielded") and fleet_admission.host_yield_blocks({"yielded": True, "name": r.get("name")}):
                     excluded[r["url"]] = f"yielded to its user ({ys.get('yield_reason') or 'user active'})"
                 elif u in failed:
                     excluded[r["url"]] = "already failed this request"
@@ -1410,7 +1439,8 @@ def _build_app() -> FastAPI:
                                  exclude_self=bool(_read_lease()), exclude_urls=set(_EXCLUDE_URLS.get())) if gpu else None
             reason = gpu._last_note if gpu else "no telemetry monitor"
             events.log("routing", chosen_upstream=best or ("queued" if _fleet_wide_on() else "shed"), model=model, tier=tier,
-                       why=f"{reason}; tier={tier}" + ("" if best or not _fleet_wide_on() else "; every capable host busy: queueing fleet-wide"))
+                       why=f"{reason}; tier={tier}" + ("" if best or not _fleet_wide_on() else "; every capable host busy: queueing fleet-wide")
+                       + (_yield_exempt_note(best) if best else ""))
             if best is None:
                 return None
             return UPSTREAM if any(h.get("is_self") and h.get("url") == best for h in gpu.snapshot()) else best
@@ -1435,19 +1465,19 @@ def _build_app() -> FastAPI:
         if health is not None:
             excl |= health.down_urls()
         # a host with user activity is never a candidate: no warm/loaded/pick path may select it
-        excl |= {(h.get("url") or "").rstrip("/") for h in snap if h.get("yielded")}
+        excl |= {(h.get("url") or "").rstrip("/") for h in snap if fleet_admission.host_yield_blocks(h)}
         excl |= {(h.get("url") or "").rstrip("/") for h in snap if model and gpu.site_refused(h.get("url"), model)}
         # demote hosts that keep failing THIS model (one recovery probe per interval); yielded and
         # circuit-open hosts stay excluded regardless, this only ever removes more hosts
         _viable = [h["url"].rstrip("/") for h in snap_for_model
-                   if h.get("online") and not h.get("yielded") and h["url"].rstrip("/") not in excl]
+                   if h.get("online") and not fleet_admission.host_yield_blocks(h) and h["url"].rstrip("/") not in excl]
         excl |= mstats.excluded_for(model, _viable)
         if warm_url and warm_url.rstrip("/") in excl:
             warm_url = None
         loaded_url = None if warm_url else _loaded_pick(model, snap, excl)
         if loaded_url:
             events.log("routing", chosen_upstream=loaded_url, model=model,
-                       why="model already loaded there (/api/ps) with a free slot")
+                       why="model already loaded there (/api/ps) with a free slot" + _yield_exempt_note(loaded_url))
         best_url = warm_url or loaded_url or gpu.pick_host(
             exclude_self=bool(lease), model=model, exclude_urls=excl or None,
             expect_tokens=(float(expect_tokens)
@@ -1470,7 +1500,7 @@ def _build_app() -> FastAPI:
                        f"max {h['score']['max_temp']}°C) — {h['score'].get('gpu_count', 0)} GPU(s)")
                 events.log("routing", chosen_upstream="local",
                            why=why + (("; " + weak_note) if weak_note else "")
-                           + ("; reusing recently completed model" if warm_url else ""),
+                           + ("; reusing recently completed model" if warm_url else "") + _yield_exempt_note(best_url),
                            model=model, route_latency_ms=round((time.monotonic() - t0) * 1000, 1), scores=scores)
                 return UPSTREAM
         winner = next((h for h in snap if h["url"] == best_url), {})
@@ -1481,7 +1511,7 @@ def _build_app() -> FastAPI:
                f"max {ws.get('max_temp')}°C) vs local {ls.get('capacity', 'n/a')} pts")
         events.log("routing", chosen_upstream=best_url,
                    why=why + (("; " + weak_note) if weak_note else "")
-                   + ("; reusing recently completed model" if warm_url else ""),
+                   + ("; reusing recently completed model" if warm_url else "") + _yield_exempt_note(best_url),
                    model=model, route_latency_ms=round((time.monotonic() - t0) * 1000, 1), scores=scores)
         return best_url
 
@@ -3292,6 +3322,8 @@ def _build_app() -> FastAPI:
         fleet_admission.REQUEST_PATH.set(path if routed else None)
         hint = {}
         hermes_req = False
+        zed_req = False
+        fleet_admission.YIELD_EXEMPT.set(frozenset())
         if routed and isinstance(with_suppress, dict):
             had_route = "hermes_route" in with_suppress
             hint = device_select.request_hint(with_suppress, request.headers.get("X-Hermes-Route"))
@@ -3300,10 +3332,21 @@ def _build_app() -> FastAPI:
             # body key, or "hermes" in User-Agent / X-Fleet-Client). It only unlocks the
             # Raider headroom slot kept for Hermes; it is not an access control.
             hermes_req = bool(had_route or request.headers.get("X-Hermes-Route") or "hermes" in caller)
+            # NOTE: Zed detection is client-controlled too ("zed/" in User-Agent, or "zed" in
+            # X-Fleet-Client) and is not access control. It only lets this request ignore the
+            # user yield of the owner's own hosts (FLEET_YIELD_EXEMPT_HOSTS); anyone can claim
+            # it, and the worst case is using an owner box a human is also using. customer_active
+            # at a Medianet PC and every non-listed host (sonic, cafes) are never exempted.
+            zed_ua = "zed/" in request.headers.get("user-agent", "").lower() or "zed" in request.headers.get("x-fleet-client", "").lower()
+            # a peer front forwarded this Zed request: honour its flag, but only together with HOP_HEADER
+            zed_req = bool(zed_ua or (request.headers.get(HOP_HEADER) and request.headers.get(YIELD_EXEMPT_HEADER) == "1"))
+            if zed_req:
+                fleet_admission.YIELD_EXEMPT.set(fleet_admission.yield_exempt_hosts())
             if had_route:
                 body = json.dumps(with_suppress).encode()
                 headers.pop("content-length", None)
         headers.pop("x-hermes-route", None)
+        headers.pop(YIELD_EXEMPT_HEADER, None)   # re-added below only on a hop we forward for a Zed request
         selection_cap = None
         strict_target = False  # a deliberate single-host choice (num_ctx local pin): never re-picked
         route_reason = 'peer hop'
@@ -3337,7 +3380,7 @@ def _build_app() -> FastAPI:
                         target = UPSTREAM if fb == _queue_key(UPSTREAM, state["gpu"].snapshot()) else fb
                         selection_cap = None
                         route_reason = "every capable host busy: queueing fleet-wide"
-                    elif _yield_status().get("yielded"):
+                    elif _self_yield_blocks():
                         return _yield_refusal(model, fb_plan)
                     else:
                         why = fb_plan.why() if fb_plan else "no hosts"
@@ -3376,7 +3419,7 @@ def _build_app() -> FastAPI:
             except Exception:
                 _big = False
             if (os.environ.get("DEVICE_SELECT") != "weakest_capable" and not _big and target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
-                    and not _yield_status().get("yielded")
+                    and not _self_yield_blocks()
                     and path.startswith("/v1/") and isinstance(opts, dict)
                     and isinstance(opts.get("num_ctx"), int) and opts["num_ctx"] > 4096 and not _read_lease()):
                 events.log("routing", chosen_upstream="local", model=model,
@@ -3397,7 +3440,7 @@ def _build_app() -> FastAPI:
                 events.log("routing", chosen_upstream="refused", why=why, model=model, client=client)
                 return JSONResponse({"error": "this host's GPU is reserved for a render; retry later or use another provider",
                                      "lease_until": lease.get("until")}, status_code=503, headers={"Retry-After": str(_proxy_lease_retry_after())})
-        if (routed and target == UPSTREAM and _yield_status().get("yielded") and not pinned
+        if (routed and target == UPSTREAM and _self_yield_blocks() and not pinned
                 and not request.headers.get(HOP_HEADER) and _fleet_wide_on() and not strict_target):
             # This host's user is active: never serve locally. The fleet chooser excludes
             # this host while yielded, so pick the best other capable host (busy or not)
@@ -3409,11 +3452,11 @@ def _build_app() -> FastAPI:
                 route_reason = "this host yielded to its user: queueing fleet-wide"
             else:
                 return _yield_refusal(model, fb_plan)
-        if routed and target == UPSTREAM and _yield_status().get("yielded") and not pinned and not request.headers.get(HOP_HEADER):
+        if routed and target == UPSTREAM and _self_yield_blocks() and not pinned and not request.headers.get(HOP_HEADER):
             # This host's user is active: wait (up to the caller's queue limit) for another eligible
             # host to free up, never serve locally. Hermes /v1 callers get the short JEV_V1_MAX_WAIT.
             _deadline = time.monotonic() + _proxy_queue_wait(request)
-            while target == UPSTREAM and _yield_status().get("yielded") and time.monotonic() < _deadline:
+            while target == UPSTREAM and _self_yield_blocks() and time.monotonic() < _deadline:
                 await asyncio.sleep(3.0)
                 if await request.is_disconnected():
                     return Response(status_code=499)
@@ -3423,7 +3466,7 @@ def _build_app() -> FastAPI:
                 if target is None:
                     # every capable host busy right now (not absent): keep waiting until the deadline
                     target = UPSTREAM
-        if routed and target == UPSTREAM and _yield_status().get("yielded"):
+        if routed and target == UPSTREAM and _self_yield_blocks():
             st = _yield_status()
             left = max(1, int((st.get("yield_until") or 0) - time.time()))
             events.log("routing", chosen_upstream="refused", model=model, status=503,
@@ -3519,6 +3562,8 @@ def _build_app() -> FastAPI:
         request.state.chosen_url = queue_target if target != UPSTREAM else None
         if routed and target != UPSTREAM:
             headers[HOP_HEADER] = "1"
+            if zed_req:
+                headers[YIELD_EXEMPT_HEADER] = "1"
         # PASS K: real proxy lifecycle; unknown site PC/GPU attribution stays null.
         from dashboard_api import route_event
         route_id = getattr(request.state, 'route_id', None) or __import__('uuid').uuid4().hex
@@ -3623,7 +3668,7 @@ def _build_app() -> FastAPI:
                     # Nobody can run it at all (not merely busy): answer now instead of
                     # holding the caller for the whole queue window.
                     emit_route('error')
-                    if _yield_status().get("yielded"):
+                    if _self_yield_blocks():
                         return _yield_refusal(model, p0)
                     events.log("routing", chosen_upstream="refused", model=model, client=who, status=503,
                                scores=fleet_admission.scores(p0), why=f"no capable device: {p0.why()}")
@@ -3703,7 +3748,8 @@ def _build_app() -> FastAPI:
                                scores=fleet_admission.scores(plan_now) if plan_now else None,
                                why=(f"re-pick after {time.monotonic() - t0:.1f}s: first choice {_desc(queue_target)}; took "
                                     f"{_desc(granted_url)}; cold-load est {plan_now.cold_load_s if plan_now else 'n/a'}s, "
-                                    f"best warm wait {plan_now.best_warm_wait_s if plan_now else 'n/a'}s; tier={admit_box.get('tier')}"))
+                                    f"best warm wait {plan_now.best_warm_wait_s if plan_now else 'n/a'}s; tier={admit_box.get('tier')}"
+                                    + _yield_exempt_note(granted_url)))
                 # Always shape for the granted host (shaping was deferred until now).
                 try:
                     self_url = _queue_key(UPSTREAM, gpu.snapshot())
@@ -3712,8 +3758,11 @@ def _build_app() -> FastAPI:
                     request.state.chosen_url = queue_target if target != UPSTREAM else None
                     if target != UPSTREAM:
                         headers[HOP_HEADER] = "1"
+                        if zed_req:
+                            headers[YIELD_EXEMPT_HEADER] = "1"
                     else:
                         headers.pop(HOP_HEADER, None)
+                        headers.pop(YIELD_EXEMPT_HEADER, None)
                     route_device, route_cfg = _route_device_for(target, queue_target)
                     route_pc = None
                     if granted_url != first_choice:
