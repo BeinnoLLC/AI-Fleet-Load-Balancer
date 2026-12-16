@@ -12,8 +12,13 @@ if (-not $got) { return }          # already running
 function Log($m) { Add-Content -Path "$Work\node\agent.log" -Value ("{0} {1}" -f (Get-Date -Format s), $m) }
 $vmHost = ([Uri]$Site).Host
 $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-function Get-Gpus {
+function Get-SmiPath {
   $smi = @("$env:SystemRoot\System32\nvidia-smi.exe", "$env:ProgramFiles\NVIDIA Corporation\NVSMI\nvidia-smi.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+  if (-not $smi) { $c = Get-Command 'nvidia-smi.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1; if ($c) { $smi = $c.Path } }
+  $smi
+}
+function Get-Gpus {
+  $smi = Get-SmiPath
   if (-not $smi) { return @() }
   try {
     $out = & $smi --query-gpu=index,name,memory.total --format=csv,noheader,nounits 2>$null
@@ -100,12 +105,30 @@ if ($AgentAsset -and $AgentAsset -notlike '__*') {
 }
 # python embeddable ignores PYTHONPATH unless _pth allows it: add the app dir
 Get-ChildItem "$Work\python\python*._pth" | ForEach-Object { if (-not (Select-String -Path $_ -Pattern 'app' -Quiet)) { Add-Content $_ "..\app" } }
-$ModelsPath = "$Work\models"; $NasOk = $false
-try {
-  $feat = Get-WindowsOptionalFeature -Online -FeatureName ServicesForNFS-ClientOnly -ErrorAction SilentlyContinue
-  if ($feat -and $feat.State -ne 'Enabled') { dism.exe /online /enable-feature /featurename:ServicesForNFS-ClientOnly /all /norestart 2>$null | Out-Null }
-  try { $fi = Get-WindowsOptionalFeature -Online -FeatureName ClientForNFS-Infrastructure -ErrorAction Stop; if ($fi.State -ne 'Enabled') { dism.exe /online /enable-feature /featurename:ClientForNFS-Infrastructure /norestart 2>$null | Out-Null } } catch {}
-  try { if ((Get-Service NfsClnt -ErrorAction Stop).Status -ne 'Running') { Start-Service NfsClnt -ErrorAction Stop } } catch {}
+# NAS model store. The PC's Ollama reads the classic manifests/ layout only, so it uses a profile store under
+# Z:\ollama\profiles (hf.co models of the main store live in manifests-v2, which it cannot read):
+#   pc-<site name> (per-PC override) > GPU profile by VRAM ('1660' up to 4500 MB, else '3070') > Z:\ollama.
+function Select-ModelsPath {
+  try {
+    $vram = 0
+    $smi = Get-SmiPath
+    if ($smi) {
+      $line = & $smi --query-gpu=memory.total --format=csv,noheader,nounits 2>$null | Select-Object -First 1
+      if ([string]$line -match '^\s*([\d\.]+)') { $vram = [double]$Matches[1] }
+    }
+    $pcName = ''; if ($r -and $r.name) { $pcName = [string]$r.name }
+    if ($pcName) {
+      $own = 'Z:\ollama\profiles\pc-' + $pcName
+      if (Test-Path -LiteralPath (Join-Path $own 'manifests')) { Log ("nas profile={0} vram_mb={1} path={2}" -f ('pc-' + $pcName), $vram, $own); return $own }
+    }
+    $prof = '3070'; if ($vram -le 4500) { $prof = '1660' }
+    $pp = 'Z:\ollama\profiles\' + $prof
+    if (Test-Path -LiteralPath (Join-Path $pp 'manifests')) { Log ("nas profile={0} vram_mb={1} path={2}" -f $prof, $vram, $pp); return $pp }
+    Log ("nas profile missing {0}, fallback Z:\ollama" -f $prof)
+  } catch { Log ('nas profile select failed: ' + $_.Exception.GetType().Name) }
+  return 'Z:\ollama'
+}
+function Mount-Nas {   # true when the NAS store is readable on Z:
   if (-not (Test-Path 'Z:\ollama\manifests')) {
     try {
       $mp = Start-Process -FilePath 'C:\Windows\System32\mount.exe' -ArgumentList @('-o','casesensitive=yes','\\192.168.1.100\mnt\user\ai-models','Z:') -NoNewWindow -PassThru -RedirectStandardOutput "$Work\node\mount-out.txt" -RedirectStandardError "$Work\node\mount-err.txt" -ErrorAction Stop
@@ -114,21 +137,33 @@ try {
       Start-Sleep -Seconds 2
     } catch {}
   }
-  Log ('nas check manifests=' + (Test-Path 'Z:\ollama\manifests') + ' modelsPath=' + $ModelsPath)
-  if (Test-Path 'Z:\ollama\manifests') { $NasOk = $true; $ModelsPath = 'Z:\ollama' }
-} catch { Log ('nas mount check failed: ' + $_.Exception.GetType().Name) }
-if ($NasOk) {
-  Log 'nas models active (Z: NFS)'
-  if (Test-Path "$Work\models") { Remove-Item -LiteralPath "$Work\models" -Recurse -Force -ErrorAction SilentlyContinue }
-  $env:OLLAMA_MODELS = $ModelsPath
+  Test-Path 'Z:\ollama\manifests'
 }
+function Write-NodeEnv($ModelsPath, $NasOk) {
 @"
 FLEET_SITE_URL=$Site
 FLEET_NODE_DIR=$Work\node
 OLLAMA_MODELS=$ModelsPath
 FLEET_ALLOW_FROM=$vmHost
 "@ | Set-Content "$Work\node\node.env"
-if ($NasOk) { Add-Content "$Work\node\node.env" "FLEET_NAS_MODELS=$ModelsPath" }
+  if ($NasOk) { Add-Content "$Work\node\node.env" "FLEET_NAS_MODELS=$ModelsPath" }
+}
+$ModelsPath = "$Work\models"; $NasOk = $false
+try {
+  $feat = Get-WindowsOptionalFeature -Online -FeatureName ServicesForNFS-ClientOnly -ErrorAction SilentlyContinue
+  if ($feat -and $feat.State -ne 'Enabled') { dism.exe /online /enable-feature /featurename:ServicesForNFS-ClientOnly /all /norestart 2>$null | Out-Null }
+  try { $fi = Get-WindowsOptionalFeature -Online -FeatureName ClientForNFS-Infrastructure -ErrorAction Stop; if ($fi.State -ne 'Enabled') { dism.exe /online /enable-feature /featurename:ClientForNFS-Infrastructure /norestart 2>$null | Out-Null } } catch {}
+  try { if ((Get-Service NfsClnt -ErrorAction Stop).Status -ne 'Running') { Start-Service NfsClnt -ErrorAction Stop } } catch {}
+  $null = Mount-Nas
+  Log ('nas check manifests=' + (Test-Path 'Z:\ollama\manifests') + ' modelsPath=' + $ModelsPath)
+  if (Test-Path 'Z:\ollama\manifests') { $NasOk = $true; $ModelsPath = 'Z:\ollama'; $ModelsPath = Select-ModelsPath }
+} catch { Log ('nas mount check failed: ' + $_.Exception.GetType().Name) }
+if ($NasOk) {
+  Log 'nas models active (Z: NFS)'
+  if (Test-Path "$Work\models") { Remove-Item -LiteralPath "$Work\models" -Recurse -Force -ErrorAction SilentlyContinue }
+  $env:OLLAMA_MODELS = $ModelsPath
+}
+Write-NodeEnv $ModelsPath $NasOk
 if ($elevated) {
   Remove-NetFirewallRule -Name 'OpenJevNode' -ErrorAction SilentlyContinue
   New-NetFirewallRule -Name 'OpenJevNode' -DisplayName 'OpenJev node (site VM only)' -Direction Inbound -Protocol TCP -LocalPort 11434 -RemoteAddress $vmHost -Action Allow -Profile Any | Out-Null
@@ -153,9 +188,48 @@ function Start-Agent {
   $p
 }
 $ol = Start-Ollama; $ag = Start-Agent
+# NAS not up at start: retried every 60 s; on recovery (no request on :11434) switch to the NAS profile store,
+# check Ollama lists models within ~30 s, else go back to the previous node.env and local models. Every 20 cycles
+# a NAS that disappeared is marked lost (and retried the same way).
+$cycle = 0; $nasRetryAt = (Get-Date).AddSeconds(60)
 # ---- supervisor ----
 while ($true) {
   Start-Sleep 15
+  $cycle++
+  if ($NasOk -and ($cycle % 20 -eq 0) -and -not (Test-Path 'Z:\ollama\manifests')) { $NasOk = $false; $nasRetryAt = Get-Date; Log 'nas lost: Z:\ollama\manifests missing' }
+  if ((-not $NasOk) -and ((Get-Date) -ge $nasRetryAt)) {
+    $nasRetryAt = (Get-Date).AddSeconds(60)
+    if (Mount-Nas) {
+      $busy = $false
+      try { $busy = @(Get-NetTCPConnection -LocalPort 11434 -State Established -ErrorAction SilentlyContinue).Count -gt 0 } catch { }
+      if ($busy) { Log 'nas back, switch waits: a request is in flight' } else {
+        $envFile = "$Work\node\node.env"; $envBak = Get-Content -LiteralPath $envFile -Raw -ErrorAction SilentlyContinue
+        $oldPath = $ModelsPath; $localBak = "$Work\models.nas-switch"
+        Stop-Process -Id $ag.Id -Force -ErrorAction SilentlyContinue; Stop-Process -Id $ol.Id -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+        Remove-Item -LiteralPath $localBak -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath "$Work\models") { try { Rename-Item -LiteralPath "$Work\models" -NewName 'models.nas-switch' -ErrorAction Stop } catch { } }
+        $ModelsPath = Select-ModelsPath
+        Write-NodeEnv $ModelsPath $true
+        $ol = Start-Ollama
+        $tagsOk = $false
+        for ($i = 0; $i -lt 15; $i++) { Start-Sleep -Seconds 2; try { $null = Invoke-RestMethod -Uri 'http://127.0.0.1:11435/api/tags' -TimeoutSec 5; $tagsOk = $true; break } catch { } }
+        if ($tagsOk) {
+          $NasOk = $true
+          Remove-Item -LiteralPath $localBak -Recurse -Force -ErrorAction SilentlyContinue
+          Log ('nas recovered: models ' + $ModelsPath)
+        } else {
+          Stop-Process -Id $ol.Id -Force -ErrorAction SilentlyContinue
+          if ($envBak) { Set-Content -LiteralPath $envFile -Value $envBak -NoNewline }
+          if ((Test-Path -LiteralPath $localBak) -and -not (Test-Path -LiteralPath "$Work\models")) { Rename-Item -LiteralPath $localBak -NewName 'models' -ErrorAction SilentlyContinue }
+          $ModelsPath = $oldPath
+          $ol = Start-Ollama
+          Log 'nas switch failed: Ollama did not list models, previous node.env and local models restored'
+        }
+        $ag = Start-Agent
+      }
+    }
+  }
   if ($ag.HasExited) {
     if ($ag.ExitCode -eq 90) {   # removed from the panel
       Stop-Process -Id $ol.Id -Force -ErrorAction SilentlyContinue

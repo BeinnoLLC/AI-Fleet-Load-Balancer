@@ -223,7 +223,8 @@ class Agent:
     def build_fields(self, alive: bool = True) -> dict:
         """agent_hash / ollama_version / asset_sha for the panel; never breaks the status sync."""
         out = {}
-        for key, fn_ in (("agent_hash", self.agent_hash), ("ollama_version", lambda: self.ollama_version(alive)), ("asset_sha", self.local_asset_sha)):
+        for key, fn_ in (("agent_hash", self.agent_hash), ("ollama_version", lambda: self.ollama_version(alive)), ("asset_sha", self.local_asset_sha),
+                         ("models_path", self.models_path)):
             try:
                 out[key] = fn_()
             except Exception:
@@ -258,6 +259,11 @@ class Agent:
                 pass
         self._ollama_ver = (ver, now + 60)
         return ver
+
+    def models_path(self):
+        """The OLLAMA_MODELS this PC's Ollama runs with (node.env: FLEET_NAS_MODELS when on the NAS profile store)."""
+        cfg = getattr(self, "cfg", None) or {}
+        return str(cfg.get("FLEET_NAS_MODELS") or cfg.get("OLLAMA_MODELS") or "")[:160] or None
 
     def work_root(self) -> str:
         """C:\\ProgramData\\OpenJevFleet: the parent of the node folder (FLEET_WORK_ROOT overrides)."""
