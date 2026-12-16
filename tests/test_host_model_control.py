@@ -593,3 +593,83 @@ class Part2Routes(RoutesBase):
                 r = c.post("/gpu/settings/host_models", json={"machine": "raider", "warm": ["gemma3:12b"]})
                 self.assertEqual(self.raw()["machines"]["raider"]["warm"], ["gemma3:12b"])
         self.assertEqual(json.load(open(p))[0]["token"], "hft-SECRET")
+
+
+class StateCopies(unittest.TestCase):
+    """Dashboard writes go to the state dir, never into the git checkout; readers prefer the state copy."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        env = {k: v for k, v in os.environ.items() if k not in ("FLEET_HOST_MODELS", "FLEET_MODELS_TXT")}
+        env["FLEET_POLICY_DIR"] = os.path.join(self.d, "state")
+        self.env = mock.patch.dict(os.environ, env, clear=True)
+        self.env.start()
+        hm._default._sig = None
+        self.repo_hm = open(hm.repo_default("host-models.json"), "rb").read()
+        self.repo_mt = open(hm.repo_default("models.txt"), "rb").read()
+
+    def tearDown(self):
+        self.env.stop()
+        hm._default._sig = None
+        shutil.rmtree(self.d, ignore_errors=True)
+        self.assertEqual(open(hm.repo_default("host-models.json"), "rb").read(), self.repo_hm)   # the checkout is never written
+        self.assertEqual(open(hm.repo_default("models.txt"), "rb").read(), self.repo_mt)
+
+    def test_first_write_seeds_state_copy_and_readers_follow(self):
+        self.assertEqual(hm.active_source("host-models.json"), "repo")
+        self.assertEqual(hm.active_path("host-models.json"), hm.repo_default("host-models.json"))
+        hm.set_enabled("raider", "qwen3:4b", False)
+        st = os.path.join(self.d, "state", "host-models.json")
+        self.assertEqual(hm.active_path("host-models.json"), st)
+        d = json.load(open(st))
+        self.assertEqual(d["machines"]["raider"]["disable"], ["qwen3:4b"])
+        self.assertIn("_doc", d)                                         # seeded from the repo default
+        self.assertFalse(hm._default.machine_enabled("raider", "qwen3:4b"))
+        out = subprocess.run([sys.executable, os.path.join(ROOT, "host_models.py"), "path", "host-models.json"],
+                             capture_output=True, text=True, env=dict(os.environ)).stdout.strip()
+        self.assertEqual(out, st)
+        bak = hm.reset_to_default("host-models.json")
+        self.assertTrue(bak and os.path.isfile(bak))
+        self.assertEqual(hm.active_source("host-models.json"), "repo")
+        self.assertIsNone(hm.reset_to_default("host-models.json"))
+
+    def test_models_txt_state_copy_used_by_sync_tools(self):
+        fset.edit_models_txt(add=["qwen3:14b-test"])
+        st = os.path.join(self.d, "state", "models.txt")
+        self.assertTrue(open(st).read().endswith("qwen3:14b-test\n"))
+        self.assertIn("qwen3:14b-test", hm.read_catalogue())
+        self.assertIn("qwen3:14b-test", mh.default_models())
+        self.assertIn(mc.norm("qwen3:14b-test"), mc.read_catalogue())
+        src = open(os.path.join(ROOT, "fleet", "fleet-sync.sh")).read()
+        self.assertIn('MODELS_FILE="$(python3 "$REPO/host_models.py" path models.txt', src)
+        self.assertIn("--exclude 'fleet-state/*'", src)
+
+    def test_default_state_dir_is_the_repo_fleet_state(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("FLEET_POLICY_DIR", None)
+            os.environ.pop("FLEET_STATE_DIR", None)
+            self.assertEqual(hm.state_dir(), os.path.join(ROOT, "fleet-state"))
+            os.environ["FLEET_STATE_DIR"] = "/x/fleet-state"
+            self.assertEqual(hm.state_copy("models.txt"), "/x/fleet-state/models.txt")
+
+    def test_settings_reset_route_and_copy_info(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        app = FastAPI()
+        mc.register(app, {}, UPSTREAM, None, fleet_state_fn=lambda: None)
+        c = TestClient(app, client=("192.168.1.20", 1), headers={"origin": "http://testserver", "x-fleet-csrf": mc.CSRF_TOKEN})
+        c.post("/gpu/settings/host_models", json={"machine": "sonic", "disable": ["*-70b*"]})
+        item = next(x for x in c.get("/gpu/settings").json()["settings"] if x["id"] == "host_models")
+        self.assertEqual(item["copy"]["source"], "state")
+        self.assertEqual(c.post("/gpu/settings/host_models", json={"reset": True}).status_code, 400)
+        r = c.post("/gpu/settings/host_models", json={"reset": True, "confirm": True}).json()
+        self.assertTrue(r["changed"])
+        self.assertEqual(r["copy"]["source"], "repo")
+
+    def test_fleet_hosts_write_keeps_bak(self):
+        p = os.path.join(self.d, "fleet_hosts.json")
+        json.dump([{"name": "sonic", "url": "u", "token": "t", "slots": 1}], open(p, "w"), indent=2)
+        before = open(p).read()
+        fset.set_fleet_host("sonic", {"slots": 2}, path=p)
+        self.assertEqual(open(p + ".bak").read(), before)
+        self.assertEqual(list(json.load(open(p))[0]), ["name", "url", "token", "slots"])

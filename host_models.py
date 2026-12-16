@@ -19,6 +19,13 @@ Pins: machines.<name>.pin = {"model:tag": "sha256:<digest>"} freezes that model 
 (model_hub.py, fleet-sync.sh) never updates or re-pulls it there, and the dashboard refuses Update until it is unpinned.
 Warm: machines.<name>.warm = ["gemma3:12b", ...] is what fleet/warm-models.sh keeps loaded there (it falls back to
 its command-line arguments when the machine has no list).
+Where the files live: the dashboard never writes into the git checkout (it is fast-forwarded on every release). The
+writable copies are <state dir>/host-models.json and <state dir>/models.txt (state dir = FLEET_POLICY_DIR, else
+FLEET_STATE_DIR, else <repo>/fleet-state, which is git-ignored and what the front's FLEET_STATE_DIR points at). Readers
+use the state copy when it exists, else the repo file (fleet/host-models.json, fleet/models.txt) as the default; the
+first write seeds the state copy from the repo file; reset_to_default() moves the state copy aside (.bak-<time>).
+FLEET_HOST_MODELS / FLEET_MODELS_TXT, when set, name one explicit file used for reading and writing.
+`python3 host_models.py path host-models.json|models.txt` prints the active file (for shell scripts).
 Writes (dashboard policy / settings) go through set_enabled / set_pin / set_machine: one lock, temp file + rename, the
 "_doc" and every other key kept; nothing here ever touches a model store.
 Names are compared case-insensitively after the fleet's usual normalisation: a missing tag becomes
@@ -34,7 +41,70 @@ import sys
 import threading
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_PATH = os.path.join(HERE, "fleet", "host-models.json")
+DEFAULT_PATH = os.path.join(HERE, "fleet", "host-models.json")          # repo default (tracked, never written here)
+POLICY_FILES = {"host-models.json": "FLEET_HOST_MODELS", "models.txt": "FLEET_MODELS_TXT"}
+
+
+def state_dir() -> str:
+    return os.environ.get("FLEET_POLICY_DIR") or os.environ.get("FLEET_STATE_DIR") or os.path.join(HERE, "fleet-state")
+
+
+def repo_default(name: str) -> str:
+    return os.path.join(HERE, "fleet", name)
+
+
+def state_copy(name: str) -> str:
+    return os.path.join(state_dir(), name)
+
+
+def active_path(name: str) -> str:
+    """The file readers use: explicit env override, else the state copy if it exists, else the repo default."""
+    env = os.environ.get(POLICY_FILES[name])
+    if env:
+        return env
+    st = state_copy(name)
+    return st if os.path.isfile(st) else repo_default(name)
+
+
+def active_source(name: str) -> str:
+    """'env' | 'state' | 'repo' for the active copy of a policy file."""
+    if os.environ.get(POLICY_FILES[name]):
+        return "env"
+    return "state" if os.path.isfile(state_copy(name)) else "repo"
+
+
+def writable_path(name: str) -> str:
+    """Where a write goes: the env override, else the state copy (seeded from the repo default on first write)."""
+    env = os.environ.get(POLICY_FILES[name])
+    if env:
+        return env
+    st = state_copy(name)
+    if not os.path.isfile(st):
+        os.makedirs(os.path.dirname(st), exist_ok=True)
+        try:
+            with open(repo_default(name), "r", encoding="utf-8") as fh:
+                text = fh.read()
+        except FileNotFoundError:
+            text = "" if name.endswith(".txt") else '{"machines": {}, "hosts": {}}\n'
+        with open(st + ".lock", "a") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            if not os.path.isfile(st):
+                atomic_write_text(st, text)
+    return st
+
+
+def reset_to_default(name: str) -> str | None:
+    """Drop the state copy (moved aside to <file>.bak-<time>, never deleted) so the repo default is active again.
+    -> the backup path, or None when there was no state copy (or an env override is in force)."""
+    if os.environ.get(POLICY_FILES[name]):
+        raise ValueError(f"{POLICY_FILES[name]} is set: an explicit file is in use, nothing to reset")
+    st = state_copy(name)
+    if not os.path.isfile(st):
+        return None
+    import time as _t
+    bak = f"{st}.bak-{_t.strftime('%Y%m%d-%H%M%S')}"
+    os.replace(st, bak)
+    return bak
 _CTX_SUFFIX = re.compile(r"-ctx\d+k$")
 _GLOB = re.compile(r"[*?\[]")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -71,7 +141,7 @@ class HostModels:
         self._lock = threading.Lock()
 
     def _path(self) -> str:
-        return self.path or os.environ.get("FLEET_HOST_MODELS") or DEFAULT_PATH
+        return self.path or active_path("host-models.json")
 
     def _warn(self, path, why):
         if self._warned != (path, why):
@@ -190,7 +260,7 @@ class PolicyConflict(Exception):
 
 
 def _write_path(path=None) -> str:
-    return path or os.environ.get("FLEET_HOST_MODELS") or DEFAULT_PATH
+    return path or writable_path("host-models.json")
 
 
 def _read_raw(path) -> dict:
@@ -416,7 +486,7 @@ def enabled_models(machine, catalogue) -> list:
 
 
 def read_catalogue(path=None) -> list:
-    path = path or os.path.join(HERE, "fleet", "models.txt")
+    path = path or active_path("models.txt")
     out = []
     with open(path, "r", encoding="utf-8") as fh:
         for line in fh:
@@ -440,7 +510,12 @@ def main(argv=None) -> int:
     pn.add_argument("machine")
     wm = sub.add_parser("warm")
     wm.add_argument("machine")
+    pa = sub.add_parser("path")
+    pa.add_argument("name", choices=sorted(POLICY_FILES))
     a = ap.parse_args(argv)
+    if a.cmd == "path":
+        print(active_path(a.name))
+        return 0
     if a.cmd == "warm":
         try:
             for m in _default.warm(a.machine):

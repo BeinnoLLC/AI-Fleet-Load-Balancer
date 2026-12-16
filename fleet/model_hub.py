@@ -564,7 +564,13 @@ def hub_node() -> Node:
 
 
 def default_models():
-    return read_models(Path(__file__).resolve().parent / "models.txt")
+    """The active models.txt: the dashboard's state copy when it exists, else fleet/models.txt (host_models.active_path)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import host_models
+        return read_models(host_models.active_path("models.txt"))
+    except ImportError:
+        return read_models(Path(__file__).resolve().parent / "models.txt")
 
 
 def enabled_for(machine, refs):

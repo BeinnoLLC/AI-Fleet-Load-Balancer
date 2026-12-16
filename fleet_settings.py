@@ -3,12 +3,13 @@
 GET  /gpu/settings          every setting: id, label, group, current value, source file, a short description, whether it
                             can be written here, needs_restart, needs_sudo (the command to run when it cannot), warnings.
 POST /gpu/settings/{id}     write one setting (LAN / loopback only, never through Cloudflare: fleet_modelctl.manage_allowed).
-                            Writes are validated, atomic (temp file + rename) and audited (events.db kind "settings" with
+                            Writes are validated, atomic (temp file + rename), never inside the git checkout (policy files go to the state
+                            dir; {"reset": true, "confirm": true} goes back to the repo default) and audited (events.db kind "settings" with
                             who / what / when, plus the hub's audit.log).
 
 Writable here
-  host_models        fleet/host-models.json: per-machine enable / disable lists and pins (one machine per write)
-  models_txt         fleet/models.txt: the canonical model set fleet-sync pulls ({"add": [...]} / {"remove": [...]}; comments kept)
+  host_models        host-models.json (state copy, see host_models.py): per-machine enable / disable lists and pins (one machine per write)
+  models_txt         models.txt (state copy): the canonical model set fleet-sync pulls ({"add": [...]} / {"remove": [...]}; comments kept)
   autopublish_timer  fleet-autopublish.timer interval (the fleet's release / update check): a user-unit drop-in plus
                      `systemctl --user daemon-reload` and a timer restart; no sudo. Only 6 h, 12 h or 24 h: update checks
                      run every 6 h, never more often.
@@ -58,11 +59,20 @@ def _p(env: str, default: str) -> str:
 
 
 def models_txt_path() -> str:
-    return _p("FLEET_MODELS_TXT", os.path.join(REPO_DIR, "fleet", "models.txt"))
+    """The active models.txt (state copy if present, else the repo default)."""
+    return hmod.active_path("models.txt")
 
 
 def host_models_path() -> str:
-    return _p("FLEET_HOST_MODELS", hmod.DEFAULT_PATH)
+    return hmod.active_path("host-models.json")
+
+
+def copy_info(name: str) -> dict:
+    src = hmod.active_source(name)
+    return {"active": hmod.active_path(name), "source": src, "repo_default": hmod.repo_default(name), "state_copy": hmod.state_copy(name),
+            "note": {"state": "dashboard copy in the state dir (not in git); 'reset to repo default' moves it aside",
+                     "repo": "repo default (tracked); the first change creates the state copy",
+                     "env": "explicit file from the environment"}[src]}
 
 
 def systemd_user_dir() -> str:
@@ -108,9 +118,9 @@ def read_models_txt(path=None) -> list:
 
 
 def edit_models_txt(add=None, remove=None, path=None) -> dict:
-    """Append new refs at the end / drop exact lines (case-insensitive, ':latest' normalised); comments and order kept."""
+    """Append new refs at the end / drop exact lines (case-insensitive, ':latest' normalised); comments and order kept.
+    Written to the state copy (seeded from the repo default on first write), never into the git checkout."""
     import fleet_models as fm
-    path = path or models_txt_path()
     add = [str(x).strip() for x in (add or []) if str(x).strip()]
     remove = [str(x).strip() for x in (remove or []) if str(x).strip()]
     if not add and not remove:
@@ -119,6 +129,7 @@ def edit_models_txt(add=None, remove=None, path=None) -> dict:
         fm.parse_ref(x)                      # raises ValueError on a bad name
         if hmod._GLOB.search(x) or ":cloud" in x.lower() or x.lower().endswith("-cloud"):
             raise ValueError(f"{x!r}: a concrete local model ref is needed (no globs, no cloud models)")
+    path = path or hmod.writable_path("models.txt")
     with open(path + ".lock", "a") as lk:
         import fcntl
         fcntl.flock(lk, fcntl.LOCK_EX)
@@ -347,6 +358,8 @@ def set_fleet_host(name, vals, path=None) -> tuple[bool, dict]:
         new = {k: h.get(k) for k in vals}
         changed = old != new
         if changed:
+            import shutil
+            shutil.copy2(path, path + ".bak")        # previous version kept next to it (untracked file, key order preserved)
             hmod.atomic_write_text(path, json.dumps(raw, indent=2, ensure_ascii=False) + "\n")
     restart = sorted(k for k in vals if k in ("mode", "user_yield"))
     return changed, {"old": old, "new": new, "needs_restart": restart}
@@ -473,10 +486,10 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
             return None
 
     def entry(sid, label, group, source, description, value, writable=False, needs_restart=False, needs_sudo=None,
-              warnings=None, schema=None):
+              warnings=None, schema=None, copy=None):
         return {"id": sid, "label": label, "group": group, "source": source, "description": description, "value": value,
                 "writable": writable, "needs_restart": needs_restart, "needs_sudo": needs_sudo, "warnings": warnings or [],
-                "schema": schema}
+                "schema": schema, "copy": copy}
 
     async def fleet_versions():
         rows = []
@@ -519,12 +532,13 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
         out.append(entry("host_models", "Per-machine model policy", "Models", hm,
                          "Which models each home machine may carry and serve (fnmatch globs; disable wins) and pinned digests. "
                          "Routing re-reads it on change; fleet-sync and model_hub honour it on every run. Never deletes from disk.",
-                         hv, writable=True, warnings=[herr] if herr else [],
+                         hv, writable=True, warnings=[herr] if herr else [], copy=copy_info("host-models.json"),
                          schema={"write": {"machine": "name", "enable": ["glob"], "disable": ["glob"], "pin": {"model:tag": "sha256:..."}}}))
         cat = read_models_txt()
         out.append(entry("models_txt", "Canonical model set", "Models", models_txt_path(),
                          "fleet/models.txt: what fleet-sync pulls onto every synced home machine (where host-models.json enables it).",
-                         cat, writable=True, schema={"write": {"add": ["model:tag"], "remove": ["model:tag"]}}))
+                         cat, writable=True, schema={"write": {"add": ["model:tag"], "remove": ["model:tag"]}, "reset": True},
+                         copy=copy_info("models.txt")))
         job = hermes_cron_job()
         w = []
         if job and job.get("seconds") is not None and job["seconds"] < 3600:
@@ -628,9 +642,18 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
         if not isinstance(body, dict):
             return JSONResponse({"ok": False, "error": "JSON body required"}, status_code=400)
         try:
+            if sid in ("host_models", "models_txt") and body.get("reset") is True:
+                name = "host-models.json" if sid == "host_models" else "models.txt"
+                if body.get("confirm") is not True:
+                    return JSONResponse({"ok": False, "error": "reset to repo default needs confirm: true"}, status_code=400)
+                bak = hmod.reset_to_default(name)
+                if bak:
+                    audit(request, sid, f"reset to repo default; previous state copy kept as {bak}")
+                hmod._default._sig = None
+                return {"ok": True, "changed": bool(bak), "backup": bak, "copy": copy_info(name)}
             if sid == "host_models":
                 machine = body.get("machine")
-                changed, detail = hmod.set_machine(machine, body.get("enable"), body.get("disable"), body.get("pin"), path=host_models_path(),
+                changed, detail = hmod.set_machine(machine, body.get("enable"), body.get("disable"), body.get("pin"),
                                                    warm=body.get("warm"))
                 if changed:
                     audit(request, sid, f"machine {machine}: {json.dumps(detail['old'])} -> {json.dumps(detail['new'])}")

@@ -21,7 +21,10 @@ FLEET_HOSTS="${FLEET_HOSTS:-}"
 FLEET_USER="${FLEET_USER:-$USER}"
 SSH_KEY="${FLEET_SSH_KEY:-$HOME/.ssh/id_fleet}"
 UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-0}"
-MODELS_FILE="$HERE/models.txt"
+# The active model list: the dashboard's state copy (<repo>/fleet-state/models.txt, git-ignored) when it exists, else
+# the repo default fleet/models.txt. host_models.py decides, so the front, the hub and this script agree.
+MODELS_FILE="$(python3 "$REPO/host_models.py" path models.txt 2>/dev/null)"
+[ -f "$MODELS_FILE" ] || MODELS_FILE="$HERE/models.txt"
 FAIL_MEMO="${FLEET_PULL_MEMO:-$HOME/.hermes/fleet-sync-failed.tsv}"
 MEMO_TTL="${FLEET_PULL_MEMO_TTL:-21600}"   # 6h: a dead tag must not be retried every cycle
 # Per-model download window. The cron harness kills a script at 3600s, so one pull
@@ -59,7 +62,12 @@ DAEMON_DOWN=""
 is_local() { for ip in $LOCAL_IPS; do [ "$1" = "$ip" ] && return 0; done; return 1; }
 
 # rsync payload: code + units + fleet scripts, never the venv or live config
-RSYNC_EXCL=(--exclude .venv/ --exclude .env --exclude server.log
+# fleet-state/ holds the hub's keys and databases: never copied. Only the dashboard's policy copies inside it travel,
+# so a remote host that reads this tree sees the same host-models.json / models.txt (excluded files are also safe
+# from --delete on the remote side).
+RSYNC_EXCL=(--include fleet-state/ --include fleet-state/host-models.json --include fleet-state/models.txt
+            --exclude 'fleet-state/*'
+            --exclude .venv/ --exclude .env --exclude server.log
             --exclude '*.pyc' --exclude __pycache__/ --exclude fleet/logs/)
 
 sync_host() {

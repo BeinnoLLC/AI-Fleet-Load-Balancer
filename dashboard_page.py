@@ -1873,7 +1873,8 @@ function renderSettings(){
   setHTML($('#setlist'),groups.map(g=>`<h3 style="margin:1rem 0 .4rem">${esc(g)}</h3>`+items.filter(x=>x.group===g).map(it=>`<div class="card" style="margin-bottom:.7rem" data-setting="${esc(it.id)}">
     <div style="display:flex;gap:.5rem;align-items:baseline;flex-wrap:wrap"><strong>${esc(it.label)}</strong>${it.writable&&setCan()?'<span class="pill p-info">editable</span>':'<span class="pill p-dim">read-only</span>'}${it.needs_restart?'<span class="pill p-warn">needs restart</span>':''}</div>
     <div class="muted" style="font-size:.74rem;margin:.2rem 0">${esc(it.description)}</div>
-    <div class="muted" style="font-size:.7rem">Source: <code>${esc(it.source)}</code></div>
+    <div class="muted" style="font-size:.7rem">Source: <code>${esc(it.copy?it.copy.active:it.source)}</code></div>
+    ${it.copy?`<div style="font-size:.72rem;margin:.2rem 0">Active copy: <span class="pill ${it.copy.source==='state'?'p-info':'p-dim'}">${esc(it.copy.source==='state'?'dashboard copy':it.copy.source==='repo'?'repo default':'environment')}</span> <span class="muted">${esc(it.copy.note)}</span>${it.copy.source==='state'?` <button class="chipbtn" data-act="reset" data-id="${esc(it.id)}"${setCan()&&it.writable?'':' disabled'}>Reset to repo default</button>`:''}</div>`:''}
     ${(it.warnings||[]).map(w=>`<div class="pill p-warn" style="margin:.3rem 0;white-space:normal">${esc(w)}</div>`).join('')}
     ${it.needs_sudo?`<div style="font-size:.72rem;margin:.3rem 0">Needs sudo: <code>${esc(it.needs_sudo)}</code></div>`:''}
     <div>${setEditor(it)}</div></div>`).join('')).join(''));
@@ -1887,6 +1888,8 @@ $('#setlist').addEventListener('click',async ev=>{
   if(d.act==='save-machine'){const tr=b.closest('tr'),en=list(tr.querySelector('.set-en').value),di=list(tr.querySelector('.set-dis').value),wa=list(tr.querySelector('.set-warm').value);
     if(!window.confirm(`Save the policy of ${d.machine}?\n\nenable: ${en.join(', ')||'(nothing)'}\ndisable: ${di.join(', ')||'(nothing)'}\n\nRouting re-reads it at once; fleet-sync uses it on its next run. Nothing is deleted from disk.`))return;
     [r,j]=await setPost('host_models',{machine:d.machine,enable:en,disable:di,warm:wa});msg=r.ok?(j.changed?'Saved '+d.machine+'.':'No change.'):''}
+  else if(d.act==='reset'){if(!window.confirm(`Reset ${d.id==='host_models'?'host-models.json':'models.txt'} to the repo default?\n\nThe dashboard copy is moved aside (kept as a .bak file) and the tracked repo file is used again by routing and fleet-sync.`))return;
+    [r,j]=await setPost(d.id,{reset:true,confirm:true});msg=r.ok?(j.changed?'Back on the repo default; previous copy kept as '+j.backup:'Already on the repo default.'):''}
   else if(d.act==='save-host'){const tr=b.closest('tr'),o=JSON.parse(tr.dataset.orig||'{}'),num=x=>{const t=(tr.querySelector(x)||{}).value;return t===''||t==null?null:Number(t)},set={};
     const cur={route:tr.querySelector('.fh-route').checked,slots:num('.fh-slots'),max_model_gb:num('.fh-max'),mode:tr.querySelector('.fh-mode').value};
     for(const k of Object.keys(cur))if(cur[k]!==o[k]&&!(k==='slots'&&cur[k]==null))set[k]=cur[k];   /* only what changed */

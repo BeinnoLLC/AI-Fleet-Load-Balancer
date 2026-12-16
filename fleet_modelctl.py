@@ -428,7 +428,7 @@ REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
 def catalogue_path() -> str:
-    return os.environ.get("FLEET_MODELS_TXT") or os.path.join(REPO_DIR, "fleet", "models.txt")
+    return hmod.active_path("models.txt")
 
 
 def read_catalogue() -> list:
