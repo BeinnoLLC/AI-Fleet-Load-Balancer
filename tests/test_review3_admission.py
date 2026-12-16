@@ -19,7 +19,7 @@ def host(name, url, gpu, mb, cap=2, used=0, models=(GLM, SMALL), **kw):
     return dict(name=name, url=url, online=True, cap=cap, gpu_name=gpu, vram_total_mb=mb, temp=50,
                 gpus=[{"name": gpu, "memory_total_mb": mb, "memory_used_mb": used, "temperature_c": 50}],
                 models=[{"name": m, "size": 1, "digest": "d"} for m in models], model_inventory_status="verified",
-                model_inventory_at=NOW, model_inventory_source="own_ollama", **kw)
+                model_inventory_at=time.time(), model_inventory_source="own_ollama", **kw)
 
 
 def plan(rows, model=GLM, size=19.0, tier="heavy", **kw):
