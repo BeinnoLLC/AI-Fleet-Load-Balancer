@@ -172,7 +172,11 @@ class RoutesTest(unittest.TestCase):
 
         self.hhome = tempfile.TemporaryDirectory()
         open(os.path.join(self.hhome.name, "config.yaml"), "w").write("fallback: glm-4.7-flash:latest\n")
-        self.env = mock.patch.dict(os.environ, {"FLEET_HERMES_HOME": self.hhome.name})
+        import shutil
+        self.hm_file = os.path.join(self.hhome.name, "host-models.json")
+        shutil.copyfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fleet", "host-models.json"), self.hm_file)
+        self.env = mock.patch.dict(os.environ, {"FLEET_HERMES_HOME": self.hhome.name, "FLEET_HOST_MODELS": self.hm_file,
+                                                "FLEET_MODEL_LATEST_FILE": os.path.join(self.hhome.name, "latest.json")})
         self.env.start()
         self.fleet = FakeFleet()
         app = FastAPI()
@@ -187,7 +191,7 @@ class RoutesTest(unittest.TestCase):
 
     def client(self, host="192.168.1.20"):
         from fastapi.testclient import TestClient
-        return TestClient(self.app, client=(host, 50000))
+        return TestClient(self.app, client=(host, 50000), headers={"origin": "http://testserver", "x-fleet-csrf": mc.CSRF_TOKEN})
 
     def wait_job(self, c, jid):
         for _ in range(100):

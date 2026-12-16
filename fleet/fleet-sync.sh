@@ -2,7 +2,7 @@
 # fleet-sync.sh — converge the Ollama twins to one standard, from any one host.
 #   * OpenJev-on-Ollama deployed identically (repo, venv, systemd user unit, linger)
 #   * canonical model set pulled on every host
-#   * Ollama binary upgraded to the latest release (when JEV_UPDATE_OLLAMA=1)
+#   * Ollama binary upgraded to the latest release only when JEV_UPDATE_OLLAMA=1 (default 0: no silent upgrades)
 # Safe to run repeatedly; every step is idempotent. This is what the cron job calls.
 #
 #   bash fleet-sync.sh            # sync the fleet
@@ -13,12 +13,18 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 REPO="$(cd "$HERE/.." && pwd)"
 # shellcheck disable=SC1091
 [ -f "$HERE/fleet.env" ] && . "$HERE/fleet.env"
+# model_hub.py and host_models.py read these from the environment: fleet.env only sets them, so export them, or the
+# per-machine policy (host-models.json: disabled models, pins) silently falls back to "everything enabled" there.
+export FLEET_MODEL_HUB FLEET_MODEL_STORES FLEET_HOST_MACHINES FLEET_HOST_VRAM_GB 2>/dev/null || true
 
 FLEET_HOSTS="${FLEET_HOSTS:-}"
 FLEET_USER="${FLEET_USER:-$USER}"
 SSH_KEY="${FLEET_SSH_KEY:-$HOME/.ssh/id_fleet}"
-UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-1}"
-MODELS_FILE="$HERE/models.txt"
+UPDATE_OLLAMA="${JEV_UPDATE_OLLAMA:-0}"
+# The active model list: the dashboard's state copy (<repo>/fleet-state/models.txt, git-ignored) when it exists, else
+# the repo default fleet/models.txt. host_models.py decides, so the front, the hub and this script agree.
+MODELS_FILE="$(python3 "$REPO/host_models.py" path models.txt 2>/dev/null)"
+[ -f "$MODELS_FILE" ] || MODELS_FILE="$HERE/models.txt"
 FAIL_MEMO="${FLEET_PULL_MEMO:-$HOME/.hermes/fleet-sync-failed.tsv}"
 MEMO_TTL="${FLEET_PULL_MEMO_TTL:-21600}"   # 6h: a dead tag must not be retried every cycle
 # Per-model download window. The cron harness kills a script at 3600s, so one pull
@@ -56,7 +62,12 @@ DAEMON_DOWN=""
 is_local() { for ip in $LOCAL_IPS; do [ "$1" = "$ip" ] && return 0; done; return 1; }
 
 # rsync payload: code + units + fleet scripts, never the venv or live config
-RSYNC_EXCL=(--exclude .venv/ --exclude .env --exclude server.log
+# fleet-state/ holds the hub's keys and databases: never copied. Only the dashboard's policy copies inside it travel,
+# so a remote host that reads this tree sees the same host-models.json / models.txt (excluded files are also safe
+# from --delete on the remote side).
+RSYNC_EXCL=(--include fleet-state/ --include fleet-state/host-models.json --include fleet-state/models.txt
+            --exclude 'fleet-state/*'
+            --exclude .venv/ --exclude .env --exclude server.log
             --exclude '*.pyc' --exclude __pycache__/ --exclude fleet/logs/)
 
 sync_host() {
@@ -188,6 +199,22 @@ converge_models() {
     DAEMON_DOWN="$DAEMON_DOWN $h"
     return 0
   fi
+  # Store health: a read-only model store gets no pulls this run; a >95% full one is flagged (nothing deleted).
+  local store; store="$(printf '%s' "${FLEET_MODEL_STORES:-}" | tr ';' '\n' | awk -F= -v h="$h" '$1==h {sub(/^[^=]*=/, ""); print; exit}')"
+  if [ -n "$store" ]; then
+    local sh_out pct
+    sh_out="$(_sh "df -P '$store' 2>/dev/null | awk 'NR==2 {print \$5}'; test -w '$store/blobs' && echo rw || echo ro" 2>/dev/null)"
+    pct="$(printf '%s\n' "$sh_out" | head -1 | tr -dc '0-9')"
+    if printf '%s\n' "$sh_out" | grep -qx ro; then
+      log "[$h] WARN: model store $store is read-only — skipping model pulls for this host"
+      return 0
+    fi
+    if [ -n "$pct" ] && [ "$pct" -gt 95 ]; then
+      log "[$h] WARN: model store $store is ${pct}% full — pulls may fail; free space or disable models for this machine"
+    elif [ -n "$pct" ]; then
+      log "[$h] model store $store: ${pct}% used, writable"
+    fi
+  fi
   # Only the models host-models.json enables for THIS machine are synced. Disabling never deletes anything on disk.
   # If the helper is missing or fails, fall back to the whole catalogue (today's behaviour).
   local want_file; want_file="$(mktemp)"
@@ -195,6 +222,10 @@ converge_models() {
     cp "$MODELS_FILE" "$want_file"
   fi
   log "[$h] host-models.json: $(grep -c . "$want_file") of $(grep -cv '^[[:space:]]*\(#\|$\)' "$MODELS_FILE") catalogue model(s) enabled for this machine"
+  # Pinned models (host-models.json machines.<m>.pin) are frozen on this machine: a missing pinned model is not pulled,
+  # because an internet pull fetches the newest digest, not the pinned one. Installed models are never re-pulled here.
+  local pinned_file; pinned_file="$(mktemp)"
+  python3 "$REPO/host_models.py" pinned "$h" 2>/dev/null | cut -f1 > "$pinned_file" || true
   while IFS= read -r line; do
     line="${line%%#*}"; line="$(printf '%s' "$line" | tr -d '[:space:]')"
     [ -z "$line" ] && continue
@@ -204,6 +235,10 @@ converge_models() {
     fi
     if _memo_skip "$h" "$line"; then
       skipped=$((skipped + 1))
+      continue
+    fi
+    if grep -qixF "$line" "$pinned_file" || { [ "${line##*:}" = "$line" ] && grep -qixF "$line:latest" "$pinned_file"; }; then
+      log "[$h] skipping $line: pinned on this machine (a pull would fetch the newest digest, not the pinned one)"
       continue
     fi
     if [ -n "${FLEET_MODEL_HUB:-}" ] && ! python3 "$HERE/model_hub.py" fits "$h" "$line" 2>/dev/null; then
@@ -251,13 +286,16 @@ converge_models() {
     printf '%s\n' "$now_have" | grep -qxF "$line" || missing_n=$((missing_n + 1))
   done < "$want_file"
   log "[$h] still missing after this run: $missing_n model(s)"
-  rm -f "$want_file"
+  rm -f "$want_file" "$pinned_file"
   return 0
 }
 
 update_ollama() {
   local h="$1" rem
-  [ "$UPDATE_OLLAMA" = "1" ] || return 0
+  if [ "$UPDATE_OLLAMA" != "1" ]; then
+    log "[$h] ollama-update skipped: JEV_UPDATE_OLLAMA=$UPDATE_OLLAMA (upgrades are done from the dashboard Settings tab when the host is idle)"
+    return 0
+  fi
   # The binary download is ~1.4 GB: never start it when the run budget is spent,
   # or the harness kills the script and reports a failure.
   rem=$(( RUN_BUDGET - ( $(date +%s) - RUN_START ) ))

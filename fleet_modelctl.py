@@ -21,6 +21,34 @@ POST /gpu/models/pc-profile   {"pc", "mode": "own"}: profile_model pc_own (seede
                               flight) so it picks the folder again.
 GET  /gpu/models/jobs/{id}    progress of one job; GET /gpu/models/jobs lists recent ones.
 
+Home machines (raider, sonic, vulcan) - the dashboard is the source of truth for what each one carries:
+  * every home cell also says its policy from fleet/host-models.json (host_models.policy): enabled, disabled-exact
+    (an exact "disable" entry, which is what the dashboard writes), disabled-rule (a glob), not-enabled; plus
+    sync_pull (in fleet/models.txt, enabled, missing, synced machine: the next fleet-sync pulls it), routing_blocked
+    (installed but disabled), the installed digest, the pin and update_available (vs the last registry check).
+  * Remove on a home host writes the exact ref into that machine's "disable" list after the delete (also when the
+    model was already absent), so the next sync does not pull it back. Install drops an exact "disable" entry (and adds
+    the exact ref to "enable" when no enable entry matches). A glob that disables the model is never edited for you:
+    Install answers 409 naming the glob; change it on the Settings tab.
+  * vulcan-g0 and vulcan-g1 are one machine with one model store: their cells show the same state, and install /
+    remove / update act once on the machine (through whichever of the two fronts is online) with one policy entry.
+POST /gpu/models/policy       {"host", "model", "enabled": bool, "confirm": true (disable)} policy only: no download, no delete.
+POST /gpu/models/pin          {"host", "model", "pin": bool} pin = freeze the installed digest on that machine (sync and
+                              Update leave it alone); pin: false unpins.
+POST /gpu/models/update       {"host", "model"} or {"model", "all": true}: re-pull the same tag on that machine / every
+                              home machine that has it (pinned machines are skipped and listed).
+POST /gpu/models/check-updates  fetch the registry digest of every model installed on a home host (on demand only, never
+                              on a timer; cached in FLEET_MODEL_LATEST_FILE, default ~/.cache/openjev/model-latest.json).
+Every policy change is audited: an events.db row (kind "policy": who = client address, what, when) and, on the hub,
+a line in the fleet audit.log.
+
+Write guard (write_allowed, used by every POST here and by fleet_settings): on top of the LAN rule below, a write needs
+Content-Type: application/json, an Origin (or Referer) whose host:port equals the request's Host header, and the page's
+CSRF token in X-Fleet-CSRF (CSRF_TOKEN: random per front process, written into the dashboard HTML; a restart means
+"reload the page"). Only a loopback client that sends neither Origin nor Referer (a CLI on this machine) skips the
+Origin and token checks. The /fleet/tunnel WebSocket carries hub->site requests only: a site never sends HTTP into
+this app through it, so nothing on the VM can arrive here as a loopback client.
+
 Security: the POST routes answer only direct LAN / loopback clients (FLEET_MODELS_LAN, default 192.168.1.0/24) and
 refuse any request that came through Cloudflare (a cf-* header such as CF-Connecting-IP / Cf-Ray, or a public Host
 name from FLEET_PUBLIC_HOSTS), so ollama.beinno.com / llm.beinno.com stay view-only. The matrix says can_manage.
@@ -41,6 +69,7 @@ import secrets
 import time
 
 import fleet_models as fm
+import host_models as hmod
 import fleet_site_pcprofile as fpp
 import fleet_site_profiles as fsp
 import fleet_vramfit as vf
@@ -113,6 +142,42 @@ def manage_allowed(client_host: str, headers, public_hosts: str | None = None, l
         except ValueError:
             continue
     return False, "model changes are allowed from the home LAN only"
+
+
+CSRF_TOKEN = os.environ.get("FLEET_CSRF_TOKEN") or secrets.token_urlsafe(24)
+CSRF_HEADER = "x-fleet-csrf"
+
+
+def write_allowed(client_host: str, headers, public_hosts: str | None = None, lan: str | None = None,
+                  token: str | None = None) -> tuple[bool, str]:
+    """(allowed, reason) for a state-changing request: manage_allowed + JSON content type + same-origin + CSRF token."""
+    ok, why = manage_allowed(client_host, headers, public_hosts, lan)
+    if not ok:
+        return ok, why
+    get = (lambda k: headers.get(k)) if hasattr(headers, "get") else (lambda k: None)
+    ct = str(get("content-type") or "").split(";", 1)[0].strip().lower()
+    if ct != "application/json":
+        return False, "write requests need Content-Type: application/json"
+    origin, referer = get("origin"), get("referer")
+    try:
+        loop = ipaddress.ip_address((client_host or "").split("%")[0]).is_loopback
+    except ValueError:
+        loop = False
+    if not origin and not referer:
+        return (True, "") if loop else (False, "write requests from a browser need an Origin or Referer header")
+    from urllib.parse import urlsplit
+    src = origin if origin else referer
+    try:
+        netloc = urlsplit(str(src)).netloc.lower() if str(src) != "null" else ""
+    except ValueError:
+        netloc = ""
+    host = str(get("host") or "").lower()
+    if not netloc or not host or netloc != host:
+        return False, "cross-origin write refused (Origin/Referer does not match Host)"
+    import hmac
+    if not hmac.compare_digest(str(get(CSRF_HEADER) or ""), token or CSRF_TOKEN):
+        return False, "missing or stale page token: reload the dashboard"
+    return True, ""
 
 
 def hermes_home() -> str:
@@ -188,6 +253,19 @@ def pending_site_list(commands: list) -> bool:
                and c.get("status") in ("queued", "delivered") for c in commands or [])
 
 
+_PC_VRAM_SEEN: dict = {}           # last VRAM (MB) each cafe PC reported in this process: an offline PC keeps its group
+PC_NAME_GROUP = re.compile(r"^medianet(\d+)$", re.I)
+
+
+def name_group(name: str) -> str | None:
+    """Fallback group by the cafe's naming: medianet1-5 -> 1660, medianet6-11 -> 3070."""
+    m = PC_NAME_GROUP.match(str(name or ""))
+    if not m:
+        return None
+    n = int(m.group(1))
+    return "1660" if 1 <= n <= 5 else "3070" if 6 <= n <= 11 else None
+
+
 def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     """Column for one cafe PC (a state-frame node of the site controller), or None for a row that is not an
     enrolled PC (a Gizmo-only entry). Its folder: profiles/pc-<name> when the site inventory has it, else the GPU
@@ -208,9 +286,18 @@ def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     vram = round(float(vg) * 1024) if isinstance(vg, (int, float)) and not isinstance(vg, bool) and vg > 0 else None
     mp = mem.get("models_path") if isinstance(mem.get("models_path"), str) else None
     folder = fpp.folder_of(mp)
-    group = fsp.group_for_vram(vram) or (folder if folder in KNOWN_GROUPS or folder in profs and not fsp.is_pc_profile(folder) else None)
     if exists and (profs.get(own_prof) or {}).get("vram_mb"):
         vram = vram or profs[own_prof]["vram_mb"]
+    group_src = "vram" if vram else None
+    if vram:
+        _PC_VRAM_SEEN[name] = vram
+    elif _PC_VRAM_SEEN.get(name):
+        vram, group_src = _PC_VRAM_SEEN[name], "last seen VRAM"
+    group = fsp.group_for_vram(vram)
+    if not group and (folder in KNOWN_GROUPS or folder in profs and not fsp.is_pc_profile(folder)):
+        group, group_src = folder, "folder"
+    if not group and name_group(name):
+        group, group_src = name_group(name), "last seen (by name)"
     profile = own_prof if own else group
     limit, why = vf.max_model_bytes(vram, pc=True) if vram else (None, "VRAM unknown")
     inflight = mem.get("inflight") if isinstance(mem.get("inflight"), int) else 0
@@ -234,7 +321,7 @@ def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     return {"id": f"pc-{name}", "label": name, "kind": "cafe_pc", "pc": name, "node": node,
             "online": bool(mem.get("online")), "busy": bool(busy_reason) and bool(mem.get("online")), "busy_reason": busy_reason,
             "vram_mb": vram, "limit_bytes": limit, "limit_reason": why, "gpu": mem.get("gpu"),
-            "models_path": mp, "folder": folder or None, "group": group, "own": own, "retiring": retiring, "profile": profile,
+            "models_path": mp, "folder": folder or None, "group": group, "group_source": group_src, "own": own, "retiring": retiring, "profile": profile,
             "follows": None if own is None else ("own" if own else "returning" if retiring else "group"),
             "applies_at_restart": pending, "restart": rs, "site_supports": supported,
             "manageable": bool(valid and supported and own),
@@ -335,6 +422,168 @@ def build_matrix(hosts: list, host_cfg, state_entries: dict, upstream: str, site
             "_cols": cols, "site": {"node": node, "inventory_at": (site_inv or {}).get("at"), "free_gb": (site_inv or {}).get("free_gb")}}
 
 
+# ---------------------------------------------------------------- home machines: policy, versions, catalogue
+HOME_KINDS = ("ollama", "push", "llama_server", "unknown")
+REPO_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def catalogue_path() -> str:
+    return hmod.active_path("models.txt")
+
+
+def read_catalogue() -> list:
+    try:
+        return [norm(x) for x in hmod.read_catalogue(catalogue_path())]
+    except OSError:
+        return []
+
+
+def fleet_env_value(key: str, path: str | None = None) -> str:
+    """A variable's value from fleet/fleet.env: KEY="${KEY:-default}" -> default, KEY="v" -> v (environment wins)."""
+    if os.environ.get(key):
+        return os.environ[key]
+    path = path or os.environ.get("FLEET_ENV_FILE") or os.path.join(REPO_DIR, "fleet", "fleet.env")
+    try:
+        txt = open(path, encoding="utf-8").read()
+    except OSError:
+        return ""
+    m = re.search(r'(?m)^[ \t]*' + re.escape(key) + r'=(["\']?)(.*?)\1[ \t]*(?:#.*)?$', txt)
+    if not m:
+        return ""
+    v = m.group(2)
+    d = re.fullmatch(r"\$\{" + re.escape(key) + r":-(.*)\}", v)
+    return d.group(1) if d else v
+
+
+def synced_machines() -> set:
+    """Machines fleet-sync.sh converges (FLEET_HOSTS mapped through FLEET_HOST_MACHINES)."""
+    mp = {}
+    for item in fleet_env_value("FLEET_HOST_MACHINES").split():
+        k, _, v = item.partition("=")
+        if v:
+            mp[k.strip()] = v.strip().lower()
+    return {mp.get(h, h).lower() for h in fleet_env_value("FLEET_HOSTS").split()}
+
+
+def short_digest(d) -> str | None:
+    d = str(d or "")
+    d = d.split(":", 1)[1] if d.startswith("sha256:") else d
+    return d[:12] if d else None
+
+
+def full_digest(d) -> str | None:
+    d = str(d or "").lower()
+    if not d:
+        return None
+    return d if d.startswith("sha256:") else "sha256:" + d
+
+
+def annotate_home(m: dict, hosts: list, hm=None, catalogue=None, synced=None, latest=None) -> dict:
+    """Add machine grouping, policy, sync and version state to the home columns of a build_matrix result (in place).
+    hm = host_models.HostModels; catalogue = fleet/models.txt refs; synced = machines fleet-sync converges;
+    latest = {model: {"digest", "checked_at", "error"}} from the last registry check."""
+    hm = hm or hmod._default
+    catalogue = read_catalogue() if catalogue is None else [norm(x) for x in catalogue]
+    synced = synced_machines() if synced is None else {x.lower() for x in synced}
+    latest = latest or {}
+    cols = m.get("_cols") or m["columns"]
+    home = [c for c in cols if c.get("kind") in HOME_KINDS]
+    digests = {}
+    for h in hosts or []:
+        d = {}
+        for x in h.get("models") or []:
+            if isinstance(x, dict) and isinstance(x.get("name"), str) and x.get("digest"):
+                d[norm(x["name"])] = full_digest(x["digest"])
+        digests[h.get("name")] = d
+    groups = {}
+    for c in home:
+        c["machine"] = hm.machine_of(c["id"])
+        groups.setdefault(c["machine"], []).append(c["id"])
+    for c in home:
+        peers = [x for x in groups[c["machine"]] if x != c["id"]]
+        c["shared_with"] = peers
+        c["synced"] = c["machine"] in synced
+        if peers:
+            c["note"] = ((c.get("note") or "") + ("; " if c.get("note") else "") +
+                         f"one model store with {', '.join(peers)} (machine {c['machine']}): install / remove / update act once on the machine")
+    rows = {r["model"]: r for r in m["rows"]}
+    for name in catalogue:
+        if name not in rows and not is_cloud(name):
+            r = rows[name] = {"model": name, "size": None, "size_gb": None, "quant": quant_label(name), "unsloth": is_unsloth(name),
+                              "in_main_store": False, "cells": {}}
+            for c in cols:
+                r["cells"][c["id"]] = {"installed": False, "fits": None, "fit_reason": "size unknown"}
+                if c.get("kind") == "cafe_pc":
+                    r["cells"][c["id"]]["live"] = False
+            m["rows"].append(r)
+    cat = set(catalogue)
+    for r in rows.values():
+        r["in_catalogue"] = r["model"] in cat
+        lt = latest.get(r["model"]) or {}
+        r["latest"] = {"digest": short_digest(lt.get("digest")), "checked_at": lt.get("checked_at"), "error": lt.get("error")} if lt else None
+        for mach, ids in groups.items():
+            inst = any((r["cells"].get(i) or {}).get("installed") for i in ids)
+            dg = next((digests.get(i, {}).get(r["model"]) for i in ids if digests.get(i, {}).get(r["model"])), None)
+            try:
+                pol = hm.policy(mach, r["model"])
+            except Exception:  # noqa: BLE001
+                pol = {"enabled": True, "state": "unknown", "rule": None, "pin": None}
+            for i in ids:
+                cell = r["cells"].setdefault(i, {"installed": False, "fits": None, "fit_reason": "size unknown"})
+                col = next(c for c in home if c["id"] == i)
+                cell["installed"] = inst
+                cell["policy"] = pol["state"]
+                cell["enabled"] = bool(pol["enabled"])
+                cell["policy_rule"] = pol.get("rule")
+                cell["pin"] = short_digest(pol.get("pin"))
+                cell["digest"] = short_digest(dg)
+                cell["routing_blocked"] = bool(inst and not pol["enabled"])
+                cell["sync_pull"] = bool(not inst and pol["enabled"] and r["in_catalogue"] and col["synced"]
+                                         and cell.get("fits") is not False and not pol.get("pin"))
+                ld = full_digest(lt.get("digest"))
+                cell["update_available"] = bool(inst and dg and ld and dg != ld)
+                cell["pinned_behind"] = bool(cell["update_available"] and pol.get("pin"))
+    m["rows"] = sorted(rows.values(), key=lambda r: r["model"].lower())
+    m["catalogue_count"] = len(catalogue)
+    return m
+
+
+async def registry_digest(client, model: str) -> tuple[str | None, str | None]:
+    """(digest, error) of the tag's manifest on its registry: Ollama's digest is the sha256 of the manifest bytes."""
+    try:
+        base, repo = fm.registry_base(model)
+        tag = fm.parse_ref(model)[3]
+        r = await client.get(f"{base}/v2/{repo}/manifests/{tag}",
+                             headers={"Accept": "application/vnd.docker.distribution.manifest.v2+json"})
+    except Exception as e:  # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"[:200]
+    if r.status_code != 200:
+        return None, f"HTTP {r.status_code}"
+    import hashlib
+    return "sha256:" + hashlib.sha256(r.content).hexdigest(), None
+
+
+def latest_file() -> str:
+    return os.environ.get("FLEET_MODEL_LATEST_FILE") or os.path.expanduser("~/.cache/openjev/model-latest.json")
+
+
+def load_latest() -> dict:
+    try:
+        d = json.load(open(latest_file(), encoding="utf-8"))
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_latest(d: dict) -> None:
+    p = latest_file()
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        hmod.atomic_write_text(p, json.dumps(d, indent=1, sort_keys=True))
+    except OSError:
+        pass
+
+
 # ---------------------------------------------------------------- jobs
 class Jobs:
     def __init__(self):
@@ -401,6 +650,7 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
 
     jobs = Jobs()
     app.state.model_jobs = jobs
+    latest = load_latest()
     cache = {"ts": 0.0, "m": None}
     last_list = {"ts": 0.0}
     tasks: set = set()
@@ -431,6 +681,43 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
             except Exception:  # noqa: BLE001
                 pass
 
+    def who(req) -> str:
+        ip = req.client.host if req.client else "?"
+        ua = str(req.headers.get("user-agent") or "")[:60]
+        return f"{ip}" + (f" ({ua})" if ua else "")
+
+    def audit(req, action: str, host: str, machine: str, model: str, detail) -> None:
+        """One line per policy change: events.db (kind policy) + the hub's audit.log."""
+        txt = f"{action} {model} on machine {machine} (via {host}): {detail}"
+        if events is not None:
+            try:
+                events.log("policy", path=str(req.url.path), model=model, client=who(req), why=txt[:500])
+            except Exception:  # noqa: BLE001
+                pass
+        f = fst()
+        if f is not None and hasattr(f, "audit"):
+            try:
+                f.audit("model_policy", action=action, model=model, machine=machine, host=host, by=who(req), detail=str(detail)[:300])
+            except Exception:  # noqa: BLE001
+                pass
+
+    def policy_write(req, col, model, enabled: bool):
+        """-> (changed, detail) or raises hmod.PolicyConflict / ValueError."""
+        machine = col.get("machine") or hmod._default.machine_of(col["id"])
+        changed, detail = hmod.set_enabled(machine, model, enabled)
+        if changed:
+            audit(req, "enable" if enabled else "disable", col["id"], machine, model, detail)
+        return changed, detail
+
+    def acting(m, col):
+        """The column that carries out a home-machine action: the requested one, or an online peer on the same machine."""
+        if col.get("online") or not col.get("shared_with"):
+            return col
+        for c in m["_cols"]:
+            if c["id"] in col.get("shared_with") and c.get("online") and c.get("manageable"):
+                return c
+        return col
+
     async def local_details():
         out = {}
         try:
@@ -453,6 +740,12 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         inv = latest_site_inventory(cmds or [])
         m = build_matrix(hosts, (gpu.host_cfg if gpu else (lambda u: {})), (getattr(gpu, "state", None) or {}),
                          upstream, inv, await local_details())
+        try:
+            annotate_home(m, hosts, latest=latest)
+        except Exception as e:  # noqa: BLE001 - the matrix must still render
+            m["policy_error"] = f"{type(e).__name__}: {e}"[:200]
+        m["columns"] = [{k: v for k, v in c.items() if k not in ("base", "hop")} for c in m["_cols"]]
+        m["latest_checked_at"] = latest.get("_checked_at")
         m["site"]["hub"] = cmds is not None
         m["site"]["pending_list"] = pending_site_list(cmds or [])
         cache.update(ts=time.time(), m=m)
@@ -473,7 +766,7 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
                 m["site"]["error"] = str(e)[:200]
 
     def refuse(req):
-        ok, why = manage_allowed(req.client.host if req.client else "", req.headers)
+        ok, why = write_allowed(req.client.host if req.client else "", req.headers)
         return None if ok else JSONResponse({"ok": False, "error": why}, status_code=403)
 
     def view(j):
@@ -596,15 +889,25 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
             return JSONResponse({"ok": True, "already": True, "note": f"{model} is already on {col['id']}"}, status_code=200)
         if cell.get("fits") is False and not force:
             return JSONResponse({"ok": False, "error": f"{model} does not fit {col['id']}: {cell.get('fit_reason')}", "can_force": True}, status_code=409)
+        policy = None
+        if col["kind"] not in ("cafe", "cafe_pc"):
+            try:
+                changed, detail = policy_write(request, col, model, True)
+                policy = {"changed": changed, **detail}
+            except hmod.PolicyConflict as e:
+                return JSONResponse({"ok": False, "error": str(e), "policy_conflict": True, "rule": e.rule}, status_code=409)
+            except (OSError, ValueError) as e:
+                return JSONResponse({"ok": False, "error": f"host-models.json not updated: {e}"[:300]}, status_code=500)
         if col["kind"] in ("cafe", "cafe_pc"):
             j, err = queue_site(col, {"action": "add", "profile": col["profile"], "model": model, "force": force}, 3600,
                                 action="install", model=model)
             if err is not None:
                 return err
         else:
-            j = jobs.new(action="install", target=col["id"], model=model, kind="ollama", status="pulling")
+            act = acting(m, col)
+            j = jobs.new(action="install", target=col.get("machine") or col["id"], model=model, kind="ollama", status="pulling")
 
-            async def run(j=j, base=col["base"], hop=col["hop"]):
+            async def run(j=j, base=act["base"], hop=act["hop"]):
                 async with mk_client() as c:
                     await ollama_pull(c, j, base, model, hop)
                 cache["ts"] = 0.0
@@ -613,7 +916,7 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
             tasks.add(t)
             t.add_done_callback(tasks.discard)
         log(path="/gpu/models/install", model=model, why=f"install queued on {col['id']}" + (" (forced)" if force else ""))
-        return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j)}, status_code=202)
+        return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j), "policy": policy}, status_code=202)
 
     @app.post("/gpu/models/remove")
     async def models_remove(request: Request):
@@ -635,21 +938,214 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         refs = hermes_refs(model)
         if refs and not body.get("override"):
             r = next((x for x in m["rows"] if x["model"] == model), None)
-            elsewhere = [cid for cid, c in ((r or {}).get("cells") or {}).items() if c.get("installed") and cid != col["id"]]
+            same = {col["id"], *(col.get("shared_with") or [])}
+            elsewhere = [cid for cid, c in ((r or {}).get("cells") or {}).items() if c.get("installed") and cid not in same]
             return JSONResponse({"ok": False, "error": f"{model} is referenced by Hermes configs", "hermes_refs": refs[:20], "hermes_ref_count": len(refs),
                                  "still_installed_on": elsewhere, "can_override": True}, status_code=409)
         if col["kind"] in ("cafe", "cafe_pc"):
             j, err = queue_site(col, {"action": "remove", "profile": col["profile"], "model": model}, 900, action="remove", model=model)
             if err is not None:
                 return err
-        else:
-            j = jobs.new(action="remove", target=col["id"], model=model, kind="ollama", status="deleting")
+        policy = None
+        if col["kind"] not in ("cafe", "cafe_pc"):
+            act = acting(m, col)
+            j = jobs.new(action="remove", target=col.get("machine") or col["id"], model=model, kind="ollama", status="deleting")
             async with mk_client() as c:
-                ok, msg = await ollama_delete(c, col["base"], model, col["hop"])
+                ok, msg = await ollama_delete(c, act["base"], model, act["hop"])
+            absent = (not ok) and msg.startswith("HTTP 404")
+            if absent:
+                ok, msg = True, "was not installed"
             jobs.finish(j, ok, msg if ok else "failed", None if ok else msg)
             cache["ts"] = 0.0
+            if ok:                       # deleted or absent: keep it off this machine (sync would pull it back otherwise)
+                try:
+                    changed, detail = policy_write(request, col, model, False)
+                    policy = {"changed": changed, **detail}
+                except (OSError, ValueError) as e:
+                    policy = {"error": f"deleted, but host-models.json not updated: {e}"[:300]}
         log(path="/gpu/models/remove", model=model, why=f"remove on {col['id']}" + (" (Hermes refs overridden)" if refs else ""))
-        return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j)}, status_code=202)
+        return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j), "policy": policy}, status_code=202)
+
+    async def body_of(request):
+        try:
+            body = await request.json()
+        except Exception:  # noqa: BLE001
+            body = None
+        return body if isinstance(body, dict) else None
+
+    async def home_target(body, need_manage=False):
+        """-> (column, row, matrix, error) for {"host", "model"} on a home machine."""
+        host, model = body.get("host"), str(body.get("model") or "").strip()
+        try:
+            fm.parse_ref(model)
+        except ValueError as e:
+            return None, None, None, JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        m = await matrix(fresh=True)
+        col = next((c for c in m["_cols"] if c["id"] == host and c.get("kind") in HOME_KINDS), None)
+        if col is None:
+            return None, None, None, JSONResponse({"ok": False, "error": f"unknown home host {host!r} (cafe groups and PCs have their own sets)"}, status_code=404)
+        if need_manage and not col.get("manageable"):
+            return None, None, None, JSONResponse({"ok": False, "error": f"{host} is read-only: {col.get('note')}"}, status_code=409)
+        model = norm(model)
+        r = next((x for x in m["rows"] if x["model"] == model), None)
+        return col, r, m, None
+
+    @app.post("/gpu/models/policy")
+    async def models_policy(request: Request):
+        """Enable / disable a model on a home machine: host-models.json only (no download, no delete)."""
+        bad = refuse(request)
+        if bad is not None:
+            return bad
+        body = await body_of(request)
+        if body is None or not isinstance(body.get("enabled"), bool):
+            return JSONResponse({"ok": False, "error": "JSON body with host, model and enabled (true/false) required"}, status_code=400)
+        if body["enabled"] is False and body.get("confirm") is not True:
+            return JSONResponse({"ok": False, "error": "disabling stops routing and syncing of this model on the machine: it needs confirm: true"}, status_code=400)
+        col, r, m, err = await home_target(body)
+        if err is not None:
+            return err
+        model = norm(str(body["model"]).strip())
+        try:
+            changed, detail = policy_write(request, col, model, body["enabled"])
+        except hmod.PolicyConflict as e:
+            return JSONResponse({"ok": False, "error": str(e), "policy_conflict": True, "rule": e.rule}, status_code=409)
+        except (OSError, ValueError) as e:
+            return JSONResponse({"ok": False, "error": f"host-models.json not updated: {e}"[:300]}, status_code=400)
+        cache["ts"] = 0.0
+        inst = bool(((r or {}).get("cells") or {}).get(col["id"], {}).get("installed"))
+        note = ("enabled: routing may use it" + ("" if inst else "; fleet-sync pulls it if it is in models.txt")) if body["enabled"] \
+            else ("disabled: routing stops using it here" + ("; it stays on disk (Remove deletes it)" if inst else ""))
+        return {"ok": True, "changed": changed, "machine": col.get("machine"), "detail": detail, "note": note}
+
+    @app.post("/gpu/models/pin")
+    async def models_pin(request: Request):
+        bad = refuse(request)
+        if bad is not None:
+            return bad
+        body = await body_of(request)
+        if body is None or not isinstance(body.get("pin"), bool):
+            return JSONResponse({"ok": False, "error": "JSON body with host, model and pin (true/false) required"}, status_code=400)
+        col, r, m, err = await home_target(body)
+        if err is not None:
+            return err
+        model = norm(str(body["model"]).strip())
+        machine = col.get("machine") or col["id"]
+        digest = None
+        if body["pin"]:
+            ids = [col["id"], *(col.get("shared_with") or [])]
+            gpu = state.get("gpu")
+            for h in (gpu.snapshot() if gpu else []):
+                if h.get("name") in ids:
+                    for x in h.get("models") or []:
+                        if isinstance(x, dict) and isinstance(x.get("name"), str) and norm(x["name"]) == model and x.get("digest"):
+                            digest = full_digest(x["digest"])
+            if not digest:
+                return JSONResponse({"ok": False, "error": f"{model} is not installed on {machine}, or its digest is not reported: nothing to pin"}, status_code=409)
+        try:
+            changed, detail = hmod.set_pin(machine, model, digest)
+        except (OSError, ValueError) as e:
+            return JSONResponse({"ok": False, "error": f"host-models.json not updated: {e}"[:300]}, status_code=400)
+        if changed:
+            audit(request, "pin" if digest else "unpin", col["id"], machine, model, detail)
+        cache["ts"] = 0.0
+        return {"ok": True, "changed": changed, "machine": machine, "pin": short_digest(digest)}
+
+    @app.post("/gpu/models/update")
+    async def models_update(request: Request):
+        """Re-pull the same tag: on one home machine, or (all: true) on every home machine that has it. Pinned machines are skipped."""
+        bad = refuse(request)
+        if bad is not None:
+            return bad
+        body = await body_of(request)
+        if body is None:
+            return JSONResponse({"ok": False, "error": "JSON body required"}, status_code=400)
+        if bool(body.get("host")) == bool(body.get("all")):
+            return JSONResponse({"ok": False, "error": "give host, or all: true"}, status_code=400)
+        model = str(body.get("model") or "").strip()
+        try:
+            fm.parse_ref(model)
+        except ValueError as e:
+            return JSONResponse({"ok": False, "error": str(e)}, status_code=400)
+        model = norm(model)
+        m = await matrix(fresh=True)
+        r = next((x for x in m["rows"] if x["model"] == model), None)
+        if r is None:
+            return JSONResponse({"ok": False, "error": f"{model} is not on any machine"}, status_code=404)
+        home = [c for c in m["_cols"] if c.get("kind") in HOME_KINDS]
+        if body.get("host"):
+            cand = [c for c in home if c["id"] == body["host"]]
+            if not cand:
+                return JSONResponse({"ok": False, "error": f"unknown home host {body['host']!r}"}, status_code=404)
+        else:
+            cand = home
+        started, skipped, seen = [], [], set()
+        for col in cand:
+            mach = col.get("machine") or col["id"]
+            if mach in seen:
+                continue
+            cell = r["cells"].get(col["id"]) or {}
+            if not cell.get("installed"):
+                if body.get("host"):
+                    return JSONResponse({"ok": False, "error": f"{model} is not installed on {mach}: use Install"}, status_code=409)
+                continue
+            seen.add(mach)
+            if cell.get("pin"):
+                skipped.append({"machine": mach, "why": f"pinned at {cell['pin']}"})
+                continue
+            if not col.get("manageable"):
+                skipped.append({"machine": mach, "why": f"read-only: {col.get('note')}"})
+                continue
+            if not cell.get("enabled", True):
+                skipped.append({"machine": mach, "why": "disabled on this machine"})
+                continue
+            act = acting(m, col)
+            j = jobs.new(action="update", target=mach, model=model, kind="ollama", status="pulling")
+
+            async def run(j=j, base=act["base"], hop=act["hop"]):
+                async with mk_client() as c:
+                    await ollama_pull(c, j, base, model, hop)
+                cache["ts"] = 0.0
+                log(path="/gpu/models/update", model=model, why=f"update on {j['target']}: {j['state']} {j.get('error') or ''}".strip())
+            t = asyncio.create_task(run())
+            tasks.add(t)
+            t.add_done_callback(tasks.discard)
+            started.append(j["id"])
+        if body.get("host") and not started:
+            return JSONResponse({"ok": False, "error": "not updated: " + "; ".join(f"{x['machine']}: {x['why']}" for x in skipped)}, status_code=409)
+        log(path="/gpu/models/update", model=model, why=f"update queued on {len(started)} machine(s), skipped {len(skipped)}")
+        return JSONResponse({"ok": True, "jobs": started, "skipped": skipped}, status_code=202)
+
+    @app.post("/gpu/models/check-updates")
+    async def models_check_updates(request: Request):
+        """On demand: the registry digest of every model installed on a home machine (never on a timer)."""
+        bad = refuse(request)
+        if bad is not None:
+            return bad
+        m = await matrix(fresh=True)
+        home = {c["id"] for c in m["_cols"] if c.get("kind") in ("ollama", "push")}
+        names = [r["model"] for r in m["rows"] if any((r["cells"].get(i) or {}).get("installed") for i in home)]
+        names = [n for n in names if not is_cloud(n)]
+        j = jobs.new(action="check-updates", target="home machines", model=f"{len(names)} model(s)", kind="registry", status="checking",
+                     total=len(names), completed=0)
+
+        async def run(j=j):
+            sem = asyncio.Semaphore(4)
+            async with mk_client() as c:
+                async def one(n):
+                    async with sem:
+                        d, e = await registry_digest(c, n)
+                    latest[n] = {"digest": d, "error": e, "checked_at": time.time()}
+                    j["completed"] = (j.get("completed") or 0) + 1
+                await asyncio.gather(*(one(n) for n in names))
+            latest["_checked_at"] = time.time()
+            save_latest(latest)
+            cache["ts"] = 0.0
+            errs = sum(1 for n in names if (latest.get(n) or {}).get("error"))
+            jobs.finish(j, True, f"checked {len(names)}, {errs} without an answer")
+        t = asyncio.create_task(run())
+        tasks.add(t)
+        t.add_done_callback(tasks.discard)
+        return JSONResponse({"ok": True, "job": j["id"]}, status_code=202)
 
     @app.post("/gpu/models/pc-profile")
     async def models_pc_profile(request: Request):
@@ -698,4 +1194,10 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         return JSONResponse({"ok": True, "job": j["id"], "job_view": view(j),
                              "note": "applies at the PC's next restart; the site re-runs it when it is idle"}, status_code=202)
 
+    try:  # Settings tab: GET /gpu/settings, POST /gpu/settings/{id} (same LAN guard, matrix and client)
+        import fleet_settings
+        fleet_settings.register(app, state, events, fleet_state_fn=fst, matrix_fn=matrix, refuse=refuse, who=who,
+                                mk_client=mk_client, site_node_fn=site_node)
+    except Exception as e:  # noqa: BLE001
+        print(f"fleet_settings: NOT mounted: {e}", flush=True)
     return jobs

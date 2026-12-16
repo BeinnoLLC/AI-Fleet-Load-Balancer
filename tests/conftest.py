@@ -13,7 +13,8 @@ import tempfile
 
 import pytest
 
-_ENV_KEYS = ("JEV_EVENT_DB", "FLEET_STATE_DIR", "FLEET_STAGING_EVENT_DB", "FLEET_BADGES_DB", "FLEET_ALERT_OUTBOX", "FLEET_ALERT_STATE")
+_ENV_KEYS = ("JEV_EVENT_DB", "FLEET_STATE_DIR", "FLEET_STAGING_EVENT_DB", "FLEET_BADGES_DB", "FLEET_ALERT_OUTBOX", "FLEET_ALERT_STATE",
+             "FLEET_HOST_MODELS", "FLEET_MODEL_LATEST_FILE")
 _saved = {k: os.environ.get(k) for k in _ENV_KEYS}
 _tmp = tempfile.mkdtemp(prefix="ojl-tests-")
 os.environ["JEV_EVENT_DB"] = os.path.join(_tmp, "events.db")
@@ -24,6 +25,11 @@ os.makedirs(os.environ["FLEET_STATE_DIR"], exist_ok=True)
 # fleet_alerts: never Donna's real outbox from a test (a missing outbox directory keeps the notifier off)
 os.environ["FLEET_ALERT_OUTBOX"] = os.path.join(_tmp, "no-outbox", "outbox.md")
 os.environ["FLEET_ALERT_STATE"] = os.path.join(_tmp, "alerts.json")
+# dashboard policy writes (fleet_modelctl / fleet_settings) go to host-models.json: a throw-away copy, never the repo's
+os.environ["FLEET_HOST_MODELS"] = os.path.join(_tmp, "host-models.json")
+shutil.copyfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fleet", "host-models.json"),
+                os.environ["FLEET_HOST_MODELS"])
+os.environ["FLEET_MODEL_LATEST_FILE"] = os.path.join(_tmp, "model-latest.json")
 
 
 def _cleanup():

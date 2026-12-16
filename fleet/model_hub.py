@@ -564,7 +564,13 @@ def hub_node() -> Node:
 
 
 def default_models():
-    return read_models(Path(__file__).resolve().parent / "models.txt")
+    """The active models.txt: the dashboard's state copy when it exists, else fleet/models.txt (host_models.active_path)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import host_models
+        return read_models(host_models.active_path("models.txt"))
+    except ImportError:
+        return read_models(Path(__file__).resolve().parent / "models.txt")
 
 
 def enabled_for(machine, refs):
@@ -577,6 +583,37 @@ def enabled_for(machine, refs):
         return host_models.enabled_models(machine, refs)
     except Exception:  # noqa: BLE001
         return list(refs)
+
+
+def pins_for(machine) -> dict:
+    """{normalised ref: digest} pinned on `machine` in fleet/host-models.json; {} when unknown (fails open)."""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        import host_models
+        return host_models.pins_for(machine)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def apply_pins(machine, plan, pins=None):
+    """A pinned model is never updated on that machine: copy / manifest-only becomes "pinned" unless the source's
+    manifest IS the pinned digest. Plan entries are changed in place and returned. Nothing is deleted."""
+    pins = pins_for(machine) if pins is None else pins
+    if not pins:
+        return plan
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from host_models import norm as hm_norm
+    except Exception:  # noqa: BLE001
+        hm_norm = lambda r: r.lower() if ":" in r.rsplit("/", 1)[-1] else r.lower() + ":latest"   # noqa: E731
+    for p in plan:
+        pin = pins.get(hm_norm(p["ref"]))
+        if not pin or p["state"] not in ("copy", "manifest-only"):
+            continue
+        src = "sha256:" + hashlib.sha256(p["manifest"].encode("utf-8")).hexdigest() if p.get("manifest") else None
+        if src != pin:
+            p["state"], p["reason"] = "pinned", f"pinned at {pin[:19]} on this machine (source is {str(src)[:19]}): not updated"
+    return plan
 
 
 # ----------------------------------------------------------------------------------------------- commands
@@ -596,7 +633,7 @@ def cmd_sync(a, log=print):
     hub, host = hub_node(), host_node(a.host)
     vram = kv_map(os.environ.get("FLEET_HOST_VRAM_GB", "")).get(a.host)
     refs = a.refs or enabled_for(a.host, default_models())     # explicit refs are an operator's choice; the default set honours host-models.json
-    plan = plan_models(hub, host, refs, float(vram) if vram else None)
+    plan = apply_pins(a.host, plan_models(hub, host, refs, float(vram) if vram else None))
     for p in plan:
         log(f"[{a.host}] {p['ref']}: {p['state']}" + (f" ({p['size_gb']:.1f} GB)" if p.get("size_gb") else "") + (f" - {p['reason']}" if p["reason"] else ""))
     res = apply_plan(hub, host, plan, dry=a.dry_run, log=lambda s: log(f"[{a.host}]{s}"))
@@ -735,7 +772,7 @@ def cmd_run(a, log=print):
         host = Node(h["spec"], ssh_opts())
         ip = h["spec"].split("@")[-1].split(":")[0]
         busy = host_busy_models(ip, h["ports"])
-        plan = plan_models(hub, host, refs, float(h["vram_gb"]) if h.get("vram_gb") else None)
+        plan = apply_pins(name, plan_models(hub, host, refs, float(h["vram_gb"]) if h.get("vram_gb") else None))
         for p in plan:
             if p["state"] in ("copy", "manifest-only") and any(p["ref"] == b or p["ref"].split("/")[-1] == b for b in busy):
                 p["state"], p["reason"] = "deferred", "loaded on the host right now: next run"
