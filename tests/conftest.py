@@ -27,8 +27,14 @@ os.environ["FLEET_ALERT_OUTBOX"] = os.path.join(_tmp, "no-outbox", "outbox.md")
 os.environ["FLEET_ALERT_STATE"] = os.path.join(_tmp, "alerts.json")
 # dashboard policy writes (fleet_modelctl / fleet_settings) go to host-models.json: a throw-away copy, never the repo's
 os.environ["FLEET_HOST_MODELS"] = os.path.join(_tmp, "host-models.json")
-shutil.copyfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fleet", "host-models.json"),
-                os.environ["FLEET_HOST_MODELS"])
+# Neutral policy (everything enabled), so tests never depend on the live per-machine choices in fleet/host-models.json;
+# _doc and the host->machine map are copied from the repo file.
+import json as _json
+with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fleet", "host-models.json")) as _f:
+    _repo_hm = _json.load(_f)
+with open(os.environ["FLEET_HOST_MODELS"], "w") as _f:
+    _json.dump({"_doc": _repo_hm.get("_doc", []), "machines": {m: {"enable": ["*"], "disable": []} for m in _repo_hm.get("machines", {})},
+                "hosts": _repo_hm.get("hosts", {})}, _f, indent=2)
 os.environ["FLEET_MODEL_LATEST_FILE"] = os.path.join(_tmp, "model-latest.json")
 
 

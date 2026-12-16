@@ -174,7 +174,7 @@ class RoutesTest(unittest.TestCase):
         open(os.path.join(self.hhome.name, "config.yaml"), "w").write("fallback: glm-4.7-flash:latest\n")
         import shutil
         self.hm_file = os.path.join(self.hhome.name, "host-models.json")
-        shutil.copyfile(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fleet", "host-models.json"), self.hm_file)
+        shutil.copyfile(os.environ["FLEET_HOST_MODELS"], self.hm_file)   # conftest's neutral policy, not the live repo choices
         self.env = mock.patch.dict(os.environ, {"FLEET_HERMES_HOME": self.hhome.name, "FLEET_HOST_MODELS": self.hm_file,
                                                 "FLEET_MODEL_LATEST_FILE": os.path.join(self.hhome.name, "latest.json")})
         self.env.start()

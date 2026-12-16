@@ -622,7 +622,8 @@ class StateCopies(unittest.TestCase):
         st = os.path.join(self.d, "state", "host-models.json")
         self.assertEqual(hm.active_path("host-models.json"), st)
         d = json.load(open(st))
-        self.assertEqual(d["machines"]["raider"]["disable"], ["qwen3:4b"])
+        repo_disable = json.loads(self.repo_hm)["machines"].get("raider", {}).get("disable", [])
+        self.assertEqual(d["machines"]["raider"]["disable"], repo_disable + ["qwen3:4b"])   # repo rules kept, exact entry added
         self.assertIn("_doc", d)                                         # seeded from the repo default
         self.assertFalse(hm._default.machine_enabled("raider", "qwen3:4b"))
         out = subprocess.run([sys.executable, os.path.join(ROOT, "host_models.py"), "path", "host-models.json"],
