@@ -591,6 +591,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         # that lacks the model is still permanent); everything else that blocks a host is TRANSIENT.
         permanent = bool(
             r.get("route") is False or r.get("online") is False
+            or str(why or "").startswith("model disabled on this host")
             or (r.get("backend") == "llama_server" and path and not str(path).startswith("/v1/"))
             or (url in members_of and members_of[url][0] <= 0
                 and not any(getattr(w, "transient", False) for w in members_of[url][2].values()))
