@@ -53,9 +53,12 @@ CHANNELS = {
 }
 HOME_PREFIX = "home-"
 KEEP_RELEASES = 2          # current + previous (2026-12-16: the site VM root fs was 98% full)
-# Refuse to download/unpack a release unless the release fs keeps this much free after it (MB) + 2x the bundle size
-# (zip in staging + unpacked tree). site.env FLEET_UPDATE_MIN_FREE_MB overrides.
-MIN_FREE_MB = 600
+# Refuse to download/unpack a release unless the release fs has this much free (MB) + 3x the bundle size (zip in
+# staging + unpacked tree + slack). Below it the updater first runs cleanup_disk() and checks again.
+# site.env FLEET_UPDATE_MIN_FREE_MB overrides. Bundles are ~165 KB, so the default need is ~150.5 MB.
+MIN_FREE_MB = 150
+BUNDLE_FACTOR = 3
+JOURNAL_MAX = "100M"
 GITHUB_API = "https://api.github.com"
 DEFAULT_GITHUB_REPO = "BeinnoLLC/AI-Fleet-Load-Balancer"
 UPDATE_SOURCES = ("hub", "github")
@@ -294,6 +297,53 @@ def free_mb(path: str) -> float | None:
         return None
 
 
+def _root_free_mb() -> int | None:
+    try:
+        return int(shutil.disk_usage("/").free // (1024 * 1024))
+    except OSError:
+        return None
+
+
+def _vacuum_journal() -> dict:
+    """journalctl --vacuum-size=100M, as root only (the update and site-cmd executors run as root)."""
+    if os.name != "posix" or not hasattr(os, "geteuid") or os.geteuid() != 0 or not shutil.which("journalctl"):
+        return {"rc": None, "skipped": "not root or no journalctl"}
+    import subprocess
+    try:
+        r = subprocess.run(["journalctl", f"--vacuum-size={JOURNAL_MAX}"], capture_output=True, text=True, timeout=120)
+        return {"rc": r.returncode, "out": (r.stdout or "")[-2000:], "err": (r.stderr or "")[-1000:]}
+    except (OSError, subprocess.SubprocessError) as e:
+        return {"rc": -1, "err": str(e)[:300]}
+
+
+def cleanup_disk(vacuum=None) -> dict:
+    """Free space on a site box: releases other than current/previous, staging zips and stray manifest temp files,
+    then the journal vacuum. Shared by the updater (when below the floor) and the disk_cleanup site op."""
+    out = {"root_free_mb_before": _root_free_mb(), "releases_removed": prune(partial_age_s=0)}
+    gone = []
+    stage = os.path.join(fp.DATA_DIR, "staging")
+    try:
+        for f in os.listdir(stage):
+            p = os.path.join(stage, f)
+            if os.path.isfile(p) and (f.endswith(".zip") or f.endswith(".part")):
+                os.remove(p)
+                gone.append("staging/" + f)
+    except OSError:
+        pass
+    try:
+        for f in os.listdir(fp.DATA_DIR):   # GithubReleases._fetch_manifest temp files left by a killed check
+            p = os.path.join(fp.DATA_DIR, f)
+            if f.startswith("manifest-") and f.endswith(".json") and os.path.isfile(p):
+                os.remove(p)
+                gone.append(f)
+    except OSError:
+        pass
+    out["staging_removed"] = gone
+    out["journal_vacuum"] = (vacuum or _vacuum_journal)()
+    out["root_free_mb_after"] = _root_free_mb()
+    return out
+
+
 def disk_guard(cfg: dict, bundle_size: int) -> str | None:
     """None when there is room to download + unpack a bundle of `bundle_size` bytes, else a 'low disk: ...' reason.
     Checks the release fs and the staging fs (they may differ)."""
@@ -301,12 +351,12 @@ def disk_guard(cfg: dict, bundle_size: int) -> str | None:
         floor = float(cfg.get("FLEET_UPDATE_MIN_FREE_MB") or MIN_FREE_MB)
     except (TypeError, ValueError):
         floor = MIN_FREE_MB
-    need = floor + 2 * max(0, int(bundle_size or 0)) / (1024 * 1024)
+    need = floor + BUNDLE_FACTOR * max(0, int(bundle_size or 0)) / (1024 * 1024)
     rel, _, _ = _paths()
     for label, path in (("release", rel), ("staging", os.path.join(fp.DATA_DIR, "staging"))):
         free = free_mb(path)
         if free is not None and free < need:
-            return f"low disk: {label} fs has {free:.0f} MB free, need {need:.0f} MB (floor {floor:.0f} MB + 2x bundle)"
+            return f"low disk: {label} fs has {free:.0f} MB free, need {need:.0f} MB (floor {floor:.0f} MB + {BUNDLE_FACTOR}x bundle)"
     return None
 
 
@@ -474,7 +524,12 @@ def _update(cfg: dict, force: bool = False, version: str | None = None, restart=
     rel, curlink, prevlink = _paths()
     low = disk_guard(cfg, int(m.get("size") or 0))
     if low:
-        prune()                                    # make what room we can for the next check
+        try:
+            cr = cleanup_disk()                    # same cleanup as the disk_cleanup site op, then check again
+            fc.log(f"low disk before update: cleanup removed {len(cr['releases_removed'])} release(s), "
+                   f"{len(cr['staging_removed'])} staging file(s); root free {cr['root_free_mb_before']} -> {cr['root_free_mb_after']} MB")
+        except Exception as e:
+            fc.log(f"low disk cleanup failed: {e}")
         low = disk_guard(cfg, int(m.get("size") or 0))
     if low:
         st = fc.load_state()

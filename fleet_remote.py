@@ -23,7 +23,7 @@ ENV_KEYS = ("FLEET_CACHE_DIR", "FLEET_CACHE_MOUNT", "FLEET_API_TOKEN_READERS", "
             "FLEET_ACCESS_TEAM", "FLEET_ACCESS_AUD", "FLEET_PC_FROM", "FLEET_PC_TO",
             # where signed releases come from (hub | github | github,hub); GitHub is transport only, the pinned key decides
             "FLEET_UPDATE_SOURCE", "FLEET_GITHUB_REPO",
-            "FLEET_UPDATE_MIN_FREE_MB")   # fleet_update's low-disk floor (default 600)
+            "FLEET_UPDATE_MIN_FREE_MB")   # fleet_update's low-disk floor (default 150 MB + 3x bundle)
 SETTING_KEYS = ("require_gizmo", "require_locked", "settle_s", "gizmo_stale_s", "gpu_check", "minutes", "ctx", "legacy_nas_agent", "asset_canary")
 ENV_VALUE = re.compile(r"^[A-Za-z0-9_.:/,@+=-]{0,200}$")
 OPS = ("set_env", "site_settings", "restart", "update_now", "rollback", "postinstall", "diagnostics", "nfs_mount", "rotate_api_token", "gizmo_probe",
@@ -382,44 +382,11 @@ def op_diagnostics(a: dict, ctx: dict) -> dict:
     return out
 
 
-JOURNAL_MAX = "100M"
-
-
-def _free_mb(path: str = "/") -> int | None:
-    try:
-        return int(shutil.disk_usage(path).free // (1024 * 1024))
-    except OSError:
-        return None
-
-
 def op_disk_cleanup(a: dict, ctx: dict) -> dict:
-    """Free space on the site box: releases other than current/previous, staging zips and stray manifest temp files,
-    then `journalctl --vacuum-size=100M`. No arguments: nothing outside these fixed places is touched."""
+    """Free space on the site box (fleet_update.cleanup_disk): releases other than current/previous, staging zips and
+    stray manifest temp files, then `journalctl --vacuum-size=100M`. No arguments: nothing else is touched."""
     import fleet_update as fu
-    out = {"root_free_mb_before": _free_mb("/")}
-    out["releases_removed"] = fu.prune(partial_age_s=0)
-    gone = []
-    stage = os.path.join(fp.DATA_DIR, "staging")
-    try:
-        for f in os.listdir(stage):
-            p = os.path.join(stage, f)
-            if os.path.isfile(p) and (f.endswith(".zip") or f.endswith(".part")):
-                os.remove(p)
-                gone.append("staging/" + f)
-    except OSError:
-        pass
-    try:
-        for f in os.listdir(fp.DATA_DIR):   # GithubReleases._fetch_manifest temp files left by a killed check
-            p = os.path.join(fp.DATA_DIR, f)
-            if f.startswith("manifest-") and f.endswith(".json") and os.path.isfile(p):
-                os.remove(p)
-                gone.append(f)
-    except OSError:
-        pass
-    out["staging_removed"] = gone
-    out["journal_vacuum"] = _run(["journalctl", f"--vacuum-size={JOURNAL_MAX}"], 120)
-    out["root_free_mb_after"] = _free_mb("/")
-    return out
+    return fu.cleanup_disk(vacuum=lambda: _run(["journalctl", f"--vacuum-size={fu.JOURNAL_MAX}"], 120))
 
 
 def unit_name_for_path(p: str) -> str:

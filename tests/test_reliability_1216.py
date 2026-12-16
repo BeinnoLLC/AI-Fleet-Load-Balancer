@@ -70,15 +70,32 @@ class DiskTests(_Dirs):
         self.assertEqual(sorted(os.listdir(os.path.join(fp.APP_ROOT, "releases"))), ["b", "c"])
 
     def test_disk_guard_floor_and_bundle(self):
-        with mock.patch.object(fu, "free_mb", return_value=700.0):
-            self.assertIsNone(fu.disk_guard({}, 10 * 1024 * 1024))                    # 600 + 20 MB needed
-            self.assertIn("low disk", fu.disk_guard({}, 60 * 1024 * 1024))           # 600 + 120 MB needed
-            self.assertIsNone(fu.disk_guard({"FLEET_UPDATE_MIN_FREE_MB": "100"}, 60 * 1024 * 1024))
+        with mock.patch.object(fu, "free_mb", return_value=382.0):                    # the VM on 2026-12-16
+            self.assertIsNone(fu.disk_guard({}, 165 * 1024))                           # 150 + 3x165 KB needed
+            self.assertIsNone(fu.disk_guard({}, 70 * 1024 * 1024))                     # 150 + 210 MB
+            self.assertIn("3x bundle", fu.disk_guard({}, 80 * 1024 * 1024))           # 150 + 240 MB
+            self.assertIn("low disk", fu.disk_guard({"FLEET_UPDATE_MIN_FREE_MB": "600"}, 165 * 1024))
+        with mock.patch.object(fu, "free_mb", return_value=140.0):
+            self.assertIn("low disk", fu.disk_guard({}, 165 * 1024))
+
+    def test_low_disk_runs_cleanup_then_proceeds(self):
+        m = {"channel": "site-controller", "version": "1.0.0-20991231000000", "build": 4102358400, "sha256": "x", "size": 165 * 1024}
+        free = iter([100.0, 400.0, 400.0])                                              # release low; release+staging after cleanup
+        cleaned = []
+        with mock.patch.object(fu, "_find_release", return_value={"manifest": m, "url": "http://nowhere/b.zip", "token": None, "cfg": None, "source": "hub"}), \
+             mock.patch.object(fu, "free_mb", side_effect=lambda p: next(free)), \
+             mock.patch.object(fu, "cleanup_disk", side_effect=lambda: cleaned.append(1) or {"releases_removed": [], "staging_removed": [], "root_free_mb_before": 100, "root_free_mb_after": 400}), \
+             mock.patch.object(fc, "http_download", side_effect=RuntimeError("download reached")), \
+             mock.patch.object(fu, "ensure_site_unit", return_value=False):
+            res = fu.update({"FLEET_ROOT_PUBKEY": "k", "FLEET_UPDATE_SOURCE": "github"}, restart=lambda: None, health=lambda t: True)
+        self.assertEqual(cleaned, [1])
+        self.assertIn("download reached", res["error"])                                 # not refused for disk
 
     def test_update_refuses_on_low_disk_and_reports_last_update(self):
         m = {"channel": "site-controller", "version": "1.0.0-20991231000000", "build": 4102358400, "sha256": "x", "size": 5 * 1024 * 1024}
         with mock.patch.object(fu, "_find_release", return_value={"manifest": m, "url": "http://nowhere/b.zip", "token": None, "cfg": None, "source": "hub"}), \
-             mock.patch.object(fu, "free_mb", return_value=382.0), \
+             mock.patch.object(fu, "free_mb", return_value=120.0), \
+             mock.patch.object(fu, "cleanup_disk", return_value={"releases_removed": [], "staging_removed": [], "root_free_mb_before": 120, "root_free_mb_after": 120}) as cl, \
              mock.patch.object(fc, "http_download", side_effect=AssertionError("must not download")), \
              mock.patch.object(fu, "ensure_site_unit", return_value=False):
             res = fu.update({"FLEET_ROOT_PUBKEY": "k", "FLEET_UPDATE_SOURCE": "github"}, restart=lambda: None, health=lambda t: True)
@@ -87,7 +104,8 @@ class DiskTests(_Dirs):
         lu = fc.load_state()["last_update"]
         self.assertEqual(lu["result"], "skipped")
         self.assertIn("low disk", lu["reason"])
-        self.assertIn("382 MB free", lu["reason"])
+        self.assertIn("120 MB free", lu["reason"])
+        cl.assert_called_once()
 
     def test_disk_cleanup_op_is_argless_and_cleans(self):
         self.assertEqual(fr.validate("disk_cleanup", {}), {})
@@ -107,6 +125,7 @@ class DiskTests(_Dirs):
         self.assertEqual(sorted(out["staging_removed"]), ["manifest-abc.json", "staging/old.zip"])
         self.assertTrue(os.path.exists(os.path.join(fp.DATA_DIR, "state.json")))
         self.assertEqual(calls, [["journalctl", "--vacuum-size=100M"]])
+        self.assertEqual(fu.cleanup_disk(vacuum=lambda: {"rc": 0})["releases_removed"], [])   # idempotent
         self.assertIsInstance(out["root_free_mb_after"], int)
 
     def test_disk_cleanup_signed_end_to_end(self):
