@@ -410,6 +410,16 @@ def _stream_idle_timeout() -> float:
     return max(1.0, fleet_lb.setting("JEV_STREAM_IDLE_TIMEOUT"))
 
 
+def _peer_nocontent_max_s() -> float:
+    """FLEET_PEER_NOCONTENT_MAX_S (default 900, 0 = off): seconds a peer front may answer a hub-forwarded request
+    with nothing but keepalive bytes (cf_keepalive no-ops) before the hub abandons it, frees the slot and
+    counts a failure for that host/model. Keepalives prove the peer front is up, not that its backend works."""
+    try:
+        return max(0.0, float(os.environ.get("FLEET_PEER_NOCONTENT_MAX_S", "900")))
+    except ValueError:
+        return 900.0
+
+
 def _request_max_s() -> float:
     """End-to-end budget of one inference request (queue wait + cold load + generation).
 
@@ -1365,6 +1375,7 @@ def _build_app() -> FastAPI:
         """Stands in for a Plan when the planner itself crashed: no claim about capability."""
         def __init__(self, err):
             self.error, self.report, self.candidates, self.choices = err, {}, [], []
+            self.transient, self.permanent_only = [], False   # no claim either way: never "no GPU can run it"
 
         def why(self):
             return f"fleet planner error ({self.error}); host capability could not be determined"
@@ -1412,6 +1423,52 @@ def _build_app() -> FastAPI:
                         f"no other host can run {model}: {why}"))
         return _short_503(model, ra, {"X-Fleet-Yielded": "1"})
 
+    def _hold_on() -> bool:
+        """FLEET_HOLD_TRANSIENT (default 1): hold a request whose capable hosts are only temporarily blocked."""
+        return os.environ.get("FLEET_HOLD_TRANSIENT", "1").strip() != "0"
+
+    def _held_urls(plan) -> list:
+        """Hosts a request with no candidate right now may wait for: blocked only by a temporary reason
+        (policy order). This host while IT is yielded does not count: its own user's yield is a refusal
+        unless another host is merely blocked."""
+        if not _hold_on() or plan is None or getattr(plan, "candidates", None):
+            return []
+        urls = list(getattr(plan, "transient", None) or [])
+        gpu = state.get("gpu")
+        if urls and gpu is not None and _yield_status().get("yielded"):
+            me = _queue_key(UPSTREAM, gpu.snapshot())
+            urls = [u for u in urls if u != me]
+        return urls
+
+    def _hold_target(urls):
+        gpu = state["gpu"]
+        return UPSTREAM if urls[0] == _queue_key(UPSTREAM, gpu.snapshot()) else urls[0]
+
+    def _hold_retry_after(plan, urls):
+        """Seconds until the earliest temporary blocker may lift (a yield expiring, a busy host's estimated
+        finish), clamped to 1..30; None when none of them is known."""
+        gpu = state.get("gpu")
+        if gpu is None or plan is None:
+            return None
+        now, k = time.time(), fleet_admission.knobs()
+        norm = lambda u: (u or "").rstrip("/")
+        snap = {norm(h.get("url")): h for h in gpu.snapshot()}
+        vals = []
+        for u in urls:
+            h, row = snap.get(norm(u)) or {}, (plan.report.get(u) or {})
+            until = h.get("yield_until")
+            if h.get("yielded") and isinstance(until, (int, float)) and until > now:
+                vals.append(until - now)
+            elif row.get("inflight"):
+                vals.append(max(1.0, gpu.hold_estimate(u, k["default_hold_s"]) - gpu.oldest_booking_age(u)))
+        return max(1, min(30, int(min(vals)) + 1)) if vals else None
+
+    def _log_hold(model, plan, urls, wait_s, who=None):
+        parts = ", ".join(f"{(plan.report.get(u) or {}).get('name', u)}: {(plan.report.get(u) or {}).get('reason')}" for u in urls)
+        events.log("routing", chosen_upstream="held", model=model, client=who, status=None,
+                   scores=fleet_admission.scores(plan),
+                   why=f"held: only temporary blockers ({parts}); waiting up to {wait_s:.0f}s")
+
     def _short_503(model, retry_after, headers=None, absent=False):
         """A one-line 503 for clients that print the body (Zed did, in full); details go to events.db."""
         ra = max(1, int(retry_after))
@@ -1419,6 +1476,15 @@ def _build_app() -> FastAPI:
         msg = (f"No GPU in the fleet can run {name} right now; retry in {ra} s or use another provider" if absent
                else f"All GPUs that can run {name} are busy or reserved; retry in {ra} s")
         return JSONResponse({"error": msg}, status_code=503, headers={"Retry-After": str(ra), **(headers or {})})
+
+    def _refusal_503(model, plan):
+        """The immediate 503 when nothing can start the request: "No GPU in the fleet can run X" only when
+        nothing could ever run it (permanent blockers only); otherwise the busy wording with a Retry-After
+        from the earliest temporary blocker. FLEET_HOLD_TRANSIENT=0 keeps the old absent wording."""
+        if not _hold_on() or getattr(plan, "permanent_only", True) is True:
+            return _short_503(model, 3, absent=True)
+        urls = list(getattr(plan, "transient", None) or [])
+        return _short_503(model, _hold_retry_after(plan, urls) or 3)
 
     def _fleet_wide_on() -> bool:
         return fleet_admission.knobs()["enabled"] and hasattr(state.get("queue"), "acquire_any")
@@ -3379,6 +3445,7 @@ def _build_app() -> FastAPI:
         headers.pop("x-hermes-route", None)
         headers.pop(YIELD_EXEMPT_HEADER, None)   # re-added below only on a hop we forward for a Zed request
         selection_cap = None
+        held = False  # no host can start it now but every capable one is only temporarily blocked
         strict_target = False  # a deliberate single-host choice (num_ctx local pin): never re-picked
         route_reason = 'peer hop'
         target = None
@@ -3411,6 +3478,12 @@ def _build_app() -> FastAPI:
                         target = UPSTREAM if fb == _queue_key(UPSTREAM, state["gpu"].snapshot()) else fb
                         selection_cap = None
                         route_reason = "every capable host busy: queueing fleet-wide"
+                    elif (held_urls := _held_urls(fb_plan)) and _proxy_queue_wait(request) > 0:
+                        # nobody can start it now, but every capable host is only temporarily blocked
+                        # (yielded, busy with another model, ...): hold it in the fleet-wide queue
+                        held = True
+                        target, selection_cap = _hold_target(held_urls), None
+                        route_reason = "only temporary blockers: holding in the fleet-wide queue"
                     elif _self_yield_blocks():
                         return _yield_refusal(model, fb_plan)
                     else:
@@ -3418,7 +3491,7 @@ def _build_app() -> FastAPI:
                         events.log("routing", chosen_upstream="refused", model=model, status=503,
                                    scores=fleet_admission.scores(fb_plan) if fb_plan and not isinstance(fb_plan, _PlanFailed) else None,
                                    why=(f"routing failed: {why}" if isinstance(fb_plan, _PlanFailed) else f"no capable device: {why}"))
-                        return _unknown_model_404(model) or _short_503(model, 3, absent=True)
+                        return _unknown_model_404(model) or _refusal_503(model, fb_plan)
                 if target is None:
                     return JSONResponse({"error": "no capable device available"}, status_code=503,
                                         headers={"Retry-After": "3"})
@@ -3449,7 +3522,7 @@ def _build_app() -> FastAPI:
                 _big = bool(_sz and _cap and _sz > _cap)
             except Exception:
                 _big = False
-            if (os.environ.get("DEVICE_SELECT") != "weakest_capable" and not _big and target != UPSTREAM and not str(target).rstrip("/").endswith(":11434")
+            if (os.environ.get("DEVICE_SELECT") != "weakest_capable" and not _big and target != UPSTREAM and not held and not str(target).rstrip("/").endswith(":11434")
                     and not _self_yield_blocks() and not _self_model_off(model)
                     and path.startswith("/v1/") and isinstance(opts, dict)
                     and isinstance(opts.get("num_ctx"), int) and opts["num_ctx"] > 4096 and not _read_lease()):
@@ -3481,6 +3554,10 @@ def _build_app() -> FastAPI:
             if fb is not None and fb != _queue_key(UPSTREAM, gpu.snapshot()):
                 target, selection_cap = fb, None
                 route_reason = "this host yielded to its user: queueing fleet-wide"
+            elif (held_urls := _held_urls(fb_plan)) and _proxy_queue_wait(request) > 0:
+                held = True
+                target, selection_cap = _hold_target(held_urls), None
+                route_reason = "this host yielded to its user; other hosts only temporarily blocked: holding in the fleet-wide queue"
             else:
                 return _yield_refusal(model, fb_plan)
         if routed and target == UPSTREAM and _self_yield_blocks() and not pinned and not request.headers.get(HOP_HEADER):
@@ -3695,7 +3772,13 @@ def _build_app() -> FastAPI:
                 # A site that answered "all PCs busy" a moment ago is only out for a few seconds: wait for it in
                 # the queue instead of answering "no capable device" when it is the only place with this model.
                 site_back_soon = bool(wait_s > 0 and _site_back_soon(p0) is not None)
-                if p0 is not None and not p0.candidates and not site_back_soon:
+                held_urls = _held_urls(p0) if (p0 is not None and wait_s > 0) else []
+                if held_urls:
+                    # every capable host is only temporarily blocked: wait in the queue (the chooser re-plans on
+                    # every dispatch) for a slot, a lifted yield or an acceptable eviction; never a yielded host
+                    held = True
+                    _log_hold(model, p0, held_urls, wait_s, who)
+                if p0 is not None and not p0.candidates and not site_back_soon and not held_urls:
                     # Nobody can run it at all (not merely busy): answer now instead of
                     # holding the caller for the whole queue window.
                     emit_route('error')
@@ -3703,7 +3786,7 @@ def _build_app() -> FastAPI:
                         return _yield_refusal(model, p0)
                     events.log("routing", chosen_upstream="refused", model=model, client=who, status=503,
                                scores=fleet_admission.scores(p0), why=f"no capable device: {p0.why()}")
-                    return _unknown_model_404(model) or _short_503(model, 3, absent=True)
+                    return _unknown_model_404(model) or _refusal_503(model, p0)
                 acq = asyncio.ensure_future(queue.acquire_any(queue_target, choose, priority=prio, client=who, timeout=wait_s))
             else:
                 acq = asyncio.ensure_future(queue.acquire(queue_target, priority=prio, client=who, timeout=wait_s, capacity=selection_cap))
@@ -3746,6 +3829,9 @@ def _build_app() -> FastAPI:
                 else:
                     emit_route('error')  # PASS K: actual admission rejection
                     ra = queue.retry_after(queue_target, _proxy_busy_retry_after())
+                    if held:
+                        _pn = admit_box.get("plan")
+                        ra = _hold_retry_after(_pn, list(getattr(_pn, "transient", None) or [])) or ra
                     shed_scores = None
                     if fleet_wide and not full:
                         plan_now = admit_box.get("plan")
@@ -3979,13 +4065,21 @@ def _build_app() -> FastAPI:
                 upstream_iter = _single_chunk(resp.content) if buffered else resp.aiter_raw()
                 watch_task = asyncio.ensure_future(_poll_client_disconnect(request))
                 chunk_task = None
+                nocontent_max = _peer_nocontent_max_s() if (routed and gpu is not None and target != UPSTREAM and not buffered) else 0.0
+                nocontent_until = time.monotonic() + nocontent_max
+                content_seen = nocontent_max <= 0
                 try:
                     while True:
                         chunk_task = asyncio.ensure_future(upstream_iter.__anext__())
+                        limit_s, nocontent_hit = _read_limit(first_ts), False
+                        if not content_seen:
+                            left = max(0.01, nocontent_until - time.monotonic())
+                            if left < limit_s:
+                                limit_s, nocontent_hit = left, True
                         try:
                             done, _ = await asyncio.wait(
                                 {chunk_task, watch_task},
-                                timeout=_read_limit(first_ts),
+                                timeout=limit_s,
                                 return_when=asyncio.FIRST_COMPLETED)
                         except BaseException:
                             chunk_task.cancel()
@@ -4003,6 +4097,15 @@ def _build_app() -> FastAPI:
                             # timeout: stop holding an admission slot for it.
                             chunk_task.cancel()
                             phase = "first byte" if first_ts is None else "next chunk (idle stream)"
+                            if nocontent_hit:
+                                # a peer front that only sends keepalive no-ops is up but its backend is stuck:
+                                # free the slot and count the failure instead of holding it for the whole budget
+                                err_why = (f"peer front sent only keepalive bytes, no response content, for "
+                                           f"FLEET_PEER_NOCONTENT_MAX_S={nocontent_max:g}s - abandoning stream, host flagged as wedged")
+                                gpu.note_upstream_fail(queue_target)
+                                if state.get("health") is not None:
+                                    state["health"].record_failure(queue_target, err_why, hard=True)
+                                break
                             if routed:
                                 # Budget spent. Only a host that never sent a byte is flagged wedged:
                                 # a long generation that is still streaming says nothing bad about it.
@@ -4030,6 +4133,8 @@ def _build_app() -> FastAPI:
                             break
                         if first_ts is None:  # first chunk: link+sched latency
                             first_ts = time.monotonic()
+                        if not content_seen and not cf_keepalive.is_heartbeat_only(chunk):
+                            content_seen = True
                         body_bytes += len(chunk)
                         if tail is not None:
                             tail = (tail + chunk)[-2500:]
