@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -617,7 +618,10 @@ class Agent:
         """True when the VM serves a different node bundle / enroll script; then raise update.flag (the enroll
         supervisor re-runs enroll.ps1, which fetches the new bundle) as soon as no request is in flight."""
         try:
-            v = jget(self.site + "/pc/node-version", timeout=10)
+            # ?pc=<site name>: the canary PC is offered a candidate asset build, every other PC the stable one
+            name = getattr(self, "name", None)
+            q = "?pc=" + urllib.parse.quote(str(name), safe="") if name else ""
+            v = jget(self.site + "/pc/node-version" + q, timeout=10)
         except Exception as e:
             self.node_version = {**self.node_version, "error": type(e).__name__, "checked": time.time()}
             return False

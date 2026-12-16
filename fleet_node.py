@@ -239,7 +239,8 @@ class FleetState:
         return [{k: n[k] for k in ("name", "role", "online", "last_seen_s_ago", "version", "status", "last_update", "last_check", "previous", "bad_versions")} | {"load": (n.get("stats") or {}).get("load"),
                 "uptime_s": (n.get("stats") or {}).get("uptime_s"),
                 "disk_free_gb": ((n.get("stats") or {}).get("disk", {}).get("/") or {}).get("free_gb"),
-                "mem_available_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("available"), "mem_total_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("total")} for n in self.nodes() if n["status"] == "approved"]
+                "mem_available_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("available"), "mem_total_mb": ((n.get("stats") or {}).get("mem_mb") or {}).get("total"),
+                "asset_rollout": (n.get("stats") or {}).get("asset_rollout")} for n in self.nodes() if n["status"] == "approved"]
 
     def hosts(self) -> list:
         """Approved nodes that serve inference, as fleet_hosts.json-style push entries (phase 2 routing)."""

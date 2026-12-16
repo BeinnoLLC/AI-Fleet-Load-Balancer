@@ -240,8 +240,11 @@ def mount_tunnel(app, fst, state: dict | None):
                                           yielded={"yielded": d.get("yielded"), "yield_until": d.get("yield_until"), "yield_reason": d.get("yield_reason")})
                     # merge into the node's real heartbeat payload: a state frame must not wipe disk/mem/last_update
                     prev = (fst.live.get(name) or {}).get("payload") or {}
+                    stats = {**(prev.get("stats") or {}), "nodes": d.get("nodes")}
+                    if isinstance(d.get("asset_rollout"), dict):
+                        stats["asset_rollout"] = d["asset_rollout"]     # canary rollout of PC runtime assets (dashboard)
                     fst.heartbeat(name, {**prev, "version": d.get("version") or prev.get("version"),
-                                         "stats": {**(prev.get("stats") or {}), "nodes": d.get("nodes")}, "reachable_nodes": d.get("nodes")})
+                                         "stats": stats, "reachable_nodes": d.get("nodes")})
                 elif t == "pick":
                     # the site picked a PC for this request (sent before the PC answers); never fatal to the tunnel
                     cb = sess.on_pick.get(d.get("id"))

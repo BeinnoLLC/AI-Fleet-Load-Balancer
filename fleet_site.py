@@ -77,6 +77,11 @@ OLLAMA_LATEST_URL = "https://github.com/ollama/ollama/releases/latest/download/o
 PC_ASSETS = ("python-embed.zip", OLLAMA_ASSET)
 ASSET_EXE = {"python-embed.zip": "python.exe", OLLAMA_ASSET: "ollama.exe"}
 ASSET_REFRESH_MIN_S = 21600.0
+# Canary rollout of a new asset build: one PC (setting asset_canary, else the smallest-VRAM approved PC that runs a
+# current agent) gets the candidate; every other PC keeps the stable build until the canary has been healthy this
+# long. Unhealthy that long after taking it = rejected, never offered again.
+CANARY_HOLD_S = 1800.0
+CANARY_STALL_S = 86400.0
 SHA_RE = re.compile(r"[0-9a-f]{64}")
 
 
@@ -286,7 +291,7 @@ class Site:
         with self.lock:
             fp.write_private(self.meta_path, json.dumps(self.meta, indent=1))
 
-    SETTING_DEFAULTS = {"require_gizmo": True, "settle_s": 60, "gpu_check": False, "require_locked": False, "minutes": 15, "ctx": None, "gizmo_stale_s": 15, "legacy_nas_agent": False}
+    SETTING_DEFAULTS = {"require_gizmo": True, "settle_s": 60, "gpu_check": False, "require_locked": False, "minutes": 15, "ctx": None, "gizmo_stale_s": 15, "legacy_nas_agent": False, "asset_canary": ""}
     LEGACY_NAS_AGENT_ASSET = "fleet_nodeagent-nas.py"   # in the assets folder; used only while setting legacy_nas_agent is on
 
     def setting(self, k, d=None):
@@ -679,7 +684,7 @@ class Site:
                         "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
                         "agent_hash": p.get("agent_hash"), "ollama_version": p.get("ollama_version"), "asset_sha": dict(p.get("asset_sha") or {}),
-                        "up_to_date": self.up_to_date(p),
+                        "up_to_date": self.up_to_date(p, n),
                         "warm_assigned": self.warm_for(n), "warm_model": ((p.get("warm") or {}).get("model") if self.online(p) else None),
                         "warm_state": ((p.get("warm") or {}).get("state") if self.online(p) else None),
                         "warm_reason": ((p.get("warm") or {}).get("reason") if self.online(p) else None),
@@ -702,6 +707,14 @@ class Site:
         return out
 
     def state_frame(self) -> dict:
+        rollout = None
+        try:
+            if time.monotonic() - self.__dict__.get("_rollout_tick_at", -1e9) >= 60:
+                self._rollout_tick_at = time.monotonic()
+                self.rollout_tick()
+            rollout = self.rollout_view()
+        except Exception as e:
+            log.warning("asset rollout: %s", e)
         gp, models, slots, nodes, ygl = [], {}, 0, [], 0
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
@@ -733,7 +746,7 @@ class Site:
             if isinstance(row.get("inflight"), int):
                 row["busy"] = row["inflight"] >= 1
         return {"supports_device_targeting": True, "ts": time.time(), "slots_free": free, "slots_busy": busy, "site_queue": False, "gpus": gp, "models": list(models.values()), "slots": max(slots, 0), "yielded": slots == 0, "yield_reason": "no PC is locked and free in Gizmo" if slots == 0 else None,
-                "nodes": nodes, "version": fc.current_release().get("version")}
+                "nodes": nodes, "version": fc.current_release().get("version"), "asset_rollout": rollout}
 
     # ---- router ----
     @staticmethod
@@ -1116,44 +1129,267 @@ class Site:
             conn.close()
 
     # ---- node bundle ----
-    def node_version(self) -> dict:
-        """What a running PC agent compares against (every 6 h): its own files' hash, the enroll script's, and the
-        sha256 of each runtime asset the PCs unpack (python-embed.zip, ollama-windows-amd64.zip; from the .sha256
-        files next to the cached assets, only those that have one)."""
+    def _node_base(self) -> dict:
         here = os.path.dirname(os.path.abspath(__file__))
         node, files = node_files_hash(here, NODE_FILES)
         enroll, _ = node_files_hash(here, ["fleet-pkg/windows/enroll.ps1"])
-        assets = {}
-        for n in PC_ASSETS:
-            sha = _read_sha(os.path.join(self.assets, n + ".sha256"))
-            if sha:
-                assets[n] = sha
-        out = {"node": node, "files": files, "enroll": enroll, "assets": assets}
-        self._nv_cache = (time.monotonic(), out)
-        return out
+        return {"node": node, "files": files, "enroll": enroll}
 
-    def node_version_cached(self, max_age: float = 30.0) -> dict:
-        """node_version() for the views (pc_list runs every couple of seconds): recomputed at most every max_age s."""
+    def node_version(self, pc: str | None = None) -> dict:
+        """What a running PC agent compares against (every 6 h): its own files' hash, the enroll script's, and the
+        sha256 of each runtime asset the PCs unpack (python-embed.zip, ollama-windows-amd64.zip). `pc` is the
+        asking PC's site name: the canary PC is offered a candidate build, every other PC (and no `pc`) the stable one."""
+        base = self._node_base()
+        self._nv_cache = (time.monotonic(), base)
+        self._sha_cache = None
+        return {**base, "assets": self.offered_assets(pc)}
+
+    def node_version_cached(self, pc: str | None = None, max_age: float = 30.0) -> dict:
+        """node_version() for the views (pc_list runs every couple of seconds): file hashes recomputed at most every max_age s."""
         c = getattr(self, "_nv_cache", None)
-        if c and time.monotonic() - c[0] < max_age:
-            return c[1]
+        if not (c and time.monotonic() - c[0] < max_age):
+            try:
+                c = (time.monotonic(), self._node_base())
+                self._nv_cache = c
+            except Exception:
+                if not c:
+                    return {}
         try:
-            return self.node_version()
+            return {**c[1], "assets": self.offered_assets(pc, cached=True)}
         except Exception:
-            return c[1] if c else {}
+            return dict(c[1])
 
-    def up_to_date(self, p: dict):
-        """True when the PC runs the current node bundle AND the current runtime assets; None when unknown
+    def up_to_date(self, p: dict, name: str | None = None):
+        """True when the PC runs the current node bundle AND the runtime assets offered to it; None when unknown
         (offline, or an older agent that does not report its hash)."""
         if not p or not self.online(p) or not p.get("agent_hash"):
             return None
-        nv = self.node_version_cached()
+        nv = self.node_version_cached(name)
         if not nv.get("node"):
             return None
         if p["agent_hash"] != nv["node"]:
             return False
         mine = p.get("asset_sha") or {}
         return all(mine.get(n) == sha for n, sha in (nv.get("assets") or {}).items())
+
+    # ---- asset rollout (canary) ----
+    def _rollout_lock(self):
+        return self.__dict__.setdefault("_rollout_lk", threading.RLock())
+
+    def _rollout_path(self) -> str:
+        return os.path.join(self.assets, ".asset-rollout.json")
+
+    def _rollout_load(self) -> dict:
+        d = self.__dict__.get("_rollout")
+        if d is None:
+            try:
+                d = json.load(open(self._rollout_path()))
+                d = d if isinstance(d, dict) else {}
+            except (OSError, ValueError):
+                d = {}
+            d = {k: v for k, v in d.items() if k in PC_ASSETS and isinstance(v, dict)}
+            self._rollout = d
+        return d
+
+    def _rollout_save(self) -> None:
+        self._save_json(self._rollout_path(), self._rollout_load())
+        self._sha_cache = None
+
+    def _rollout_entry(self, fnm: str) -> dict:
+        """The asset's rollout record; created from the file that is there now (it is the stable build)."""
+        d = self._rollout_load()
+        r = d.get(fnm)
+        if r is None:
+            dest = os.path.join(self.assets, fnm)
+            cur = _read_sha(dest + ".sha256")
+            try:
+                tag = (json.load(open(dest + ".meta.json")) or {}).get("tag")
+            except (OSError, ValueError, AttributeError):
+                tag = None
+            r = {"stable": {"sha": cur, "tag": tag} if cur else None, "candidate": None, "state": "promoted", "since": time.time(), "bad": []}
+            d[fnm] = r
+        return r
+
+    def _current_shas(self, cached: bool = False) -> dict:
+        c = self.__dict__.get("_sha_cache")
+        if cached and c and time.monotonic() - c[0] < 30:
+            return c[1]
+        out = {}
+        for n in PC_ASSETS:
+            sha = _read_sha(os.path.join(self.assets, n + ".sha256"))
+            if sha:
+                out[n] = sha
+        self._sha_cache = (time.monotonic(), out)
+        return out
+
+    def offered_assets(self, pc: str | None = None, cached: bool = False) -> dict:
+        """{asset: sha256} this PC should run: the candidate for the canary while a rollout is on, else the stable
+        build; assets without a rollout record (or a recorded stable sha) report the cached file's sha."""
+        cur = self._current_shas(cached)
+        with self._rollout_lock():
+            d = self._rollout_load()
+            out = {}
+            for n in PC_ASSETS:
+                r = d.get(n) or {}
+                cand, stable = (r.get("candidate") or {}).get("sha"), (r.get("stable") or {}).get("sha")
+                if r.get("state") == "canary" and cand and pc and r.get("canary") and pc_key(pc) == pc_key(r["canary"]):
+                    out[n] = cand
+                elif stable:
+                    out[n] = stable
+                elif n in cur:
+                    out[n] = cur[n]
+            return out
+
+    def asset_file(self, fnm: str, sha: str | None = None):
+        """Path of the cached file for `fnm`: the one with that sha256 (current or .prev), or with no sha the build
+        offered to PCs by default (stable). None when there is no such file."""
+        dest = os.path.join(self.assets, os.path.basename(fnm))
+        if sha is not None:
+            want = str(sha).lower()
+            if not SHA_RE.fullmatch(want):
+                return None
+        else:
+            want = self.offered_assets(None).get(fnm) if fnm in PC_ASSETS else None
+            if not want:
+                return dest if os.path.isfile(dest) else None
+        for path in (dest, dest + ".prev"):
+            if os.path.isfile(path) and _read_sha(path + ".sha256") == want:
+                return path
+        return None if sha is not None else (dest if os.path.isfile(dest) else None)
+
+    def pick_canary(self):
+        """Auto canary: online, approved, with a GPU, running an agent that reports what it runs; smallest VRAM class
+        (whole GB) first, then name."""
+        try:
+            nodes = self.fst._read().get("nodes", {})
+        except Exception:
+            nodes = {}
+        best = None
+        for n, p in list(self.pcs.items()):
+            v = nodes.get(n) or {}
+            vram = float(p.get("vram_gb") or 0)
+            if v.get("role") != "pc" or v.get("status") != "approved" or not self.online(p) or vram <= 0 or not p.get("gpus") or not p.get("agent_hash"):
+                continue
+            k = (round(vram), n)
+            if best is None or k < best:
+                best = k
+        return best[1] if best else None
+
+    def _canary_for(self, r: dict):
+        fixed = self.setting("asset_canary")
+        if isinstance(fixed, str) and fixed.strip():
+            k = pc_key(fixed)
+            return next((n for n in list(self.pcs) if pc_key(n) == k), fixed.strip())
+        if r.get("taken_at") and r.get("canary"):
+            return r["canary"]
+        return self.pick_canary() or r.get("canary")
+
+    def _rollout_installed(self, fnm: str, sha: str, tag, prev_ok: bool) -> None:
+        """A new file was installed. Same sha as stable, no stable build, or no stable file kept: it is stable.
+        Otherwise it becomes the candidate (a pending candidate is replaced; the stable file stays as .prev)."""
+        with self._rollout_lock():
+            r = self._rollout_entry(fnm)
+            st = (r.get("stable") or {}).get("sha")
+            now = time.time()
+            if not st or st == sha or not prev_ok:
+                r.update(stable={"sha": sha, "tag": tag}, candidate=None, state="promoted", since=now)
+            else:
+                r.update(candidate={"sha": sha, "tag": tag, "since": now}, state="canary", since=now, taken_at=None,
+                         healthy_since=None, unhealthy_since=None, canary_seen_at=now)
+                r["canary"] = self._canary_for(r)
+                log.info("asset %s: candidate %s on canary %s (stable %s)", fnm, sha[:12], r["canary"], st[:12])
+            self._rollout_save()
+
+    def is_bad(self, fnm: str, sha=None, tag=None) -> bool:
+        with self._rollout_lock():
+            bad = (self._rollout_load().get(fnm) or {}).get("bad") or []
+        return any(isinstance(b, dict) and ((sha and b.get("sha") == sha) or (not sha and tag and b.get("tag") == tag)) for b in bad)
+
+    def _restore_stable(self, fnm: str, stable: dict) -> None:
+        """Put the stable build (.prev) back as the current file, so nothing serves the rejected candidate."""
+        import shutil
+        dest = os.path.join(self.assets, fnm)
+        prev = dest + ".prev"
+        if not (os.path.isfile(prev) and _read_sha(prev + ".sha256") == stable.get("sha")):
+            return
+        tmp = dest + ".restore.tmp"
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        try:
+            os.link(prev, tmp)
+        except OSError:
+            shutil.copyfile(prev, tmp)
+        with open(dest + ".sha256.tmp", "w") as fh:
+            fh.write(stable["sha"] + "\n")
+        os.replace(tmp, dest)
+        os.replace(dest + ".sha256.tmp", dest + ".sha256")
+        try:
+            meta = json.load(open(dest + ".meta.json"))
+        except (OSError, ValueError):
+            meta = {}
+        self._save_json(dest + ".meta.json", {**(meta if isinstance(meta, dict) else {}), "tag": stable.get("tag"), "sha256": stable["sha"], "restored_at": time.time()})
+
+    def rollout_tick(self, now: float | None = None) -> None:
+        """Advance every canary rollout: promote after CANARY_HOLD_S healthy on the canary, reject after CANARY_HOLD_S
+        unhealthy once it took the candidate; with no canary online nothing is promoted (others stay on stable)."""
+        now = time.time() if now is None else now
+        with self._rollout_lock():
+            d = self._rollout_load()
+            changed = False
+            for fnm, r in d.items():
+                cand = (r.get("candidate") or {}).get("sha")
+                if r.get("state") != "canary" or not cand:
+                    continue
+                name = self._canary_for(r)
+                if name != r.get("canary"):
+                    r["canary"], changed = name, True
+                p = self.pcs.get(name) if name else None
+                online = bool(p) and self.online(p)
+                if online:
+                    r["canary_seen_at"], changed = now, True
+                took = online and (p.get("asset_sha") or {}).get(fnm) == cand
+                if took and not r.get("taken_at"):
+                    r["taken_at"], changed = now, True
+                healthy = took and bool(p.get("ollama_version")) and self.inventory_status(p) == "verified" and len(p.get("models") or []) >= 1
+                unhealthy = took and (p.get("ollama_ok") is not True or p.get("model_inventory_status") == "unavailable"
+                                      or self.inventory_status(p) == "unavailable")
+                if healthy:
+                    hs = r.get("healthy_since") or now
+                    r.update(healthy_since=hs, unhealthy_since=None)
+                    if now - hs >= CANARY_HOLD_S:
+                        log.info("asset %s: candidate %s promoted (canary %s healthy)", fnm, cand[:12], name)
+                        r.update(stable={"sha": cand, "tag": r["candidate"].get("tag")}, candidate=None, state="promoted", since=now, promoted_at=now)
+                elif unhealthy:
+                    us = r.get("unhealthy_since") or now
+                    r.update(unhealthy_since=us, healthy_since=None)
+                    if now - us >= CANARY_HOLD_S:
+                        log.warning("asset %s: candidate %s rejected (canary %s unhealthy)", fnm, cand[:12], name)
+                        r.setdefault("bad", []).append({"sha": cand, "tag": r["candidate"].get("tag"), "at": now})
+                        r.update(candidate=None, state="rejected", since=now)
+                        try:
+                            self._restore_stable(fnm, r.get("stable") or {})
+                        except OSError as e:
+                            log.warning("asset %s: stable restore failed (stable still served by sha): %s", fnm, e)
+                else:
+                    r.update(healthy_since=None, unhealthy_since=None)
+                changed = True
+            if changed:
+                self._rollout_save()
+
+    def rollout_view(self, now: float | None = None) -> dict:
+        """Rollout state per asset for the panel / hub (no secrets): stable + candidate (sha, tag), canary, state."""
+        now = time.time() if now is None else now
+        with self._rollout_lock():
+            d = self._rollout_load()
+            out = {}
+            for fnm, r in d.items():
+                seen = r.get("canary_seen_at") or (r.get("candidate") or {}).get("since")
+                out[fnm] = {"state": r.get("state"), "stable": r.get("stable"), "candidate": r.get("candidate"),
+                            "canary": r.get("canary") if r.get("state") == "canary" else None, "since": r.get("since"),
+                            "taken_at": r.get("taken_at"), "healthy_since": r.get("healthy_since"), "unhealthy_since": r.get("unhealthy_since"),
+                            "no_canary_24h": bool(r.get("state") == "canary" and seen and now - seen >= CANARY_STALL_S),
+                            "bad": [{"sha": b.get("sha"), "tag": b.get("tag")} for b in r.get("bad") or [] if isinstance(b, dict)]}
+            return out
 
     def node_bundle(self) -> bytes:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -1246,7 +1482,13 @@ class Site:
         """dest.part -> dest. The previous file stays as dest.prev (one rollback copy); dest is never missing when
         the share supports hard links. Writes dest.sha256 and dest.meta.json."""
         part = dest + ".part"
-        if keep_prev and os.path.isfile(dest):
+        fnm = os.path.basename(dest)
+        stable = None
+        if fnm in PC_ASSETS:
+            with self._rollout_lock():
+                stable = ((self._rollout_entry(fnm).get("stable") or {}).get("sha"))
+        # a pending candidate is never rotated into .prev: .prev keeps the stable build the other PCs run
+        if keep_prev and os.path.isfile(dest) and (not stable or _read_sha(dest + ".sha256") == stable):
             try:
                 if os.path.exists(dest + ".prev.tmp"):
                     os.remove(dest + ".prev.tmp")
@@ -1263,12 +1505,16 @@ class Site:
         os.replace(part, dest)
         os.replace(dest + ".sha256.tmp", dest + ".sha256")
         self._save_json(dest + ".meta.json", {**meta, "sha256": sha, "fetched_at": time.time()})
+        self._sha_cache = None
+        if fnm in PC_ASSETS:
+            prev_ok = bool(stable) and os.path.isfile(dest + ".prev") and _read_sha(dest + ".prev.sha256") == stable
+            self._rollout_installed(fnm, sha, meta.get("tag"), prev_ok)
 
     def _provision_pinned(self, fnm: str, dest: str, url: str, base: str) -> str:
         """Fixed-URL asset: download when missing; re-download when the file fails its .sha256 (self-heal); a legacy
         file without .sha256 is checked (zip assets) and recorded. Failure keeps whatever is there."""
         import shutil
-        healing = False
+        healing = upgrade = False
         if os.path.isfile(dest):
             rec = _read_sha(dest + ".sha256")
             if rec is None:
@@ -1278,10 +1524,20 @@ class Site:
                     return "ready"
                 healing = True
             elif _sha_file(dest) == rec:
-                return "ready"
+                try:
+                    murl = (json.load(open(dest + ".meta.json")) or {}).get("url")
+                except (OSError, ValueError, AttributeError):
+                    murl = None
+                if murl == url:
+                    return "ready"
+                if not murl:                       # cached before meta files existed: assume it came from this URL
+                    self._save_json(dest + ".meta.json", {"url": url, "sha256": rec, "fetched_at": time.time()})
+                    return "ready"
+                upgrade = True                     # the pinned URL changed in code: new build, rolled out by canary
             else:
                 healing = True
-            log.warning("asset %s fails its check: re-downloading", fnm)
+            if healing:
+                log.warning("asset %s fails its check: re-downloading", fnm)
         if shutil.disk_usage(base).free < 4 * 1024 ** 3:
             return "skipped: <4 GB free on the VM" + (" cache" if self.cache_dir else "")
         self.prov_status[fnm] = "re-downloading (failed check)" if healing else "downloading"
@@ -1289,7 +1545,10 @@ class Site:
         if fnm in ASSET_EXE and not _zip_has(dest + ".part", ASSET_EXE[fnm]):
             os.remove(dest + ".part")
             raise OSError(f"download is not a valid zip with {ASSET_EXE[fnm]}")
-        self._install_asset(dest, sha, {"url": url}, keep_prev=False)
+        if self.is_bad(fnm, sha):
+            os.remove(dest + ".part")
+            return "ready (new build was rejected by the canary)"
+        self._install_asset(dest, sha, {"url": url}, keep_prev=upgrade)
         return "ready"
 
     def _provision_ollama(self, dest: str, base: str) -> str:
@@ -1329,6 +1588,10 @@ class Site:
                 self._save_json(self._refresh_state_path(), st)
                 return "ready"
             rel = {"tag": "", "url": OLLAMA_LATEST_URL, "sha256": None, "size": None}
+        if have and self.is_bad(OLLAMA_ASSET, rel["sha256"], rel["tag"]):
+            ent.pop("error", None)
+            self._save_json(self._refresh_state_path(), st)
+            return f"ready (latest {rel['tag'] or 'build'} was rejected by the canary)"
         if have and cur:
             if rel["sha256"] and rel["sha256"] == cur or not rel["sha256"] and rel["tag"] and meta.get("tag") == rel["tag"]:
                 if meta.get("tag") != rel["tag"] and rel["tag"]:
@@ -1342,6 +1605,9 @@ class Site:
         self.prov_status[OLLAMA_ASSET] = "downloading" + (f" {rel['tag']}" if rel["tag"] else "")
         try:
             sha = self._retry(lambda: self._fetch_part(rel["url"], dest, rel["sha256"]))
+            if have and self.is_bad(OLLAMA_ASSET, sha):
+                os.remove(dest + ".part")
+                return f"ready (latest {rel['tag'] or 'build'} was rejected by the canary)"
             if have and sha == cur:                    # same build (no digest published): just remember the tag
                 os.remove(dest + ".part")
                 self._save_json(dest + ".meta.json", {**meta, "tag": rel["tag"], "sha256": cur})
@@ -1418,6 +1684,10 @@ class Site:
 
     def _provision_locked(self):
         import shutil
+        try:
+            self.rollout_tick()
+        except Exception as e:
+            log.warning("asset rollout: %s", e)
         cs = self.cache_state()
         names = list({**self.ASSETS, **(self.meta.get("assets") or {})}) + list(self.needed_models())
         if not cs["mounted"]:
@@ -1499,11 +1769,19 @@ def make_lan_handler(site: Site):
                     return self._json(404, {"error": "enroll.ps1 not packaged"})
                 return self._send(200, txt.encode(), "text/plain; charset=utf-8")
             if u.path == "/pc/node-version":
-                return self._json(200, site.node_version())
+                pc = urllib.parse.parse_qs(u.query).get("pc", [""])[0][:64] or None
+                return self._json(200, site.node_version(pc))
             if u.path == "/pc/node.zip":
                 return self._send(200, site.node_bundle(), "application/zip")
             if u.path.startswith("/pc/assets/"):
                 fnm = os.path.basename(u.path)
+                if fnm in PC_ASSETS:
+                    # ?sha=<hex>: exactly that build (current or .prev); none: the stable build every PC runs by default
+                    sha = urllib.parse.parse_qs(u.query).get("sha", [None])[0]
+                    fpth = site.asset_file(fnm, sha)
+                    if not fpth:
+                        return self._json(404, {"error": "no cached asset with that sha256" if sha else "asset not cached yet"})
+                    return self._file(fpth)
                 fpth = os.path.join(site.assets, fnm)
                 return self._file(fpth) if os.path.isfile(fpth) else self._json(404, {"error": "asset not cached yet"})
             if u.path.startswith("/site/models/"):

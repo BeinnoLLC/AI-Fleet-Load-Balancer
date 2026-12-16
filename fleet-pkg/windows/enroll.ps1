@@ -31,8 +31,9 @@ function Enroll {
              gpus = @(Get-Gpus); persistent = $false; elevated = $elevated } | ConvertTo-Json -Depth 4
   Invoke-RestMethod -Method Post -Uri "$Site/site/enroll" -Body $body -ContentType 'application/json' -TimeoutSec 15
 }
-function Fetch($name, $dest) {   # LAN cache; resumable enough for 1-2 GB (retry whole file on failure)
-  for ($i = 0; $i -lt 3; $i++) { try { Invoke-WebRequest -Uri "$Site/pc/assets/$name" -OutFile $dest -UseBasicParsing -TimeoutSec 900; return $true } catch { Start-Sleep 5 } }
+function Fetch($name, $dest, $sha = '') {   # LAN cache; resumable enough for 1-2 GB (retry whole file on failure)
+  $u = "$Site/pc/assets/$name"; if ($sha) { $u = $u + '?sha=' + $sha }   # by sha: the build the VM offers THIS PC (canary or stable)
+  for ($i = 0; $i -lt 3; $i++) { try { Invoke-WebRequest -Uri $u -OutFile $dest -UseBasicParsing -TimeoutSec 900; return $true } catch { Start-Sleep 5 } }
   return $false
 }
 # ---- wait until the VM says this PC should run a node (Install button / install-all) ----
@@ -48,7 +49,8 @@ if (-not $elevated) { Log 'not elevated: cannot add firewall rule / run services
 # Safe swap: unpack to <dir>.new, check the exe, then rename folders; any failure keeps the current binary.
 $SiteAssets = @{}
 try {
-  $nv = Invoke-RestMethod -Uri "$Site/pc/node-version" -TimeoutSec 15
+  $nvUri = "$Site/pc/node-version"; if ($r -and $r.name) { $nvUri = $nvUri + '?pc=' + [Uri]::EscapeDataString([string]$r.name) }   # site name: canary or not
+  $nv = Invoke-RestMethod -Uri $nvUri -TimeoutSec 15
   if ($nv.assets) { $nv.assets.PSObject.Properties | ForEach-Object { if ([string]$_.Value -match '^[0-9a-fA-F]{64}$') { $SiteAssets[$_.Name] = ([string]$_.Value).ToLower() } } }
 } catch { Log ('node-version: ' + $_.Exception.GetType().Name) }
 function Update-Asset($name, $dir, $exe) {
@@ -61,7 +63,7 @@ function Update-Asset($name, $dir, $exe) {
   if ($have -and ((-not $want) -or ($want -eq $mine))) { return }
   if ($have) { Log ('asset ' + $name + ' differs from the site VM (' + $mine + ' -> ' + $want + '): updating') }
   Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
-  if (-not (Fetch $name $zip)) { Log ('asset ' + $name + ' download failed, current one kept'); return }
+  if (-not (Fetch $name $zip $want)) { Log ('asset ' + $name + ' download failed, current one kept'); return }
   $got = ''
   try { $got = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLower() } catch { }
   if ($want -and ($got -ne $want)) { Log ('asset ' + $name + ' sha256 mismatch, current one kept'); Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue; return }
