@@ -47,10 +47,14 @@ import fleet_vramfit as vf
 
 SITE_NODE_DEFAULT = "medianet-vm"
 SITE_LIST_MAX_AGE_S = 300.0
+SITE_LIST_BUSY_S = 60.0
 CACHE_S = 10.0
 KNOWN_GROUPS = {"1660": "medianet1-5 (GTX 1650 4 GB)", "3070": "medianet6-11 (RTX 3070 8 GB)"}
 QUANT_RE = re.compile(r"(?i)(?<![A-Za-z0-9])((?:UD-)?(?:I?Q\d[A-Z0-9_]*|BF16|F16|FP16|F32|MXFP4))(?![A-Za-z0-9])")
 JOBS_KEEP = 100
+TOO_OLD = "site controller too old for per-PC sets: publish a fleet release to the site VM first"
+# what a site without per-PC sets answers to pc_own / pc_group (fleet_site_profiles.validate_args before 2026-12-16)
+OLD_SITE_ERROR = re.compile(r"profile_model needs action add, remove or list|a per-PC profile must|profile must be a profile directory")
 
 
 def site_node() -> str:
@@ -196,13 +200,16 @@ def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     valid = bool(fsp.PC_NAME_RE.match(name))
     profs = (site_inv or {}).get("profiles") or {}
     own_prof = fsp.PC_PREFIX + name
-    own = own_prof in profs if site_inv else None
+    exists = own_prof in profs
+    retiring = bool(exists and (profs.get(own_prof) or {}).get("retiring"))
+    own = (exists and not retiring) if site_inv else None
+    supported = isinstance(mem.get("pc_sets"), int) and not isinstance(mem.get("pc_sets"), bool) and mem["pc_sets"] >= 1
     vg = mem.get("vram_gb")
     vram = round(float(vg) * 1024) if isinstance(vg, (int, float)) and not isinstance(vg, bool) and vg > 0 else None
     mp = mem.get("models_path") if isinstance(mem.get("models_path"), str) else None
     folder = fpp.folder_of(mp)
     group = fsp.group_for_vram(vram) or (folder if folder in KNOWN_GROUPS or folder in profs and not fsp.is_pc_profile(folder) else None)
-    if own and (profs.get(own_prof) or {}).get("vram_mb"):
+    if exists and (profs.get(own_prof) or {}).get("vram_mb"):
         vram = vram or profs[own_prof]["vram_mb"]
     profile = own_prof if own else group
     limit, why = vf.max_model_bytes(vram, pc=True) if vram else (None, "VRAM unknown")
@@ -215,18 +222,24 @@ def pc_column(mem: dict, node: str, site_inv: dict | None) -> dict | None:
     note = ""
     if not valid:
         note = "PC name not supported for per-PC sets"
+    elif not supported:
+        note = TOO_OLD
     elif site_inv is None:
         note = "no inventory from the site yet"
+    elif retiring:
+        note = (f"returning to group cafe-{group} (applies at next restart)" if pending
+                else f"back on cafe-{group}: its old folder is being deleted")
     elif not own:
         note = f"follows group cafe-{group}" if group else "group unknown (no VRAM reported)"
     return {"id": f"pc-{name}", "label": name, "kind": "cafe_pc", "pc": name, "node": node,
             "online": bool(mem.get("online")), "busy": bool(busy_reason) and bool(mem.get("online")), "busy_reason": busy_reason,
             "vram_mb": vram, "limit_bytes": limit, "limit_reason": why, "gpu": mem.get("gpu"),
-            "models_path": mp, "folder": folder or None, "group": group, "own": own, "profile": profile,
-            "follows": None if own is None else ("own" if own else "group"),
-            "applies_at_restart": pending, "restart": rs,
-            "manageable": bool(valid and own), "can_own": bool(valid and own is False and group and group in profs),
-            "can_group": bool(valid and own), "note": note}
+            "models_path": mp, "folder": folder or None, "group": group, "own": own, "retiring": retiring, "profile": profile,
+            "follows": None if own is None else ("own" if own else "returning" if retiring else "group"),
+            "applies_at_restart": pending, "restart": rs, "site_supports": supported,
+            "manageable": bool(valid and supported and own),
+            "can_own": bool(valid and supported and (retiring or (own is False and group and group in profs))),
+            "can_group": bool(valid and supported and own), "note": note}
 
 
 def build_matrix(hosts: list, host_cfg, state_entries: dict, upstream: str, site_inv: dict | None,
@@ -449,7 +462,9 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         if not m["site"].get("hub") or m["site"].get("pending_list"):
             return
         at = m["site"].get("inventory_at") or 0
-        if time.time() - at > SITE_LIST_MAX_AGE_S and time.time() - last_list["ts"] > SITE_LIST_MAX_AGE_S:
+        busy = any(c.get("kind") == "cafe_pc" and (c.get("retiring") or c.get("applies_at_restart")) for c in m.get("_cols") or [])
+        age = SITE_LIST_BUSY_S if busy else SITE_LIST_MAX_AGE_S     # a PC moving folders: see the site's deletion sooner
+        if time.time() - at > age and time.time() - last_list["ts"] > age:
             try:
                 fst().queue_command(site_node(), "profile_model", {"action": "list"}, 300, by="dashboard")
                 last_list["ts"] = time.time()
@@ -473,7 +488,10 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
                     jobs.finish(j, True, "done", result={k: v for k, v in res.items() if k != "inventory"})
                     cache["ts"] = 0.0
                 elif r["status"] in ("failed", "expired"):
-                    jobs.finish(j, False, r["status"], error=str((r.get("result") or {}).get("error") or r["status"])[:500])
+                    err = str((r.get("result") or {}).get("error") or r["status"])
+                    if j.get("kind") == "cafe_pc" and OLD_SITE_ERROR.search(err):
+                        err = TOO_OLD               # the VM rejected the per-PC args: it runs an older release
+                    jobs.finish(j, False, r["status"], error=err[:500])
                 else:
                     j["status"] = r["status"]      # queued -> delivered (the site is working on it)
         return {k: v for k, v in j.items() if not k.startswith("_")}
@@ -494,6 +512,9 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
             col, err = pc_col(m, pc)
             if err is not None:
                 return None, None, err
+            if col.get("retiring"):
+                return None, None, JSONResponse({"ok": False, "error": f"{pc} is returning to its group: its own set is not changed any more "
+                                                 "(use Own model set to cancel)", "can_own": col.get("can_own")}, status_code=409)
             if not col.get("own"):
                 return None, None, JSONResponse({"ok": False, "error": f"{pc} follows its group" + (f" cafe-{col['group']}" if col.get("group") else "")
                                                  + ": make it an own model set first, or change the group", "can_own": col.get("can_own")}, status_code=409)
@@ -514,6 +535,8 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         col = next((c for c in m["_cols"] if c["kind"] == "cafe_pc" and c["pc"] == pc), None)
         if col is None:
             return None, JSONResponse({"ok": False, "error": f"unknown PC {pc!r} (not in the site's PC list)"}, status_code=404)
+        if not col.get("site_supports"):
+            return None, JSONResponse({"ok": False, "error": TOO_OLD, "site_too_old": True}, status_code=409)
         if col.get("own") is None:
             return None, JSONResponse({"ok": False, "error": "no inventory from the site yet: try again in a minute"}, status_code=409)
         return col, None
@@ -650,7 +673,10 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         if err is not None:
             return err
         pc = col["pc"]
-        if mode == "own":
+        if mode == "own" and col.get("retiring"):
+            j, err = queue_site(col, {"action": "pc_own", "pc": pc, "seed": col["group"] or "3070"}, 1800, action="own_set",   # seed unused: only removes .retire
+                                model="cancel return to group")
+        elif mode == "own":
             if col["own"]:
                 return JSONResponse({"ok": True, "already": True, "note": f"{pc} already has its own model set"}, status_code=200)
             if not col.get("can_own"):
@@ -660,6 +686,8 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
                 args["vram_mb"] = int(col["vram_mb"])
             j, err = queue_site(col, args, 1800, action="own_set", model=f"seeded from cafe-{col['group']}")
         else:
+            if col.get("retiring"):
+                return JSONResponse({"ok": True, "already": True, "note": f"{pc} is already returning to its group"}, status_code=200)
             if not col["own"]:
                 return JSONResponse({"ok": True, "already": True, "note": f"{pc} already follows its group"}, status_code=200)
             j, err = queue_site(col, {"action": "pc_group", "pc": pc}, 900, action="back_to_group", model=f"profiles/pc-{pc}")

@@ -1764,12 +1764,13 @@ function pmCell(r,c){
 function pmPcHead(c){
   const st=!c.online?'offline':c.busy?'busy: '+(c.busy_reason||''):'idle';
   const lim=c.limit_bytes?' · fit ≤ '+(c.limit_bytes/1e9).toFixed(2)+' GB':'';
-  const fol=c.follows==='own'?'own set':c.follows==='group'?'follows cafe-'+(c.group||'?'):'set unknown';
-  const rs=c.restart||null,pend=c.applies_at_restart?`<span class="sub" style="color:var(--warning)" title="${esc(rs?(rs.state||'')+': '+(rs.reason||''):'the PC picks its folder when its node restarts')}">applies at next restart${rs&&rs.state?' ('+esc(rs.state)+')':''}</span>`:'';
+  const fol=c.follows==='own'?'own set':c.follows==='returning'?'returning to cafe-'+(c.group||'?'):c.follows==='group'?'follows cafe-'+(c.group||'?'):'set unknown';
+  const rs=c.restart||null,pend=c.applies_at_restart?`<span class="sub" style="color:var(--warning)" title="${esc(rs?(rs.state||'')+': '+(rs.reason||''):'the PC picks its folder when its node restarts')}">${c.retiring?'returning to group ':''}(applies at next restart)${rs&&rs.state?' '+esc(rs.state):''}</span>`:(c.retiring?'<span class="sub" style="color:var(--warning)">old folder being deleted</span>':'');
+  const old=c.site_supports===false&&c.note?`<span class="sub" style="color:var(--warning)">${esc(c.note)}</span>`:'';
   const dis=pmCanManage()?'':' disabled title="'+esc(PM&&PM.manage_note||'view-only')+'"';
-  const btn=c.can_own?`<button class="chipbtn pm-pc" data-mode="own" data-pc="${esc(c.pc)}" data-group="${esc(c.group||'')}"${dis}>Own model set</button>`
+  const btn=c.can_own?`<button class="chipbtn pm-pc" data-mode="own" data-pc="${esc(c.pc)}" data-group="${esc(c.group||'')}" data-cancel="${c.retiring?'1':''}"${dis}>${c.retiring?'Cancel return':'Own model set'}</button>`
            :c.can_group?`<button class="chipbtn pm-pc" data-mode="group" data-pc="${esc(c.pc)}" data-group="${esc(c.group||'')}"${dis}>Back to group</button>`:'';
-  return `<span class="sub">${esc(st)}</span><span class="sub">${c.vram_mb?Math.round(c.vram_mb/1024)+' GB':'VRAM ?'}${esc(lim)}</span><span class="sub">${esc(fol)} · uses ${esc(c.folder||'?')}</span>${pend}${btn?'<div style="margin-top:.2rem">'+btn+'</div>':''}`;
+  return `<span class="sub">${esc(st)}</span><span class="sub">${c.vram_mb?Math.round(c.vram_mb/1024)+' GB':'VRAM ?'}${esc(lim)}</span><span class="sub">${esc(fol)} · uses ${esc(c.folder||'?')}</span>${pend}${old}${btn?'<div style="margin-top:.2rem">'+btn+'</div>':''}`;
 }
 function renderPlacement(){
   const m=PM;if(!m)return;
@@ -1789,8 +1790,8 @@ $('#prefresh').onclick=loadPlacement;['#psearch','#pinst','#punsloth'].forEach(s
 $('#pt').addEventListener('click',async ev=>{
   const p=ev.target.closest('.pm-pc');
   if(p){if(p.disabled||!pmCanManage())return;const d=p.dataset,body={pc:d.pc,mode:d.mode};
-    if(d.mode==='own'&&!window.confirm(`Give ${d.pc} its own model set?\n\nIt starts as a copy of cafe-${d.group} (hardlinks, no extra space). Installs and removes on ${d.pc} then change only this PC. It applies when the PC's node restarts: the site re-runs it once it is idle (no customer, no request).`))return;
-    if(d.mode==='group'){if(!window.confirm(`Put ${d.pc} back on its group cafe-${d.group}?\n\nThis deletes ${d.pc}'s own folder (profiles/pc-${d.pc}: its manifests and blob links; the NAS main store is never touched) and cannot be undone. The PC is re-run when it is idle.`))return;body.confirm=true}
+    if(d.mode==='own'&&!d.cancel&&!window.confirm(`Give ${d.pc} its own model set?\n\nIt starts as a copy of cafe-${d.group} (hardlinks, no extra space). Installs and removes on ${d.pc} then change only this PC. It applies when the PC's node restarts: the site re-runs it once it is idle (no customer, no request).`))return;
+    if(d.mode==='group'){if(!window.confirm(`Put ${d.pc} back on its group cafe-${d.group}?\n\nThe PC keeps its own set until its node is re-run (done when it is idle), then its own folder (profiles/pc-${d.pc}: manifests and blob links; the NAS main store is never touched) is deleted. That deletion cannot be undone; until the re-run you can cancel.`))return;body.confirm=true}
     p.disabled=true;const [r,j]=await pmPost('/gpu/models/pc-profile',body);
     setText($('#pnote'),r.ok?(j.already?j.note:`${d.mode==='own'?'Own model set':'Back to group'} for ${d.pc} started: ${j.note||''}`):'Not started: '+(j.error||'HTTP '+r.status));
     loadPlacement();return}

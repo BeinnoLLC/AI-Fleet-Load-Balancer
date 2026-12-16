@@ -718,6 +718,7 @@ class Site:
             rollout = self.rollout_view()
         except Exception as e:
             log.warning("asset rollout: %s", e)
+        fleet_site_pcprofile.sweep(self)   # back-to-group folders of PCs that stopped syncing (throttled)
         gp, models, slots, nodes, ygl = [], {}, 0, [], 0
         for n, p in list(self.pcs.items()):
             on, y = self.online(p), self.effective_yield(n, p)
@@ -737,7 +738,7 @@ class Site:
         present = {r["name"] for r in nodes}
         for row in self.pc_list():
             if row["name"] not in present:
-                nodes.append(row)
+                nodes.append(row | fleet_site_pcprofile.node_fields(self, row["name"]))
                 present.add(row["name"])
         for name, g in self.gizmo.items():
             if name not in present and not any(self._gz(n) is g for n in present):

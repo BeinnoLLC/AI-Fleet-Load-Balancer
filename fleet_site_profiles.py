@@ -21,9 +21,15 @@ pc_own    create profiles/pc-<pc> seeded from its group profile (args.seed, e.g.
           are copied and their blobs hardlinked (from the main store when it has them, else from the group profile;
           same filesystem, no extra space). Built in a hidden temp folder and renamed in one step, so a PC never sees
           a half-made set. The PC must be one the site knows (enrolled; checked against the site API on the VM).
-pc_group  "back to group": delete profiles/pc-<pc> only: its manifests, its blob hardlinks (a blob that is the only
-          copy anywhere is kept and the leftover folder is renamed .pc-<pc>.retired-<ts>), profile.json. Never
-          touches the main store or a group profile.
+pc_group  "back to group", in two steps so the PC never loses its models in between:
+          1. this op only writes the marker profiles/pc-<pc>/.retire (everything else stays; the PC keeps serving
+             from it). enroll.ps1 Select-ModelsPath skips a pc- folder with .retire, so its next start picks the
+             GPU group profile;
+          2. the site controller (fleet_site_pcprofile) deletes the folder with delete_pc() once the PC reports the
+             group folder in models_path, or the PC is no longer enrolled / has been offline for over 24 h.
+          delete_pc removes manifests, blob hardlinks, profile.json and the marker; a blob that is the only copy
+          anywhere is kept and the leftover folder is renamed .pc-<pc>.retired-<ts>. It never touches the main store
+          or a group profile, and refuses a folder without the marker. pc_own on a retiring folder cancels it.
 add / remove with profile pc-<pc> work on an existing per-PC set (never created implicitly).
 The PCs choose their folder at start, so after pc_own / pc_group the op asks the site controller (local API) to
 restart that PC's node when it is idle (fleet_site_pcprofile.py).
@@ -48,6 +54,7 @@ PROFILE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$")
 PC_NAME_RE = re.compile(r"^[a-z]{1,20}[0-9]{1,2}$")
 PC_PROFILE_RE = re.compile(r"^pc-[a-z]{1,20}[0-9]{1,2}$")
 PC_PREFIX = "pc-"
+RETIRE_MARKER = ".retire"              # profiles/pc-<pc>/.retire: returning to the group, deleted once the PC moved
 GROUP_SPLIT_MB = 4500                   # enroll.ps1 Select-ModelsPath: <= 4500 MB VRAM -> 1660, else 3070
 # GPU memory per known profile (MB): the card class the profile serves
 PROFILE_VRAM_MB = {"1660": 4096, "3070": 8192}
@@ -244,6 +251,7 @@ def inventory(store: str) -> dict:
         vram = profile_vram_mb(store, p)
         limit, why = vf.max_model_bytes(vram, pc=True) if vram else (None, "VRAM unknown (add profile.json)")
         out["profiles"][p] = {"vram_mb": vram, "limit_bytes": limit, "limit_reason": why,
+                              "retiring": is_retiring(store, p) if is_pc_profile(p) else False,
                               "models": fm.local_models(os.path.join(profiles_root(store), p))}
     return out
 
@@ -363,6 +371,11 @@ def create_pc(store: str, pc: str, seed: str, vram_mb=None) -> dict:
     if os.path.lexists(dst):
         if os.path.islink(dst) or not os.path.isdir(dst):
             raise RuntimeError(f"profiles/{name} exists but is not a plain folder: refusing")
+        mk = os.path.join(dst, RETIRE_MARKER)
+        if os.path.lexists(mk):
+            os.remove(mk)                       # it was returning to the group: cancelled, the set stays as it is
+            res.update(changed=True, note="return to group cancelled: keeps its own model set")
+            return res
         res["note"] = "already has its own model set"
         return res
     src = profile_dir(store, seed)              # must exist (never created here)
@@ -412,18 +425,48 @@ def create_pc(store: str, pc: str, seed: str, vram_mb=None) -> dict:
     return res
 
 
-def remove_pc(store: str, pc: str) -> dict:
-    """pc_group: delete profiles/pc-<pc> (manifests, blob hardlinks, profile.json); never the main store's blobs."""
+def is_retiring(store: str, profile: str) -> bool:
+    return os.path.lexists(os.path.join(profiles_root(store), profile, RETIRE_MARKER))
+
+
+def retire_pc(store: str, pc: str) -> dict:
+    """pc_group step 1: mark profiles/pc-<pc> as returning to its group (.retire); nothing else changes."""
     name = pc_profile_name(pc)
     root = profiles_root(store)
     pdir = os.path.join(root, name)
-    res = {"action": "pc_group", "pc": pc, "profile": name, "changed": False, "manifests_removed": 0,
+    res = {"action": "pc_group", "pc": pc, "profile": name, "changed": False, "retiring": False}
+    if not os.path.lexists(pdir):
+        res["note"] = "no own model set: already follows its group"
+        return res
+    if os.path.islink(pdir) or not os.path.isdir(pdir) or not _inside(pdir, root):
+        raise RuntimeError(f"profiles/{name} is not a plain folder inside profiles/: refusing")
+    res["retiring"] = True
+    mk = os.path.join(pdir, RETIRE_MARKER)
+    if os.path.lexists(mk):
+        res["note"] = "already returning to its group"
+        return res
+    _atomic_write(mk, json.dumps({"at": round(time.time())}).encode())
+    res.update(changed=True, note="returning to group: applies at the PC's next restart, the folder is deleted after that")
+    return res
+
+
+def delete_pc(store: str, pc: str) -> dict:
+    """pc_group step 2 (site controller, after the PC moved to its group folder): delete profiles/pc-<pc>
+    (manifests, blob hardlinks, profile.json, the marker); never the main store's blobs. Refuses a folder that
+    is not marked .retire (a return that was cancelled must never lose its set)."""
+    name = pc_profile_name(pc)
+    root = profiles_root(store)
+    pdir = os.path.join(root, name)
+    res = {"action": "pc_delete", "pc": pc, "profile": name, "changed": False, "manifests_removed": 0,
            "blobs_removed": 0, "blobs_kept": 0}
     if not os.path.lexists(pdir):
         res["note"] = "no own model set: already follows its group"
         return res
     if os.path.islink(pdir) or not os.path.isdir(pdir) or not _inside(pdir, root):
         raise RuntimeError(f"profiles/{name} is not a plain folder inside profiles/: refusing")
+    if not os.path.lexists(os.path.join(pdir, RETIRE_MARKER)):
+        res["note"] = "not marked .retire: kept"
+        return res
     real_main_blobs = os.path.realpath(os.path.join(store, "blobs"))
     for tree in ("manifests", "manifests-v2"):
         t = os.path.join(pdir, tree)
@@ -466,9 +509,10 @@ def remove_pc(store: str, pc: str) -> dict:
             os.rmdir(bdir)
         except OSError:
             pass
-    pj = os.path.join(pdir, "profile.json")
-    if os.path.isfile(pj) and not os.path.islink(pj):
-        os.remove(pj)
+    for f in ("profile.json", RETIRE_MARKER):
+        pj = os.path.join(pdir, f)
+        if os.path.lexists(pj) and (os.path.islink(pj) or os.path.isfile(pj)):
+            os.remove(pj)
     res["changed"] = True
     try:
         os.rmdir(pdir)
@@ -487,13 +531,14 @@ def run(a: dict, store: str, known_pcs=None, **kw) -> dict:
             raise ValueError(f"{a['pc']} is not a PC this site knows")
         out = create_pc(store, a["pc"], a["seed"], a.get("vram_mb"))
     elif a["action"] == "pc_group":
-        out = remove_pc(store, a["pc"])
-    elif a["action"] == "add":
-        if is_pc_profile(a["profile"]) and not os.path.isdir(os.path.join(profiles_root(store), a["profile"])):
-            raise ValueError(f"{a['profile']} has no own model set yet (create it first)")
-        out = add(store, a["profile"], a["model"], a["force"], **kw)
-    elif a["action"] == "remove":
-        out = remove(store, a["profile"], a["model"])
+        out = retire_pc(store, a["pc"])
+    elif a["action"] in ("add", "remove"):
+        if is_pc_profile(a["profile"]):
+            if not os.path.isdir(os.path.join(profiles_root(store), a["profile"])):
+                raise ValueError(f"{a['profile']} has no own model set yet (create it first)")
+            if is_retiring(store, a["profile"]):
+                raise ValueError(f"{a['profile']} is returning to its group: its set is not changed any more")
+        out = add(store, a["profile"], a["model"], a["force"], **kw) if a["action"] == "add" else remove(store, a["profile"], a["model"])
     else:
         out = {"action": "list"}
     out["inventory"] = inventory(store)

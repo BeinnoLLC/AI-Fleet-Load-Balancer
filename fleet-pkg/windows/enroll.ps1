@@ -107,7 +107,8 @@ if ($AgentAsset -and $AgentAsset -notlike '__*') {
 Get-ChildItem "$Work\python\python*._pth" | ForEach-Object { if (-not (Select-String -Path $_ -Pattern 'app' -Quiet)) { Add-Content $_ "..\app" } }
 # NAS model store. The PC's Ollama reads the classic manifests/ layout only, so it uses a profile store under
 # Z:\ollama\profiles (hf.co models of the main store live in manifests-v2, which it cannot read):
-#   pc-<site name> (per-PC override) > GPU profile by VRAM ('1660' up to 4500 MB, else '3070') > Z:\ollama.
+#   pc-<site name> (per-PC override, unless it holds .retire: returning to its group) > GPU profile by VRAM
+#   ('1660' up to 4500 MB, else '3070') > Z:\ollama.
 function Select-ModelsPath {
   try {
     $vram = 0
@@ -119,7 +120,8 @@ function Select-ModelsPath {
     $pcName = ''; if ($r -and $r.name) { $pcName = [string]$r.name }
     if ($pcName) {
       $own = 'Z:\ollama\profiles\pc-' + $pcName
-      if (Test-Path -LiteralPath (Join-Path $own 'manifests')) { Log ("nas profile={0} vram_mb={1} path={2}" -f ('pc-' + $pcName), $vram, $own); return $own }
+      if (Test-Path -LiteralPath (Join-Path $own '.retire')) { Log ("nas profile {0} is returning to its group (.retire): skipped" -f ('pc-' + $pcName)) }
+      elseif (Test-Path -LiteralPath (Join-Path $own 'manifests')) { Log ("nas profile={0} vram_mb={1} path={2}" -f ('pc-' + $pcName), $vram, $own); return $own }
     }
     $prof = '3070'; if ($vram -le 4500) { $prof = '1660' }
     $pp = 'Z:\ollama\profiles\' + $prof

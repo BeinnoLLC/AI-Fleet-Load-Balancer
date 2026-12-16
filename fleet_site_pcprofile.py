@@ -12,7 +12,14 @@ lands in schedule() here. Every sync of that PC runs tick():
   - not idle -> it waits (state "waiting", with the reason); a sent job is re-sent at most MAX_TRIES times, RETRY_S
     apart, if the folder still does not match.
 
+"group" (back to group) is two-step: the op only marked profiles/pc-<pc>/.retire (enroll.ps1 skips such a folder,
+the PC keeps serving from it until then). Once the PC reports the group folder, or it is no longer enrolled, or it
+has been offline for over OFFLINE_DELETE_S, finalize() deletes the folder with fleet_site_profiles.delete_pc (in a
+thread, the safe deletion: hardlinks only, never the main store; refused without the marker). sweep() (from the
+state frame, once a minute) covers PCs that never sync again.
+
 Model add/remove inside the folder a PC already uses needs none of this (Ollama reads the manifests live).
+Every state-frame node carries pc_sets = CAPABILITY, so a hub can tell a site that knows per-PC sets.
 State lives in site.meta[META_KEY] (persisted with save_meta) and shows on the PC's state-frame node as
 "profile_restart", so the hub dashboard can say "applies at next restart".
 """
@@ -20,7 +27,10 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 import time
+
+import fleet_site_profiles as fsp
 
 log = logging.getLogger("fleet.site.pcprofile")
 
@@ -29,6 +39,9 @@ WANTS = ("own", "group")
 RETRY_S = 600.0
 MAX_TRIES = 3
 EXPIRE_S = 7 * 86400.0
+OFFLINE_DELETE_S = 24 * 3600.0
+SWEEP_S = 60.0
+CAPABILITY = 1                          # node field pc_sets: this site runs profile_model pc_own / pc_group
 
 
 def folder_of(models_path) -> str:
@@ -71,8 +84,8 @@ def known(site) -> list:
 def schedule(site, name: str, want: str, by: str = "site_cmd") -> dict:
     if want not in WANTS:
         raise ValueError("want must be own or group")
-    if not is_pc(site, name):
-        raise KeyError(name)
+    if not is_pc(site, name) and not (want == "group" and fsp.PC_NAME_RE.match(str(name or ""))):
+        raise KeyError(name)                # a PC that left the site may still be returned (its folder deleted)
     ent = {"want": want, "since": time.time(), "sent_at": None, "tries": 0, "job": None, "state": "waiting",
            "reason": "waiting for the next sync", "by": by}
     with site.lock:
@@ -108,6 +121,11 @@ def tick(site, name: str) -> dict | None:
             return None
         p = site.pcs.get(name) or {}
         now = time.time()
+        if ent.get("want") == "group" and (applied(p.get("models_path"), name, "group") or gone(site, name, ent, now)):
+            finalize(site, name, ent, now)
+            return None
+        if ent.get("state") in ("deleting", "delete_failed"):
+            return None
         if applied(p.get("models_path"), name, ent.get("want")):
             with site.lock:
                 ents.pop(name, None)
@@ -141,10 +159,66 @@ def tick(site, name: str) -> dict | None:
         return None
 
 
+def gone(site, name: str, ent: dict, now: float) -> bool:
+    """The PC is no longer enrolled, or has not synced for OFFLINE_DELETE_S (counted from the wish when the
+    controller has no record of it since its own restart)."""
+    if not is_pc(site, name):
+        return True
+    p = site.pcs.get(name)
+    last = float((p or {}).get("ts") or 0) or float(ent.get("since") or now)
+    return now - last > OFFLINE_DELETE_S
+
+
+def finalize(site, name: str, ent: dict, now: float, wait: bool = False):
+    """Back to group, step 2: delete profiles/pc-<name> in a thread (NFS can be slow); retried after RETRY_S."""
+    if ent.get("state") == "deleting" or (ent.get("state") == "delete_failed" and now - float(ent.get("failed_at") or 0) < RETRY_S):
+        return None
+    ent.update(state="deleting", reason="PC moved to its group folder: deleting its own folder")
+
+    def work():
+        try:
+            store = fsp.site_store()
+            fsp.check_not_root_disk(store)
+            res = fsp.delete_pc(store, name)
+            with site.lock:
+                if _entries(site).get(name) is ent:
+                    _entries(site).pop(name, None)
+            site.save_meta()
+            try:
+                site.fst.audit("pc_profile_deleted", node=name, **{k: res.get(k) for k in ("changed", "manifests_removed", "blobs_removed", "blobs_kept", "note", "left_in")})
+            except Exception:  # noqa: BLE001
+                pass
+        except Exception as exc:  # noqa: BLE001
+            ent.update(state="delete_failed", reason=f"deleting the folder failed: {type(exc).__name__}: {exc}"[:200], failed_at=time.time())
+            log.warning("pc profile delete %s: %s", name, exc)
+    t = threading.Thread(target=work, name=f"pc-profile-delete-{name}", daemon=True)
+    t.start()
+    if wait:
+        t.join(60)
+    return t
+
+
+def sweep(site, force: bool = False) -> None:
+    """Once a minute from the state frame: back-to-group entries of PCs that do not sync any more."""
+    now = time.time()
+    if not force and now - float(getattr(site, "_pc_profile_sweep_at", 0) or 0) < SWEEP_S:
+        return
+    site._pc_profile_sweep_at = now
+    try:
+        for name, ent in list(_entries(site).items()):
+            if isinstance(ent, dict) and ent.get("want") == "group" and gone(site, name, ent, now):
+                finalize(site, name, ent, now)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("pc profile sweep: %s", exc)
+
+
 def view(ent: dict) -> dict:
     return {k: ent.get(k) for k in ("want", "state", "reason", "since", "sent_at", "tries")}
 
 
 def node_fields(site, name: str) -> dict:
     ent = (site.meta.get(META_KEY) or {}).get(name) if isinstance(site.meta.get(META_KEY), dict) else None
-    return {"profile_restart": view(ent)} if isinstance(ent, dict) else {}
+    out = {"pc_sets": CAPABILITY}
+    if isinstance(ent, dict):
+        out["profile_restart"] = view(ent)
+    return out

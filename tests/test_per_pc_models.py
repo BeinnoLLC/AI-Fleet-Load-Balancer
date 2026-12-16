@@ -146,28 +146,57 @@ class PcSetTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.p("pc-medianet7", "manifests", "registry.ollama.ai", "library", "qwen3", "4b")))
         self.assert_main_intact()
 
-    def test_back_to_group_removes_only_that_folder(self):
+    def test_back_to_group_only_marks_then_delete_removes_only_that_folder(self):
         self.own()
         self.own(pc="medianet2", seed="3070")
         fsp.run({"action": "add", "profile": "pc-medianet7", "model": "gemma3:1b"}, self.store)
+        before = sorted(os.listdir(self.p("pc-medianet7", "blobs")))
         out = fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)
-        self.assertTrue(out["changed"])
-        self.assertEqual(out["manifests_removed"], 3)
-        self.assertEqual(out["blobs_removed"], 6)
-        self.assertEqual(out["blobs_kept"], 0)
+        self.assertTrue(out["changed"] and out["retiring"])
+        self.assertTrue(os.path.isfile(self.p("pc-medianet7", fsp.RETIRE_MARKER)))
+        self.assertEqual(sorted(os.listdir(self.p("pc-medianet7", "blobs"))), before)          # nothing else changed
+        self.assertTrue(os.path.isfile(self.p("pc-medianet7", "manifests", "registry.ollama.ai", "library", "gemma3", "1b")))
+        self.assertTrue(out["inventory"]["profiles"]["pc-medianet7"]["retiring"])
+        self.assertFalse(out["inventory"]["profiles"]["pc-medianet2"]["retiring"])
+        self.assertEqual(len(out["inventory"]["profiles"]["pc-medianet7"]["models"]), 3)   # still served until the restart
+        self.assertIn("already", fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)["note"])
+        for a in ({"action": "add", "profile": "pc-medianet7", "model": "qwen3:1.7b"}, {"action": "remove", "profile": "pc-medianet7", "model": "gemma3:1b"}):
+            with self.assertRaises(ValueError):            # a retiring set is frozen
+                fsp.run(a, self.store)
+        res = fsp.delete_pc(self.store, "medianet7")
+        self.assertTrue(res["changed"])
+        self.assertEqual(res["manifests_removed"], 3)
+        self.assertEqual(res["blobs_removed"], 6)
+        self.assertEqual(res["blobs_kept"], 0)
         self.assertFalse(os.path.exists(self.p("pc-medianet7")))
-        self.assertNotIn("pc-medianet7", out["inventory"]["profiles"])
-        self.assertIn("pc-medianet2", out["inventory"]["profiles"])
+        inv = fsp.inventory(self.store)
+        self.assertNotIn("pc-medianet7", inv["profiles"])
+        self.assertIn("pc-medianet2", inv["profiles"])
         self.assertTrue(os.path.isfile(self.p("pc-medianet2", "manifests", "registry.ollama.ai", "library", "qwen3", "4b")))
         self.assert_main_intact()
-        again = fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)
-        self.assertFalse(again["changed"])
+        self.assertFalse(fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)["changed"])
+        self.assertFalse(fsp.delete_pc(self.store, "medianet7")["changed"])
 
-    def test_back_to_group_keeps_a_sole_copy_and_hides_the_leftover(self):
+    def test_own_on_a_retiring_set_cancels(self):
+        self.own()
+        fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)
+        out = self.own()
+        self.assertTrue(out["changed"])
+        self.assertIn("cancelled", out["note"])
+        self.assertFalse(os.path.exists(self.p("pc-medianet7", fsp.RETIRE_MARKER)))
+        self.assertFalse(out["inventory"]["profiles"]["pc-medianet7"]["retiring"])
+        self.assertIn("not marked", fsp.delete_pc(self.store, "medianet7")["note"])            # never without the marker
+        self.assertTrue(os.path.isdir(self.p("pc-medianet7", "manifests")))
+
+    def mark(self, pc="medianet7"):
+        open(self.p("pc-" + pc, fsp.RETIRE_MARKER), "w").write("{}")
+
+    def test_delete_keeps_a_sole_copy_and_hides_the_leftover(self):
         self.own()
         only = blob(self.p("pc-medianet7"), "sha256:" + "ab" * 32)
         open(only, "wb").write(b"only copy")
-        out = fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)
+        self.mark()
+        out = fsp.delete_pc(self.store, "medianet7")
         self.assertEqual(out["blobs_kept"], 1)
         self.assertFalse(os.path.exists(self.p("pc-medianet7")))
         left = os.path.join(self.store, out["left_in"])
@@ -177,24 +206,30 @@ class PcSetTest(unittest.TestCase):
         self.assertNotIn(os.path.basename(left), fsp.list_profiles(self.store))
         self.assert_main_intact()
 
-    def test_back_to_group_never_follows_links_into_the_main_store(self):
+    def test_delete_never_follows_links_into_the_main_store(self):
         pdir = self.p("pc-medianet7")
         os.makedirs(os.path.join(pdir, "manifests"))
         os.symlink(os.path.join(self.store, "blobs"), os.path.join(pdir, "blobs"))
-        fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)
+        self.mark()
+        fsp.delete_pc(self.store, "medianet7")
         self.assertFalse(os.path.lexists(pdir))
         self.assert_main_intact()
         os.makedirs(os.path.join(pdir, "blobs"))
         os.makedirs(os.path.join(pdir, "manifests"))
         d = digests(self.mid)[1]
         os.symlink(blob(self.store, d), blob(pdir, d))
-        fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)
+        self.mark()
+        fsp.delete_pc(self.store, "medianet7")
+        self.assertFalse(os.path.lexists(pdir))
         self.assert_main_intact()
 
-    def test_back_to_group_refuses_a_symlinked_pc_folder(self):
+    def test_symlinked_pc_folder_refused(self):
         os.symlink(self.p("3070"), self.p("pc-medianet7"))
         with self.assertRaises(RuntimeError):
             fsp.run({"action": "pc_group", "pc": "medianet7"}, self.store)
+        with self.assertRaises(RuntimeError):
+            fsp.delete_pc(self.store, "medianet7")
+        self.assertFalse(os.path.exists(os.path.join(self.p("3070"), fsp.RETIRE_MARKER)))
         self.assert_main_intact()
 
     def test_op_checks_site_pcs_and_schedules_restart(self):
@@ -242,10 +277,34 @@ class SchedulerTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.pc = {"ts": time.time(), "inflight": 0, "models_path": "Z:\\ollama\\profiles\\3070"}
-        self.site = site_with(self.tmp, {"medianet7": self.pc}, nodes={"medianet7": {"role": "pc"}, "medianet-x": {"role": "site"}})
+        self.nodes = {"medianet7": {"role": "pc"}, "medianet-x": {"role": "site"}}
+        self.site = site_with(self.tmp, {"medianet7": self.pc}, nodes=self.nodes)
+        self.store = os.path.join(self.tmp, "ollama")
+        os.makedirs(os.path.join(self.store, "profiles", "3070"))
+        self.mid = put_model(self.store, "qwen3:4b", [500, int(2.5 * GB)])
+        fsp.run({"action": "add", "profile": "3070", "model": "qwen3:4b"}, self.store)
+        self.patches = [mock.patch.object(fsp, "site_store", return_value=self.store), mock.patch.object(fsp, "check_not_root_disk")]
+        for x in self.patches:
+            x.start()
 
     def tearDown(self):
+        for x in self.patches:
+            x.stop()
         shutil.rmtree(self.tmp)
+
+    def pcdir(self, pc="medianet7"):
+        return os.path.join(self.store, "profiles", "pc-" + pc)
+
+    def retiring_set(self, pc="medianet7"):
+        fsp.run({"action": "pc_own", "pc": pc, "seed": "3070"}, self.store)
+        fsp.run({"action": "pc_group", "pc": pc}, self.store)
+        self.assertTrue(os.path.isfile(os.path.join(self.pcdir(pc), fsp.RETIRE_MARKER)))
+
+    @staticmethod
+    def settle():
+        for t in threading.enumerate():
+            if t.name.startswith("pc-profile-delete-"):
+                t.join(10)
 
     def jobs(self):
         return [j for j in self.site.jobs.values() if j["node"] == "medianet7"]
@@ -291,7 +350,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(fpp.node_fields(self.site, "medianet7")["profile_restart"]["state"], "restarting")
         self.pc["models_path"] = "Z:\\ollama\\profiles\\pc-medianet7"
         fpp.tick(self.site, "medianet7")
-        self.assertEqual(fpp.node_fields(self.site, "medianet7"), {})
+        self.assertEqual(fpp.node_fields(self.site, "medianet7"), {"pc_sets": fpp.CAPABILITY})
         self.assertNotIn("medianet7", self.site.meta[fpp.META_KEY])
 
     def test_retries_then_gives_up(self):
@@ -304,6 +363,7 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual(len(self.jobs()), fpp.MAX_TRIES)
 
     def test_sync_delivers_the_job_and_state_frame_shows_it(self):
+        self.retiring_set()
         fpp.schedule(self.site, "medianet7", "group")
         self.pc["models_path"] = "Z:\\ollama\\profiles\\pc-medianet7"
         self.site.fst = SimpleNamespace(_read=lambda: {"nodes": {"medianet7": {"role": "pc", "status": "approved", "serve_url": "http://192.168.1.107:11434"}}},
@@ -312,9 +372,71 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual([j["type"] for j in r["jobs"]], ["update_agent"])
         n = next(x for x in self.site.state_frame()["nodes"] if x["name"] == "medianet7")
         self.assertEqual(n["profile_restart"]["want"], "group")
+        self.assertTrue(os.path.isdir(self.pcdir()))                   # still there while the PC runs from it
         self.site.sync("medianet7", {"models_path": "Z:\\ollama\\profiles\\3070", "models": [], "gpus": []})
+        self.settle()
         n = next(x for x in self.site.state_frame()["nodes"] if x["name"] == "medianet7")
         self.assertNotIn("profile_restart", n)
+        self.assertEqual(n["pc_sets"], fpp.CAPABILITY)
+        self.assertFalse(os.path.exists(self.pcdir()))                 # deleted once the PC moved to its group
+        self.assertTrue(os.path.isfile(blob(self.store, self.mid["layers"][0]["digest"])))
+        self.assertTrue(os.path.isfile(os.path.join(self.store, "profiles", "3070", "manifests", "registry.ollama.ai", "library", "qwen3", "4b")))
+
+    def test_group_waits_while_the_pc_runs_from_its_folder(self):
+        self.retiring_set()
+        self.pc["models_path"] = "Z:\\ollama\\profiles\\pc-medianet7"
+        fpp.schedule(self.site, "medianet7", "group")
+        self.site.eligibility = lambda name: (False, "customer session", None)
+        fpp.tick(self.site, "medianet7")
+        fpp.sweep(self.site, force=True)
+        self.settle()
+        self.assertTrue(os.path.isdir(self.pcdir()))
+        self.assertEqual(fpp.node_fields(self.site, "medianet7")["profile_restart"]["state"], "waiting")
+
+    def test_group_deletes_when_pc_left_or_offline_a_day(self):
+        self.retiring_set()
+        self.retiring_set("medianet9")
+        fpp.schedule(self.site, "medianet9", "group")          # not enrolled any more: still accepted for group
+        with self.assertRaises(KeyError):
+            fpp.schedule(self.site, "medianet9", "own")
+        self.pc["models_path"] = "Z:\\ollama\\profiles\\pc-medianet7"
+        fpp.schedule(self.site, "medianet7", "group")
+        fpp.sweep(self.site, force=True)
+        self.settle()
+        self.assertFalse(os.path.exists(self.pcdir("medianet9")))
+        self.assertTrue(os.path.isdir(self.pcdir()))                   # online, enrolled: waits for its restart
+        self.pc["ts"] = time.time() - fpp.OFFLINE_DELETE_S - 5
+        fpp.sweep(self.site)                                           # throttled: nothing yet
+        self.settle()
+        self.assertTrue(os.path.isdir(self.pcdir()))
+        fpp.sweep(self.site, force=True)
+        self.settle()
+        self.assertFalse(os.path.exists(self.pcdir()))
+        self.assertEqual(self.site.meta[fpp.META_KEY], {})
+
+    def test_delete_failure_is_retried(self):
+        self.retiring_set()
+        fpp.schedule(self.site, "medianet7", "group")
+        with mock.patch.object(fsp, "delete_pc", side_effect=OSError("stale NFS handle")):
+            fpp.tick(self.site, "medianet7")
+            self.settle()
+        ent = self.site.meta[fpp.META_KEY]["medianet7"]
+        self.assertEqual(ent["state"], "delete_failed")
+        fpp.tick(self.site, "medianet7")                               # within RETRY_S: not again
+        self.settle()
+        self.assertTrue(os.path.isdir(self.pcdir()))
+        ent["failed_at"] -= fpp.RETRY_S + 1
+        fpp.tick(self.site, "medianet7")
+        self.settle()
+        self.assertFalse(os.path.exists(self.pcdir()))
+
+    def test_cancelled_return_is_never_deleted(self):
+        self.retiring_set()
+        fsp.run({"action": "pc_own", "pc": "medianet7", "seed": "3070"}, self.store)    # cancel: marker removed
+        self.site.meta.setdefault(fpp.META_KEY, {})["medianet7"] = {"want": "group", "since": time.time()}
+        fpp.tick(self.site, "medianet7")
+        self.settle()
+        self.assertTrue(os.path.isdir(os.path.join(self.pcdir(), "manifests")))
 
     def test_meta_persists(self):
         fpp.schedule(self.site, "medianet7", "own")
@@ -349,6 +471,8 @@ class SiteApiTest(unittest.TestCase):
                     st, j = call("POST", "/v1/pcs/medianet7/restart-when-idle", {"want": "own"})
                     self.assertEqual((st, j["want"], j["state"]), (200, "own", "waiting"))
                     self.assertEqual(call("POST", "/v1/pcs/nobody/restart-when-idle", {"want": "own"})[0], 404)
+                    self.assertEqual(call("POST", "/v1/pcs/medianet9/restart-when-idle", {"want": "group"})[0], 200)   # left the site
+                    self.assertEqual(call("POST", "/v1/pcs/bad..name/restart-when-idle", {"want": "group"})[0], 404)
                     self.assertEqual(call("POST", "/v1/pcs/medianet7/restart-when-idle", {"want": "now"})[0], 400)
                 finally:
                     srv.shutdown()
@@ -358,19 +482,22 @@ class SiteApiTest(unittest.TestCase):
 
 # ---------------------------------------------------------------- hub matrix + routes
 MEMBERS = [
-    {"name": "medianet2", "node_id": "n2", "online": True, "vram_gb": 4.0, "gpu": "GTX 1650", "inflight": 0,
+    {"name": "medianet2", "node_id": "n2", "pc_sets": 1, "online": True, "vram_gb": 4.0, "gpu": "GTX 1650", "inflight": 0,
      "models_path": "Z:\\ollama\\profiles\\1660", "models": [{"name": "qwen3:1.7b", "size": int(1.4 * GB)}]},
-    {"name": "medianet7", "node_id": "n7", "online": True, "vram_gb": 8.0, "inflight": 1, "customer_active": False,
+    {"name": "medianet7", "node_id": "n7", "pc_sets": 1, "online": True, "vram_gb": 8.0, "inflight": 1, "customer_active": False,
      "models_path": "Z:\\ollama\\profiles\\3070", "pc_models": [{"name": "qwen3:4b", "size": int(2.5 * GB)}],
      "profile_restart": {"want": "own", "state": "waiting", "reason": "a request is in flight"}},
-    {"name": "medianet9", "node_id": "n9", "online": False, "vram_gb": 8.0, "models_path": "Z:\\ollama\\profiles\\pc-medianet9"},
+    {"name": "medianet9", "node_id": "n9", "pc_sets": 1, "online": False, "vram_gb": 8.0, "models_path": "Z:\\ollama\\profiles\\pc-medianet9"},
     {"name": "medianet 1", "node_id": "gizmo:medianet 1", "online": None},
-    {"name": "pc-105", "node_id": "n105", "online": True, "vram_gb": 8.0},
+    {"name": "medianet4", "node_id": "n4", "pc_sets": 1, "online": True, "vram_gb": 8.0, "inflight": 0,
+     "models_path": "Z:\\ollama\\profiles\\pc-medianet4", "profile_restart": {"want": "group", "state": "restarting"}},
+    {"name": "pc-105", "node_id": "n105", "pc_sets": 1, "online": True, "vram_gb": 8.0},
 ]
 INV = {**SITE_INV, "profiles": {**SITE_INV["profiles"],
                                 "pc-medianet7": {"vram_mb": 8192, "models": [{"name": "qwen3:4b", "size": int(2.5 * GB)},
                                                                              {"name": "gemma3:1b", "size": int(0.8 * GB)}]},
-                                "pc-medianet9": {"vram_mb": 8192, "models": []}}}
+                                "pc-medianet9": {"vram_mb": 8192, "models": []},
+                                "pc-medianet4": {"vram_mb": 8192, "retiring": True, "models": [{"name": "gemma3:1b", "size": int(0.8 * GB)}]}}}
 STATE = {"medianet-vm": {"members": MEMBERS}}
 
 
@@ -382,7 +509,7 @@ class PcMatrixTest(unittest.TestCase):
 
     def test_columns(self):
         ids = list(self.cols)
-        self.assertEqual(ids[-4:], ["pc-medianet2", "pc-medianet7", "pc-medianet9", "pc-pc-105"])
+        self.assertEqual(ids[-5:], ["pc-medianet2", "pc-medianet7", "pc-medianet9", "pc-medianet4", "pc-pc-105"])
         self.assertIn("cafe-1660", ids)
         self.assertIn("cafe-3070", ids)
         self.assertNotIn("cafe-pc-medianet7", ids)                    # a PC set is never a group column
@@ -429,6 +556,27 @@ class PcMatrixTest(unittest.TestCase):
         c = next(x for x in mc.build_matrix([], lambda u: {}, STATE, UPSTREAM, inv)["columns"] if x["id"] == "pc-medianet9")
         self.assertEqual((c["follows"], c["profile"], c["folder"]), ("group", "3070", "pc-medianet9"))
         self.assertTrue(c["applies_at_restart"])
+
+    def test_returning_to_group(self):
+        c = self.cols["pc-medianet4"]
+        self.assertEqual((c["follows"], c["own"], c["retiring"], c["profile"]), ("returning", False, True, "3070"))
+        self.assertTrue(c["applies_at_restart"])
+        self.assertIn("returning to group cafe-3070 (applies at next restart)", c["note"])
+        self.assertFalse(c["manageable"])
+        self.assertTrue(c["can_own"])                              # = cancel
+        self.assertFalse(c["can_group"])
+        self.assertTrue(self.rows["qwen3:4b"]["cells"]["pc-medianet4"]["installed"])     # cells show its group's set
+        moved = [{**MEMBERS[4], "models_path": "Z:\\ollama\\profiles\\3070"}]
+        c = mc.build_matrix([], lambda u: {}, {"medianet-vm": {"members": moved}}, UPSTREAM, INV)["columns"][-1]
+        self.assertFalse(c["applies_at_restart"])
+        self.assertIn("being deleted", c["note"])
+
+    def test_old_site_controller(self):
+        old = [{k: v for k, v in MEMBERS[0].items() if k != "pc_sets"}]
+        c = mc.build_matrix([], lambda u: {}, {"medianet-vm": {"members": old}}, UPSTREAM, INV)["columns"][-1]
+        self.assertFalse(c["site_supports"])
+        self.assertFalse(c["can_own"])
+        self.assertEqual(c["note"], mc.TOO_OLD)
 
     def test_no_inventory(self):
         c = next(x for x in mc.build_matrix([], lambda u: {}, STATE, UPSTREAM, None)["columns"] if x["id"] == "pc-medianet2")
@@ -517,6 +665,36 @@ class PcRoutesTest(unittest.TestCase):
             self.assertEqual(c.post("/gpu/models/pc-profile", json={"pc": "medianet5", "mode": "own"}).status_code, 404)
         self.assertEqual(len(self.fleet.queued), 2)
 
+    def test_retiring_set_is_frozen_and_own_cancels(self):
+        with self.client() as c:
+            r = c.post("/gpu/models/install", json={"pc": "medianet4", "model": "qwen3:1.7b"})
+            self.assertEqual(r.status_code, 409)
+            self.assertIn("returning to its group", r.json()["error"])
+            self.assertEqual(c.post("/gpu/models/remove", json={"pc": "medianet4", "model": "gemma3:1b", "confirm": True}).status_code, 409)
+            self.assertTrue(c.post("/gpu/models/pc-profile", json={"pc": "medianet4", "mode": "group", "confirm": True}).json()["already"])
+            r = c.post("/gpu/models/pc-profile", json={"pc": "medianet4", "mode": "own"})
+            self.assertEqual(r.status_code, 202, r.text)
+            self.assertEqual(self.fleet.queued[-1]["args"], {"action": "pc_own", "pc": "medianet4", "seed": "3070"})   # cancel
+        self.assertEqual(len(self.fleet.queued), 1)
+
+    def test_old_site_gets_a_clear_409_and_vm_rejection_is_mapped(self):
+        old = [{k: v for k, v in m.items() if k != "pc_sets"} for m in MEMBERS]
+        with mock.patch.object(FakeGpu, "state", {"medianet-vm": {"members": old}}):
+            with self.client() as c:
+                for path, body in (("/gpu/models/pc-profile", {"pc": "medianet2", "mode": "own"}),
+                                   ("/gpu/models/install", {"pc": "medianet7", "model": "qwen3:1.7b"})):
+                    r = c.post(path, json=body)
+                    self.assertEqual(r.status_code, 409)
+                    self.assertTrue(r.json()["site_too_old"])
+                    self.assertIn("too old for per-PC sets", r.json()["error"])
+        self.assertFalse(self.fleet.queued)
+        with self.client() as c:                                   # capability reported, but the VM still rejected it
+            jid = c.post("/gpu/models/pc-profile", json={"pc": "medianet2", "mode": "own"}).json()["job"]
+            q = self.fleet.queued[-1]
+            self.fleet.cmds[q["id"]].update(status="failed", result={"ok": False, "error": "rejected: profile_model needs action add, remove or list (got 'pc_own')"})
+            j = c.get(f"/gpu/models/jobs/{jid}").json()
+        self.assertEqual((j["state"], j["error"]), ("failed", mc.TOO_OLD))
+
     def test_lan_only(self):
         for host, hdr in (("10.0.0.5", {}), ("127.0.0.1", {"CF-Connecting-IP": "1.2.3.4"}), ("192.168.1.20", {"host": "ollama.beinno.com"})):
             with self.client(host) as c:
@@ -528,7 +706,7 @@ class PcRoutesTest(unittest.TestCase):
         with self.client() as c:
             m = c.get("/gpu/models/matrix").json()
         pcs = [x for x in m["columns"] if x["kind"] == "cafe_pc"]
-        self.assertEqual([x["pc"] for x in pcs], ["medianet2", "medianet7", "medianet9", "pc-105"])
+        self.assertEqual([x["pc"] for x in pcs], ["medianet2", "medianet7", "medianet9", "medianet4", "pc-105"])
         self.assertNotIn("_cols", m)
 
 
