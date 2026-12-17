@@ -34,12 +34,15 @@ Read-only here (with where to change it)
 
 import asyncio
 import json
+import logging
 import os
 import re
 import subprocess
 import time
 
 import host_models as hmod
+
+log = logging.getLogger(__name__)
 
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 SECRET_KEY_RE = re.compile(r"(?i)token|secret|passw|key|cred|auth")
@@ -426,6 +429,20 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
     from fastapi import Request
     from fastapi.responses import JSONResponse
     import fleet_remote as fr
+
+    # The wizard owns only its new routes/tables. Existing setting handlers
+    # below remain the source of truth for legacy settings.
+    try:
+        import fleet_settings_wizard
+        db_path = getattr(events, "db_path", os.path.join(hmod.state_dir(), "events.db"))
+        fleet_settings_wizard.register(app, state, events, db_path, refuse, who, matrix_fn, fleet_state_fn, site_node_fn)
+    except Exception as e:  # noqa: BLE001
+        try:
+            from fleet_nas_jobs import scrub_text
+            detail = scrub_text(f"{type(e).__name__}: {e}")
+        except Exception:  # noqa: BLE001
+            detail = type(e).__name__
+        log.error("fleet_settings_wizard not mounted: %s", detail)
 
     def fst():
         return fleet_state_fn() if fleet_state_fn else getattr(app.state, "fleet", None)
