@@ -3,10 +3,15 @@ Starts a real front (subprocess) with a fake local backend and a fake peer front
 import json, os, socket, subprocess, sys, tempfile, threading, time, unittest, http.server, urllib.request, urllib.error
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_PORTS = set()
 def _free():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    while True:
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        if port not in _PORTS:
+            _PORTS.add(port)
+            return port
 
 
 FRONT, LOCAL, PEER = _free(), _free(), _free()
@@ -25,7 +30,9 @@ def _srv(host, port, name, state):
                 self._send(200, {"host": name, "gpus": [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "utilization_pct": 0,
                                  "memory_used_mb": 500, "memory_total_mb": 24576, "temperature_c": 40}],
                                  "leased": False, "models": [{"name": "qwen2.5:7b", "size": 4683087332}]})
-            elif self.path.startswith("/api/ps"): self._send(200, {"models": []})
+            elif self.path.startswith("/api/ps"):
+                self._send(200, {"models": [{"name": "qwen2.5:7b", "size": 4683087332,
+                                                "size_vram": 4683087332}]})
             elif self.path.startswith("/api/tags"): self._send(200, {"models": [{"name": "qwen2.5:7b", "size": 4683087332}]})
             else: self._send(200, {})
         def do_POST(self):
@@ -55,6 +62,8 @@ class YieldRouting(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp()
         cls.force = os.path.join(cls.tmp, "force")
+        state_dir = os.path.join(cls.tmp, "state")
+        os.makedirs(state_dir)
         hosts = [{"name": "selfhost", "url": f"http://127.0.0.1:{FRONT}",
                   "user_yield": {"enabled": True, "sustain_s": 0, "minutes": 15, "force_file": cls.force}},
                  {"name": "peer", "url": f"http://127.0.0.2:{PEER}"}]
@@ -65,7 +74,10 @@ class YieldRouting(unittest.TestCase):
         cls.peer = _srv("127.0.0.2", PEER, "peer", {})
         env = {**os.environ, "OLLAMA_UPSTREAM": f"http://127.0.0.1:{LOCAL}", "ENABLE_GPU_ROUTE": "1", "FLEET_SELF_NAME": "selfhost",
                "FLEET_HOSTS_FILE": hf, "JEV_PORT": str(FRONT), "JEV_HOST": "127.0.0.1", "JEV_EVENT_DB": os.path.join(cls.tmp, "e.db"),
-               "GPU_POLL_INTERVAL": "1", "JEV_V1_MAX_WAIT": "4", "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192"}
+               "GPU_POLL_INTERVAL": "1", "JEV_V1_MAX_WAIT": "4", "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192",
+               "FLEET_STATE_DIR": state_dir}
+        from tests.fake_local_gpu import install as fake_local_gpu
+        fake_local_gpu(cls.tmp, env)
         cls.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "ollama_front.py")], cwd=HERE, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):

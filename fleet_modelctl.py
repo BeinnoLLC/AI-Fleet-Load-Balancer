@@ -769,6 +769,10 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
         ok, why = write_allowed(req.client.host if req.client else "", req.headers)
         return None if ok else JSONResponse({"ok": False, "error": why}, status_code=403)
 
+    def read_refuse(req):
+        ok, why = manage_allowed(req.client.host if req.client else "", req.headers)
+        return None if ok else JSONResponse({"ok": False, "error": why}, status_code=403)
+
     def view(j):
         cid = j.get("_site_cmd")
         if cid and j["state"] == "running":
@@ -1197,7 +1201,7 @@ def register(app, state: dict, upstream: str, events=None, client_factory=None, 
     try:  # Settings tab: GET /gpu/settings, POST /gpu/settings/{id} (same LAN guard, matrix and client)
         import fleet_settings
         fleet_settings.register(app, state, events, fleet_state_fn=fst, matrix_fn=matrix, refuse=refuse, who=who,
-                                mk_client=mk_client, site_node_fn=site_node)
+                                mk_client=mk_client, site_node_fn=site_node, read_refuse=read_refuse)
     except Exception as e:  # noqa: BLE001
         print(f"fleet_settings: NOT mounted: {e}", flush=True)
     return jobs

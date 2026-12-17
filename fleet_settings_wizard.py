@@ -1,0 +1,734 @@
+"""Settings wizard routes and persistence.
+
+All probes are read-only.  Mutating routes are mounted with the caller's
+existing LAN/same-origin/CSRF guard.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import sys
+from pathlib import Path
+
+from fastapi import Request
+
+import host_models
+import fleet_pins
+import fleet_nas_jobs
+
+NOT_COLLECTED = "not collected"
+DEFAULT_ROOTS = ("/media", "/mnt", "/home", "/")
+DENIED_ROOTS = ("/proc", "/sys", "/dev")
+USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|(?:[0-9]{1,3}\.){3}[0-9]{1,3})$")
+
+
+def state_dir():
+    return host_models.state_dir()
+
+
+def settings_path():
+    return os.path.join(state_dir(), "settings_wizard.json")
+
+
+def credentials_path():
+    return os.path.join(state_dir(), "credentials.json")
+
+
+def allowed_roots():
+    raw = os.environ.get("FLEET_SETTINGS_ALLOWED_ROOTS")
+    return tuple(x.strip() for x in raw.split(",") if x.strip()) if raw else DEFAULT_ROOTS
+
+
+def _inside(path, root):
+    try:
+        return os.path.commonpath((path, root)) == root
+    except ValueError:
+        return False
+
+
+def validate_directory(path, roots=None):
+    if not isinstance(path, str) or "\0" in path or not os.path.isabs(path):
+        raise ValueError("path must be an absolute directory without NUL bytes")
+    # Resolving the complete path also rejects traversal and symlink escapes
+    # when a deployment narrows the configurable roots.
+    real = os.path.realpath(path)
+    roots = tuple(os.path.realpath(r) for r in (roots or allowed_roots()))
+    if not any(_inside(real, r) for r in roots):
+        raise ValueError("path is outside the allowed roots")
+    if any(_inside(real, d) for d in DENIED_ROOTS):
+        raise ValueError("path is under a denied system directory")
+    if not os.path.exists(real):
+        raise ValueError("path does not exist")
+    if not os.path.isdir(real):
+        raise ValueError("path is not a directory")
+    return real
+
+
+def list_directories(path, roots=None, limit=500):
+    real = validate_directory(path, roots)
+    rows = []
+    try:
+        entries = os.scandir(real)
+    except OSError as e:
+        raise ValueError(f"directory is not readable: {type(e).__name__}") from e
+    with entries:
+        for ent in entries:
+            try:
+                if not ent.is_dir(follow_symlinks=False) and not ent.is_symlink():
+                    continue
+                target = os.path.realpath(ent.path)
+                # Do not present a link that cannot itself be browsed safely.
+                try:
+                    validate_directory(ent.path, roots)
+                except ValueError:
+                    continue
+                rows.append({"name": ent.name, "path": target, "is_symlink": ent.is_symlink(),
+                             "readable": os.access(target, os.R_OK | os.X_OK)})
+            except OSError:
+                continue
+    rows.sort(key=lambda x: x["name"].casefold())
+    parent = os.path.dirname(real)
+    try:
+        parent = validate_directory(parent, roots)
+    except ValueError:
+        parent = None
+    return {"path": real, "parent": parent, "directories": rows[:limit], "truncated": len(rows) > limit}
+
+
+def parse_disks(lsblk_doc, findmnt_doc):
+    mounts = {}
+
+    def walk_mount(rows):
+        for r in rows or []:
+            if isinstance(r, dict):
+                src = r.get("source")
+                if src:
+                    mounts[src] = {k: r.get(k) for k in ("target", "source", "fstype", "size", "avail", "use%")}
+                walk_mount(r.get("children"))
+    walk_mount((findmnt_doc or {}).get("filesystems"))
+    out = []
+
+    def walk(rows, parent=None):
+        for r in rows or []:
+            if not isinstance(r, dict):
+                continue
+            row = {k: r.get(k) for k in ("name", "path", "size", "type", "fstype", "label", "uuid", "mountpoints", "model")}
+            row["parent"] = parent
+            row["mount"] = mounts.get(r.get("path"))
+            out.append(row)
+            walk(r.get("children"), r.get("path"))
+    walk((lsblk_doc or {}).get("blockdevices"))
+    return out
+
+
+def probe_disks(runner=subprocess.run):
+    try:
+        a = runner(["lsblk", "--json", "-b", "-o", "NAME,PATH,SIZE,TYPE,FSTYPE,LABEL,UUID,MOUNTPOINTS,MODEL"],
+                   capture_output=True, text=True, timeout=5, check=True)
+        b = runner(["findmnt", "--json", "-o", "TARGET,SOURCE,FSTYPE,SIZE,AVAIL,USE%"],
+                   capture_output=True, text=True, timeout=5, check=True)
+        return {"disks": parse_disks(json.loads(a.stdout), json.loads(b.stdout))}
+    except Exception as e:  # noqa: BLE001
+        return {"error": f"{type(e).__name__}: disk probe failed", "disks": []}
+
+
+def _read_json(path, default):
+    try:
+        data = json.load(open(path, encoding="utf-8"))
+        return data if isinstance(data, dict) else default
+    except (OSError, ValueError):
+        return default
+
+
+def _atomic_json(path, value, mode=0o600):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    if os.path.isfile(path):
+        shutil.copy2(path, path + ".bak")
+    fd, tmp = tempfile.mkstemp(prefix=".settings-", dir=os.path.dirname(path))
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(value, f, indent=2, sort_keys=True)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        os.chmod(path, mode)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def save_settings(changes):
+    doc = _read_json(settings_path(), {})
+    if "models_root" in changes:
+        doc["models_root"] = validate_directory(changes["models_root"])
+    if "mount_disks" in changes:
+        if not isinstance(changes["mount_disks"], list) or not all(isinstance(x, str) for x in changes["mount_disks"]):
+            raise ValueError("mount_disks must be a list of device paths")
+        doc["mount_disks"] = sorted(set(changes["mount_disks"]))
+    if "breaker_cooldown" in changes and (isinstance(changes["breaker_cooldown"], bool)
+            or not isinstance(changes["breaker_cooldown"], (int, float))
+            or not 1 <= changes["breaker_cooldown"] <= 86400):
+        raise ValueError("breaker_cooldown must be between 1 and 86400 seconds")
+    if "usage_preload" in changes and not isinstance(changes["usage_preload"], bool):
+        raise ValueError("usage_preload must be boolean")
+    if "preload_lead_time" in changes and (isinstance(changes["preload_lead_time"], bool)
+            or not isinstance(changes["preload_lead_time"], int)
+            or not 0 <= changes["preload_lead_time"] <= 1440):
+        raise ValueError("preload_lead_time must be an integer between 0 and 1440 minutes")
+    if "machine_drain" in changes:
+        drain = changes["machine_drain"]
+        if not isinstance(drain, bool) and not (isinstance(drain, dict)
+                and all(isinstance(k, str) and k and isinstance(v, bool) for k, v in drain.items())):
+            raise ValueError("machine_drain must be boolean or a machine-to-boolean map")
+    if "memory_guard_percent" in changes:
+        guard = changes["memory_guard_percent"]
+        values = guard.values() if isinstance(guard, dict) else (guard,)
+        if (not isinstance(guard, (int, float, dict)) or isinstance(guard, bool)
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 50 <= v <= 90 for v in values)):
+            raise ValueError("memory_guard_percent must be between 50 and 90")
+    for key in ("breaker_cooldown", "usage_preload", "preload_lead_time", "machine_drain", "memory_guard_percent", "nas_hub"):
+        if key in changes:
+            doc[key] = changes[key]
+    _atomic_json(settings_path(), doc)
+    return doc
+
+
+def credential_targets():
+    import fleet_settings
+    names = []
+    try:
+        names = [h.get("name") for h in fleet_settings.read_fleet_hosts() if h.get("name")]
+    except Exception:  # noqa: BLE001
+        pass
+    return ["nas"] + sorted(set(names))
+
+
+def public_credentials():
+    raw = _read_json(credentials_path(), {})
+    return {k: {"username": str(v.get("username") or ""), "has_password": bool(v.get("password")),
+                "method": v.get("method") or "ssh"}
+            for k, v in raw.items() if k in credential_targets() and isinstance(v, dict)}
+
+
+def save_credential(target, username, password, method="ssh"):
+    if target not in credential_targets():
+        raise ValueError("unknown target")
+    if not USER_RE.fullmatch(str(username or "")):
+        raise ValueError("invalid username")
+    if method not in ("ssh", "smb"):
+        raise ValueError("method must be ssh or smb")
+    doc = _read_json(credentials_path(), {})
+    old = doc.get(target) if isinstance(doc.get(target), dict) else {}
+    doc[target] = {"username": str(username or ""), "password": str(password) if password is not None else old.get("password", ""),
+                   "method": method}
+    _atomic_json(credentials_path(), doc, 0o600)
+    return public_credentials().get(target)
+
+
+def _validate_connection_name(username, host):
+    if not USER_RE.fullmatch(str(username or "")):
+        raise ValueError("invalid username")
+    if not HOST_RE.fullmatch(str(host or "")) or ".." in str(host):
+        raise ValueError("invalid host")
+
+
+def configured_hub_spec():
+    spec = str(os.environ.get("FLEET_MODEL_HUB") or _read_json(settings_path(), {}).get("nas_hub") or "").strip()
+    if not spec:
+        raise ValueError("NAS not configured")
+    if os.path.isabs(spec) and "\0" not in spec:
+        return spec
+    match = re.fullmatch(r"(?:(?P<user>[A-Za-z_][A-Za-z0-9_.-]{0,63})@)?"
+                         r"(?P<host>[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|(?:[0-9]{1,3}\.){3}[0-9]{1,3})"
+                         r":(?P<path>/[^\0\r\n]*)", spec)
+    if not match or ".." in match.group("host"):
+        raise ValueError("invalid NAS hub target")
+    return spec
+
+
+def _scrub(text, password):
+    s = str(text or "")
+    if password:
+        s = s.replace(str(password), "[hidden]")
+    # Defensive: tools should not emit credentials, but do not forward a
+    # token-shaped diagnostic even if a third-party client does.
+    return fleet_nas_jobs.scrub_text(s)
+
+
+def test_credential(target, username, password, method="ssh", runner=subprocess.run, which=shutil.which):
+    if target not in credential_targets():
+        raise ValueError("unknown target")
+    host = target
+    if target == "nas":
+        try:
+            hub = configured_hub_spec()
+        except ValueError:
+            return {"ok": False, "target": target, "method": method, "detail": "NAS not configured"}
+        if ":" not in hub:
+            return {"ok": False, "target": target, "method": method, "detail": "NAS SSH target not configured"}
+        host = hub.split(":", 1)[0].split("@")[-1]
+    _validate_connection_name(username, host)
+    try:
+        if method == "ssh" and which("sshpass"):
+            env = dict(os.environ, SSHPASS=str(password))
+            p = runner(["sshpass", "-e", "ssh", "-o", "BatchMode=no", "-o", "StrictHostKeyChecking=yes",
+                        "-o", "ConnectTimeout=6", f"{username}@{host}", "true"], capture_output=True, text=True,
+                       timeout=8, env=env)
+            detail = _scrub(p.stderr, password) or "connection failed"
+            if "host key verification failed" in str(p.stderr).lower() or "known_hosts" in str(p.stderr).lower():
+                detail = "unknown host key"
+            return {"ok": p.returncode == 0, "target": target, "method": "sshpass",
+                    "detail": "connected" if p.returncode == 0 else detail}
+        if method == "ssh":
+            try:
+                import paramiko
+            except ImportError:
+                return {"ok": False, "target": target, "method": "ssh", "detail": "no SSH password test tool available"}
+            c = paramiko.SSHClient()
+            c.load_system_host_keys()
+            c.set_missing_host_key_policy(paramiko.RejectPolicy())
+            try:
+                c.connect(host, username=username, password=password, timeout=6, auth_timeout=6, banner_timeout=6)
+                return {"ok": True, "target": target, "method": "paramiko", "detail": "connected"}
+            except paramiko.ssh_exception.SSHException as e:
+                if "not found in known_hosts" in str(e).lower():
+                    return {"ok": False, "target": target, "method": "paramiko", "detail": "unknown host key"}
+                raise
+            finally:
+                c.close()
+        if method == "smb" and which("smbclient"):
+            fd, auth = tempfile.mkstemp(prefix="fleet-smb-auth-")
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    f.write(f"username = {username}\npassword = {password}\n")
+                p = runner(["smbclient", "-L", host, "-A", auth], capture_output=True, text=True, timeout=8)
+                return {"ok": p.returncode == 0, "target": target, "method": "smbclient",
+                        "detail": "connected" if p.returncode == 0 else _scrub(p.stderr, password) or "connection failed"}
+            finally:
+                try:
+                    os.unlink(auth)
+                except OSError:
+                    pass
+        return {"ok": False, "target": target, "method": method, "detail": "no SMB password test tool available"}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "target": target, "method": method, "detail": "connection timed out"}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "target": target, "method": method, "detail": _scrub(f"{type(e).__name__}: {e}", password)}
+
+
+def build_models_overview(devices=None, strata=None):
+    out = []
+    for d in devices or []:
+        device = d.get("id") or d.get("name") or NOT_COLLECTED
+        gpus = d.get("gpus") or []
+        if not gpus:
+            gpus = [{"index": 0}]
+        installed = d.get("models") if isinstance(d.get("models"), list) else NOT_COLLECTED
+        if isinstance(installed, list):
+            installed = [dict(x) if isinstance(x, dict) else {"name": str(x), "size": None} for x in installed]
+        loaded = d.get("loaded_models") if isinstance(d.get("loaded_models"), list) else NOT_COLLECTED
+        if isinstance(loaded, list):
+            loaded = [x if isinstance(x, dict) else {"name": str(x), "size": NOT_COLLECTED,
+                                                     "size_vram": NOT_COLLECTED} for x in loaded]
+        for g in gpus:
+            total = g.get("vram_total_mb", g.get("memory_total_mb", NOT_COLLECTED))
+            used = g.get("memory_used_mb", g.get("vram_used_mb", NOT_COLLECTED))
+            card_models = installed
+            if isinstance(installed, list):
+                card_models = []
+                for model in installed:
+                    row = dict(model)
+                    size = row.get("size") or row.get("size_bytes")
+                    allowed, reason = fleet_pins.validate_pin(size, total, 0)
+                    row["fit"] = allowed if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 \
+                        and isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0 else None
+                    row["fit_reason"] = reason
+                    card_models.append(row)
+            out.append({"device": device, "gpu_index": g.get("index", 0), "gpu_name": g.get("name", NOT_COLLECTED),
+                        "vram_total_mb": total if total is not None else NOT_COLLECTED,
+                        "vram_used_mb": used if used is not None else NOT_COLLECTED,
+                        "installed_models": card_models, "loaded_models": loaded,
+                        "strata_assignments": d.get("strata_assignments", NOT_COLLECTED),
+                        "source": d.get("model_inventory_source") or d.get("source") or NOT_COLLECTED,
+                        "observed_at": d.get("model_inventory_at") or d.get("observed_at") or NOT_COLLECTED})
+    return {"devices": out, "source": "fleet telemetry" if out else NOT_COLLECTED,
+            "observed_at": time.time() if out else NOT_COLLECTED,
+            "strata_front": strata if isinstance(strata, dict) and strata else NOT_COLLECTED}
+
+
+def copy_models_from_hub(model_hub, hub_spec, store_target, refs, known_targets, progress=lambda _: None):
+    """Plan, digest-gate and space-gate a hub copy before applying anything."""
+    refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in refs]
+    fleet_nas_jobs.validate_target(store_target, known_targets)
+    src = model_hub.Node(hub_spec, model_hub.ssh_opts())
+    dst = model_hub.host_node(store_target)
+    plan = model_hub.plan_models(src, dst, refs)
+    for item in plan:
+        manifest = item.get("manifest")
+        if not manifest:
+            continue
+        for digest, _size in model_hub.manifest_blobs(manifest):
+            rel = "blobs/" + model_hub.blob_name(digest)
+            if dst.size(rel) is not None and dst.sha256(rel) != model_hub.digest_hex(digest):
+                item["digest_mismatch"] = True
+    df = dst.run(["df", "-PB1", "--output=avail", dst.root], timeout=8)
+    free = None
+    if df.returncode == 0:
+        try:
+            free = int(df.stdout.splitlines()[-1].strip())
+        except (ValueError, IndexError):
+            pass
+    fleet_nas_jobs.validate_copy_plan(plan, free)
+    progress(10)
+    result = model_hub.apply_plan(src, dst, plan, log=lambda _: None)
+    if result.get("failed"):
+        raise RuntimeError(str(result["failed"][0][1])[:300])
+    result["outcomes"] = [{"ref": p["ref"], "state": p["state"], "reason": p.get("reason") or ""}
+                          for p in plan]
+    progress(100)
+    return result
+
+
+def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, fleet_state_fn=None, site_node_fn=None,
+             read_refuse=None):
+    from fastapi.responses import JSONResponse
+    import fleet_settings
+
+    fleet_pins.init(db_path)
+    jobs = fleet_nas_jobs.Jobs(db_path, events=events)
+
+    def bad_json(message, status=400):
+        return JSONResponse({"ok": False, "error": fleet_nas_jobs.scrub_text(message)}, status_code=status)
+
+    async def body(req):
+        try:
+            x = await req.json()
+            return x if isinstance(x, dict) else None
+        except Exception:  # noqa: BLE001
+            return None
+
+    def audit(req, detail):
+        if events:
+            events.log("settings", path=str(req.url.path), client=who(req) if who else None,
+                       why=fleet_nas_jobs.scrub_text(detail))
+
+    @app.get("/gpu/settings/wizard")
+    async def wizard_get(request: Request):
+        denied = (read_refuse or refuse)(request)
+        if denied is not None:
+            return denied
+        cfg = _read_json(settings_path(), {})
+        placement = state.get("placement")
+        routing_live = placement.live_status() if placement is not None else {
+            "breaker_states": NOT_COLLECTED, "drained_machines": NOT_COLLECTED,
+            "reservations": NOT_COLLECTED, "active_pins": NOT_COLLECTED,
+            "last_rebalance_decision": NOT_COLLECTED,
+        }
+        return {"settings": cfg, "credentials": public_credentials(), "credential_targets": credential_targets(),
+                "nas_configured": bool(os.environ.get("FLEET_MODEL_HUB") or cfg.get("nas_hub")),
+                "routing_live": routing_live}
+
+    @app.post("/gpu/settings/wizard")
+    async def wizard_save(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        try:
+            saved = save_settings(data)
+        except (ValueError, OSError) as e:
+            return bad_json(str(e))
+        audit(request, "wizard settings saved")
+        return {"ok": True, "settings": saved}
+
+    @app.get("/gpu/settings/fs/list")
+    async def fs_list(request: Request, path: str):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        try:
+            return list_directories(path)
+        except ValueError as e:
+            return bad_json(str(e))
+
+    @app.get("/gpu/settings/fs/disks")
+    async def fs_disks(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        return probe_disks()
+
+    @app.get("/gpu/settings/creds")
+    async def creds_get(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        return {"credentials": public_credentials(), "targets": credential_targets()}
+
+    @app.post("/gpu/settings/creds/test")
+    async def creds_test(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        try:
+            return test_credential(data.get("target"), data.get("username"), data.get("password"), data.get("method", "ssh"))
+        except ValueError as e:
+            return bad_json(str(e))
+
+    @app.post("/gpu/settings/creds/save")
+    async def creds_save(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        try:
+            pub = save_credential(data.get("target"), data.get("username"), data.get("password"), data.get("method", "ssh"))
+        except (ValueError, OSError) as e:
+            return bad_json(str(e))
+        audit(request, f"credentials saved for {data.get('target')}")
+        return {"ok": True, "credential": pub}
+
+    async def overview():
+        gpu = state.get("gpu")
+        devices = gpu.snapshot() if gpu else []
+        data = build_models_overview(devices, fleet_settings.strata_info())
+        for card in data["devices"]:
+            installed = card["installed_models"] if isinstance(card["installed_models"], list) else []
+            card["suggestions"] = fleet_pins.suggestions(
+                {"vram_total_mb": card["vram_total_mb"]}, installed)
+        return data
+
+    @app.get("/gpu/settings/models/overview")
+    async def models_overview(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        return await overview()
+
+    @app.get("/gpu/settings/pins")
+    async def pins_get(request: Request, active_only: bool = True):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        return {"pins": fleet_pins.list_pins(db_path, active_only)}
+
+    @app.post("/gpu/settings/pins")
+    async def pins_add(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        ov = await overview()
+        try:
+            requested_gpu = int(data.get("gpu"))
+        except (TypeError, ValueError):
+            return bad_json("gpu must be an integer")
+        card = None
+        for candidate in ov["devices"]:
+            if candidate["device"] != data.get("host"):
+                continue
+            try:
+                candidate_gpu = int(candidate["gpu_index"])
+            except (KeyError, TypeError, ValueError):
+                return bad_json("GPU not collected")
+            if candidate_gpu == requested_gpu:
+                card = candidate
+                break
+        if not card:
+            return bad_json("host/GPU not found", 404)
+        models = card["installed_models"] if isinstance(card["installed_models"], list) else []
+        mr = next((x for x in models if isinstance(x, dict) and (x.get("name") or x.get("model")) == data.get("model")), None)
+        size = (mr or {}).get("size") or (mr or {}).get("size_bytes")
+        try:
+            sizes = {(x.get("name") or x.get("model")): (x.get("size") or x.get("size_bytes"))
+                     for x in models if isinstance(x, dict)}
+            existing_sizes = [sizes.get(x["model"]) for x in fleet_pins.active_pins(
+                db_path, host=data.get("host"), gpu=requested_gpu)]
+            if any(not isinstance(x, (int, float)) or isinstance(x, bool) or x <= 0 for x in existing_sizes):
+                raise ValueError("size not collected for an active pin")
+            pin = fleet_pins.add_pin(
+                db_path, data.get("host"), requested_gpu, data.get("model"),
+                kind=data.get("kind", "always"), reason=data.get("reason"), source="settings",
+                size_bytes=size, vram_mb=card["vram_total_mb"],
+                existing_pins_bytes=sum(existing_sizes),
+            )
+        except (ValueError, TypeError) as e:
+            return bad_json(str(e), 409)
+        audit(request, f"GPU pin added {pin['id']} {pin['host']}:{pin['gpu']} {pin['model']} ({pin['kind']})")
+        return {"ok": True, "pin": pin}
+
+    @app.post("/gpu/settings/pins/remove")
+    async def pins_remove(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        try:
+            fleet_pins.release_pin(
+                db_path, data.get("id"), data.get("host"), data.get("gpu"), data.get("model"),
+                data.get("released_reason") or "released from settings",
+            )
+        except (ValueError, TypeError) as e:
+            return bad_json(str(e), 404)
+        audit(request, "GPU pin removed (history retained)")
+        return {"ok": True}
+
+    def known_nas_targets():
+        targets = {}
+        def allowed_name(name):
+            return isinstance(name, str) and fleet_nas_jobs.TARGET_RE.fullmatch(name) \
+                and not fleet_nas_jobs.IP_RE.fullmatch(name)
+
+        try:
+            for host in fleet_settings.read_fleet_hosts():
+                name = host.get("name")
+                if allowed_name(name):
+                    targets[name] = {"kind": "host", "store_target": name}
+        except (OSError, ValueError, TypeError):
+            pass
+        gpu = state.get("gpu")
+        snapshots = gpu.snapshot() if gpu else []
+        controller = site_node_fn() if site_node_fn else "medianet-vm"
+        for device in snapshots:
+            name = device.get("name") or device.get("id")
+            if not allowed_name(name) or isinstance(device.get("members"), list):
+                continue
+            targets[name] = {"kind": "host", "store_target": name}
+            for card in device.get("gpus") or []:
+                index = card.get("index") if isinstance(card, dict) else None
+                if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
+                    targets[f"{name}:g{index}"] = {"kind": "host", "store_target": name, "gpu_index": index}
+        # Cafe PCs are admitted only from the controller's reported member
+        # inventory. Names that merely look like Medianet PCs are not trusted.
+        # FleetMonitor stores pushed controller members on its live state
+        # entry; snapshot() intentionally exposes only host-level fields.
+        members = ((gpu.state.get(controller) or {}).get("members") or []) if gpu else []
+        targets.pop(controller, None)
+        for member in members:
+            pc = member.get("name") if isinstance(member, dict) else None
+            if allowed_name(pc):
+                targets[pc] = {"kind": "medianet_pc", "via_controller": True, "pc": pc}
+        return targets
+
+    @app.get("/gpu/settings/nas/targets")
+    async def nas_targets(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        targets = known_nas_targets()
+        return {"targets": [{"id": name, **meta} for name, meta in sorted(targets.items())]}
+
+    def runner(job, progress):
+        # Home copies reuse model_hub's digest-aware planner.  Medianet never
+        # receives a direct connection: queue only the signed controller op.
+        target = job.get("target")
+        if job["kind"] == "update":
+            refs = fleet_settings.read_models_txt()
+            if not refs:
+                raise RuntimeError("no models configured in models.txt")
+            refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in refs]
+            hub_spec = configured_hub_spec()
+            env = dict(os.environ)
+            env["FLEET_MODEL_HUB"] = hub_spec
+            proc = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "fleet", "model_hub.py"),
+                                   "pull", *refs], capture_output=True, text=True, timeout=86400, env=env)
+            if proc.returncode:
+                raise RuntimeError("model_hub update failed: " + (proc.stderr.strip()[-300:] or f"exit {proc.returncode}"))
+            from fleet import model_hub
+            hub = model_hub.Node(hub_spec, model_hub.ssh_opts())
+            outcomes = [{"ref": ref, "state": "available" if hub.read_text(model_hub.manifest_rel(ref)) else "missing"}
+                        for ref in refs]
+            missing = [row["ref"] for row in outcomes if row["state"] != "available"]
+            if missing:
+                raise RuntimeError("update completed without hub manifests for: " + ", ".join(missing))
+            progress(100)
+            return {"outcomes": outcomes, "work": "model_hub pull completed"}
+        meta = fleet_nas_jobs.validate_target(target, known_nas_targets()) if target else None
+        if meta and meta.get("kind") == "medianet_pc":
+            models = [fleet_nas_jobs.validate_model_ref(model) for model in job["models"]]
+            f = fleet_state_fn() if fleet_state_fn else None
+            if f is None:
+                raise RuntimeError("Medianet controller unavailable")
+            pc = meta.get("pc") or target
+            for i, model in enumerate(models):
+                f.queue_command(site_node_fn() if site_node_fn else "medianet-vm", "profile_model",
+                                {"action": "add", "profile": f"pc-{pc}", "model": model},
+                                3600, by="settings-nas")
+                progress((i + 1) * 100 / max(1, len(models)))
+            return {"queued_via": "medianet-vm"}
+        from fleet import model_hub
+        stores = model_hub.kv_map(os.environ.get("FLEET_MODEL_STORES", ""), ";")
+        store_target = meta.get("store_target") or target
+        if store_target not in stores:
+            raise RuntimeError("target has no FLEET_MODEL_STORES mapping")
+        return copy_models_from_hub(
+            model_hub, configured_hub_spec(), store_target, job["models"], known_nas_targets(), progress
+        )
+
+    @app.post("/gpu/settings/nas/update")
+    async def nas_update(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        try:
+            configured_hub_spec()
+        except ValueError:
+            return bad_json("NAS not configured", 409)
+        j = jobs.create("update", runner=runner)
+        return JSONResponse({"ok": True, "job": j}, status_code=202)
+
+    @app.post("/gpu/settings/nas/push")
+    async def nas_push(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None or not isinstance(data.get("models"), list) or not data["models"]:
+            return bad_json("target and non-empty models[] required")
+        try:
+            fleet_nas_jobs.validate_target(data.get("target"), known_nas_targets())
+            models = [fleet_nas_jobs.validate_model_ref(ref) for ref in data["models"]]
+        except ValueError as e:
+            return bad_json(str(e))
+        j = jobs.create("push", data.get("target"), models, runner=runner)
+        return JSONResponse({"ok": True, "job": j}, status_code=202)
+
+    @app.get("/gpu/settings/nas/jobs")
+    async def nas_jobs(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        return {"jobs": jobs.list()}
+
+    @app.get("/gpu/settings/nas/jobs/{jid}")
+    async def nas_job(jid: str, request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        try:
+            return jobs.get(jid)
+        except KeyError:
+            return bad_json("unknown job", 404)

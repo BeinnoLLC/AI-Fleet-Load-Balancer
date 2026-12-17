@@ -12,6 +12,7 @@ strata_upstream.txt.local
 hub-*.pem
 hub-key.pem
 fleet-state/
+fleet-state/credentials.json
 
 # secrets / local fleet state (never commit)
 fleet_hosts.json

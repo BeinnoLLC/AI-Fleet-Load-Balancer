@@ -452,6 +452,7 @@ class HostHealth:
     probe_ts: Optional[float] = None
     loaded: set = field(default_factory=set)
     loaded_exact: Optional[set] = None  # exact variants from /api/ps (None: never probed)
+    loaded_rows: list = field(default_factory=list)  # measured /api/ps rows; size_vram is required for spill decisions
 
 
 class HealthRegistry:
@@ -581,6 +582,7 @@ class HealthRegistry:
                 if r.status_code != 200:
                     raise RuntimeError(f"/api/ps answered {r.status_code}")
                 models = (r.json() or {}).get("models") or []
+                h.loaded_rows = [dict(m) for m in models if isinstance(m, dict)]
                 h.loaded = {model_key(m.get("name") or m.get("model")) for m in models if isinstance(m, dict)} - {None}
                 h.loaded_exact = {variant_key(m.get("name") or m.get("model")) for m in models if isinstance(m, dict)} - {None}
                 h.probe_ms = round((time.monotonic() - t0) * 1000, 1)
@@ -591,6 +593,7 @@ class HealthRegistry:
                 h.probe_ts = time.time()
                 h.loaded = set()
                 h.loaded_exact = set()
+                h.loaded_rows = []
                 self.record_failure(key, f"{type(exc).__name__}: {exc}"[:200], source="probe")
         await asyncio.gather(*(one(*t) for t in targets), return_exceptions=True)
 
