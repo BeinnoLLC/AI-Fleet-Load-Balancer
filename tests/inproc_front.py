@@ -27,6 +27,7 @@ class FakeHost:
         self.reply = reply
         self.ps_models = list(ps_models or [])
         self.used_mb, self.yielded, self.response_status = float(used_mb), bool(yielded), int(response_status)
+        self.temperature_c = 45.0
         self.served_by, self.served_header = served_by, served_header
         rows = [{"name": m, "size": s, "digest": "sha256:x"} for m, s in models.items()]
         outer = self
@@ -53,7 +54,7 @@ class FakeHost:
             def do_GET(self):
                 if self.path.startswith("/gpu/status"):
                     return self._send(200, {"gpus": [{"index": 0, "name": gpu[0], "utilization_pct": 1.0, "memory_used_mb": outer.used_mb,
-                                                      "memory_total_mb": float(gpu[1]), "temperature_c": 45.0}],
+                                                      "memory_total_mb": float(gpu[1]), "temperature_c": outer.temperature_c}],
                                             "models": rows, "num_parallel": 2, "yielded": outer.yielded,
                                             "yield_until": time.time() + 600 if outer.yielded else None})
                 if self.path.startswith("/api/ps"):
@@ -98,6 +99,8 @@ def build(monkeypatch, tmp_path, hosts, env=None):
     """(app, state, events db path) for a hub front over hosts (fleet_hosts.json entries)."""
     import event_log
     import ollama_front
+    import gpu_monitor
+    import user_gpu
     db = str(tmp_path / "events.db")
 
     class TmpEventLog(event_log.EventLog):
@@ -105,10 +108,17 @@ def build(monkeypatch, tmp_path, hosts, env=None):
             super().__init__(db_path)
 
     monkeypatch.setattr(event_log, "EventLog", TmpEventLog)
+    async def fake_local_gpus():
+        return [{"index": 0, "name": "NVIDIA GeForce RTX 3090", "memory_total_mb": 16384,
+                 "memory_used_mb": 500, "memory_free_mb": 15884, "temperature_c": 45,
+                 "utilization_pct": 1.0}]
+    monkeypatch.setattr(gpu_monitor, "read_local_gpus", fake_local_gpus)
+    monkeypatch.setattr(user_gpu, "read_gpu_procs", lambda: [])
+    monkeypatch.setattr(user_gpu, "display_gpu_indexes", lambda *a, **k: set())
     hf = tmp_path / "fleet_hosts.json"
     hf.write_text(json.dumps([{"name": "home", "url": "http://127.0.0.1:9", "route": False}] + hosts))
     monkeypatch.delenv("FLEET_STAGING", raising=False)
-    for k, v in {"DEVICE_SELECT": "weakest_capable", "JEV_QUEUE_MAX_WAIT": "5",
+    for k, v in {"DEVICE_SELECT": "weakest_capable", "JEV_QUEUE_MAX_WAIT": "5", "JEV_PROXY_CONCURRENCY": "2",
                  "FLEET_STATE_DIR": str(tmp_path / "state"), **(env or {})}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ollama_front, "ENABLE_GPU_ROUTE", True)

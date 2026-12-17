@@ -96,14 +96,24 @@ def test_wizard_settings_change_live_drain_memory_guard_and_breaker_cooldown(mon
         assert placement.setting("load_guard_used_ratio", machine="a", gpu=0) == .90
         assert (await client.post("/gpu/settings/wizard", json={"memory_guard_percent": {"a:0": 95}})).status_code == 400
         a.used_mb = 500
-        await asyncio.sleep(1.1)
+        for _ in range(30):
+            if next(h for h in state["gpu"].snapshot() if h["name"] == "a")["gpus"][0]["memory_used_mb"] == 500:
+                break
+            await asyncio.sleep(.1)
+        else:
+            raise AssertionError("fresh measured VRAM sample never arrived")
         allowed = await chat(client, TINY, "a", .2)
         assert allowed.status_code == 200, allowed.text
 
         for _ in range(3):
             placement.breaker_result("a", 0, False)
         assert (await chat(client, TINY, "a", .2)).status_code == 503
-        await asyncio.sleep(1.1)
+        for _ in range(30):
+            if placement.breaker_state("a", 0) == "probe":
+                break
+            await asyncio.sleep(.1)
+        else:
+            raise AssertionError("breaker cooldown did not expire")
         restored = await chat(client, TINY, "a", .5)
         assert restored.status_code == 200 and placement.breaker_state("a", 0) == "closed"
 
@@ -115,6 +125,27 @@ def test_wizard_settings_change_live_drain_memory_guard_and_breaker_cooldown(mon
         assert live["breaker_states"] != "not collected"
 
     run_front(monkeypatch, tmp_path, [a], scenario)
+
+
+def test_persisted_hot_threshold_changes_front_route(monkeypatch, tmp_path):
+    a = F.FakeHost("a", {TINY: 10_000_000}, gpu=("RTX 3070", 8192))
+    b = F.FakeHost("b", {TINY: 10_000_000}, gpu=("RTX 3090", 24576))
+    a.temperature_c = 75
+
+    async def scenario(client, state, _db):
+        for _ in range(30):
+            if next(h for h in state["gpu"].snapshot() if h["name"] == "a")["gpus"][0]["temperature_c"] == 75:
+                break
+            await asyncio.sleep(.1)
+        placement = state["placement"]
+        placement.set_setting("hot_temp_c", 70)
+        first = await chat(client, TINY, wait=.5)
+        assert first.status_code == 200 and "b" in first.text, first.text
+        placement.set_setting("hot_temp_c", 90)
+        second = await chat(client, TINY, wait=.5)
+        assert second.status_code == 200 and "a" in second.text, second.text
+
+    run_front(monkeypatch, tmp_path, [a, b], scenario, env={"GPU_POLL_INTERVAL": ".2"})
 
 
 def test_reservations_release_on_admission_timeout_and_disconnect(monkeypatch, tmp_path):
@@ -296,7 +327,9 @@ def test_medianet_band_route_through_front(monkeypatch, tmp_path):
                 site_posts = len(site.posts)
                 large_reply = await ask(large)
                 assert large_reply.status_code == 200 and len(site.posts) == site_posts
-                assert "sonic" in large_reply.text or "vulcan-g1" in large_reply.text or "raider" in large_reply.text
+                assert ("sonic" in large_reply.text or "vulcan-g1" in large_reply.text)
+                assert "raider" not in large_reply.text
+                assert "medianet" not in large_reply.text
         finally:
             await F.stop(state)
             for peer in (site, sonic, vulcan, raider):

@@ -118,11 +118,12 @@ def _num(name: str, default: float) -> float:
         return float(default)
 
 
-def knobs() -> dict:
+def knobs(placement=None) -> dict:
+    from fleet_placement import hot_temp_c
     return {
         "enabled": os.environ.get("FLEET_WIDE_ADMISSION", "1") != "0",
         "cold_s_per_gb": _num("FLEET_COLD_LOAD_S_PER_GB", 2.0),
-        "hot_c": _num("FLEET_HOT_TEMP_C", 83.0),
+        "hot_c": hot_temp_c(placement),
         "self_reserve": max(0, int(_num("FLEET_SELF_HERMES_RESERVE", 1))),
         "default_hold_s": _num("FLEET_DEFAULT_HOLD_S", 30.0),
         "pc_slots": max(1, int(_num("FLEET_MEDIANET_PC_SLOTS", 1))),

@@ -1070,6 +1070,8 @@ def _build_app() -> FastAPI:
             state["gpu"] = FleetMonitor(FLEET_HOSTS_FILE, self_name=FLEET_SELF_NAME,
                                          poll_interval=GPU_POLL_INTERVAL, stale_after=GPU_STALE_AFTER,
                                          upstream_url=UPSTREAM)
+            state["gpu"].performance_flags = placement.performance_flags
+            state["gpu"].placement = placement
             state["gpu"].persist_sample = lambda: store.inventory(device_tests.inventory(state["gpu"].snapshot(), {}, {}))
             await state["gpu"].start(state["client"])
             _start_yield_watcher()
@@ -1156,13 +1158,15 @@ def _build_app() -> FastAPI:
                                 except Exception:
                                     loaded = []  # not collected; never fabricate resident models
                             d = {"host": h.get("name"), "name": h.get("name"), "url": h.get("url"),
+                                 **placement.performance_flags(str(h.get("name")), str(h.get("url") or "")),
                                  "gpu": card.get("index", 0), "gpu_name": card.get("name"),
                                  "vram_total_mb": card.get("memory_total_mb"),
                                  "vram_used_mb": card.get("memory_used_mb"), "temperature_c": card.get("temperature_c"),
                                  "online": h.get("online"), "yielded": h.get("yielded"),
                                  "num_parallel": h.get("num_parallel") or 1, "slots": _target_cap(gpu, h.get("url")),
                                  "inflight": gpu.inflight_counts().get(h.get("url"), 0), "loaded": loaded,
-                                 "inventory": [{"name": name, "size": size * 1e9} for name, size in gpu.model_sizes.items()],
+                                 "inventory": [row for row in (h.get("models") or [])
+                                               if isinstance(row, dict) and row.get("name") and row.get("size")],
                                  "kv_type": (gpu.host_cfg(h.get("url")) or {}).get("kv_type") or
                                             (os.environ.get("OLLAMA_KV_CACHE_TYPE") if h.get("is_self") else None)}
                             devices.append(d)
@@ -1411,7 +1415,7 @@ def _build_app() -> FastAPI:
         # Queue time is measured from the request's first enqueue (carried across failover re-picks),
         # never from this builder or a dispatch tick.
         started = enqueued_at if enqueued_at is not None else time.monotonic()
-        k = fleet_admission.knobs()
+        k = fleet_admission.knobs(placement)
         box.update(tier=tier, size_gb=size)
         norm = lambda u: (u or "").rstrip("/")
 
@@ -1435,7 +1439,8 @@ def _build_app() -> FastAPI:
                         circuit = None
                 health_row = getattr(health, "hosts", {}).get(norm(url)) if health is not None else None
                 measured_loaded = list(getattr(health_row, "loaded_rows", []) or [])
-                rows.append({**h, "route": cfg.get("route"), "max_model_gb": cfg.get("max_model_gb"),
+                rows.append({**h, **placement.performance_flags(str(h.get("name")), str(url)),
+                             "route": cfg.get("route"), "max_model_gb": cfg.get("max_model_gb"),
                              "reserved_heavy": cfg.get("reserved_heavy"), "power_rank": cfg.get("power_rank"),
                              "backend": cfg.get("backend"), "ram_offload_mb": cfg.get("ram_offload_mb"),
                              "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
@@ -1683,7 +1688,7 @@ def _build_app() -> FastAPI:
         gpu = state.get("gpu")
         if gpu is None or plan is None:
             return None
-        now, k = time.time(), fleet_admission.knobs()
+        now, k = time.time(), fleet_admission.knobs(placement)
         norm = lambda u: (u or "").rstrip("/")
         snap = {norm(h.get("url")): h for h in gpu.snapshot()}
         report = getattr(plan, "report", None) or {}
@@ -1729,7 +1734,7 @@ def _build_app() -> FastAPI:
                              "hold_retry_after": _hold_retry_after, "refusal_503": _refusal_503}
 
     def _fleet_wide_on() -> bool:
-        return fleet_admission.knobs()["enabled"] and hasattr(state.get("queue"), "acquire_any")
+        return fleet_admission.knobs(placement)["enabled"] and hasattr(state.get("queue"), "acquire_any")
 
     def _self_model_off(model) -> bool:
         """True when fleet/host-models.json disables `model` on THIS front's own machine."""
@@ -2033,7 +2038,7 @@ def _build_app() -> FastAPI:
         gpu = state.get("gpu")
         if gpu is None:
             return []
-        k = fleet_admission.knobs()
+        k = fleet_admission.knobs(placement)
         out = {}
         for h in gpu.snapshot():
             if h.get("is_self"):
@@ -2175,7 +2180,7 @@ def _build_app() -> FastAPI:
         if gpu is not None and key:
             down = {(u or "").rstrip("/") for u in (health.down_urls() if health is not None else set())}
             counts = gpu.inflight_counts()
-            k = fleet_admission.knobs()
+            k = fleet_admission.knobs(placement)
             for h in gpu.snapshot():
                 url = h.get("url")
                 if (not url or h.get("is_self") or h.get("online") is False or url.rstrip("/") in down
@@ -3932,7 +3937,7 @@ def _build_app() -> FastAPI:
             h = next((h for h in gpu.snapshot() if (h.get("url") or "").rstrip("/") == str(target).rstrip("/")), {})
             members = (gpu.state.get(h.get("name")) or {}).get("members")
             size = (gpu.model_sizes.get(model) or gpu.model_sizes.get(f"{model}:latest")) if model else None
-            _s, pcs, _sk = fleet_admission.controller_members(members, model, size, fleet_admission.knobs(),
+            _s, pcs, _sk = fleet_admission.controller_members(members, model, size, fleet_admission.knobs(placement),
                                                               aggregate=h.get("models"), ctx=ctx)
             return pcs[0].get("num_ctx") if pcs else None
 
@@ -3984,7 +3989,7 @@ def _build_app() -> FastAPI:
         _orig_body, _orig_ws = body, with_suppress
         # Fleet-wide admission may grant a different host than the first pick, so the
         # num_ctx variant / native shaping runs once, for the granted host, after admission.
-        fleet_wide_planned = (routed and gpu is not None and fleet_admission.knobs()["enabled"] and not pinned
+        fleet_wide_planned = (routed and gpu is not None and fleet_admission.knobs(placement)["enabled"] and not pinned
                               and not strict_target and not request.headers.get(HOP_HEADER)
                               and hasattr(state.get("queue"), "acquire_any"))
         if fleet_wide_planned:
@@ -4006,6 +4011,7 @@ def _build_app() -> FastAPI:
         request.state.chosen_url = queue_target if target != UPSTREAM else None
         if routed and target != UPSTREAM:
             headers[HOP_HEADER] = "1"
+            headers["X-Fleet-Hot-Temp-C"] = str(fleet_admission.knobs(placement)["hot_c"])
             headers.pop("x-fleet-device-pin", None)
             if zed_req:
                 headers[YIELD_EXEMPT_HEADER] = "1"
@@ -4348,7 +4354,7 @@ def _build_app() -> FastAPI:
                         request.state.site_requeue = True
                     else:
                         emit_route('error')  # this attempt is over; the re-pick is a new route row
-                    ttl = fleet_admission.knobs()["site_refusal_ttl_s"]
+                    ttl = fleet_admission.knobs(placement)["site_refusal_ttl_s"]
                     if refused_model:
                         gpu.note_site_refusal(queue_target, model, ttl)
                     site_name = next((h.get("name") for h in gpu.snapshot()
