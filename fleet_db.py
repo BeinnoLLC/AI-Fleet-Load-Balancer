@@ -262,10 +262,16 @@ def _translate_placeholders(sql: str) -> str:
     while i < end:
         skipped = _skip_quoted(sql, i, end)
         if skipped is not None:
-            out.append(sql[i:skipped])
+            out.append(sql[i:skipped].replace("%", "%%"))
             i = skipped
             continue
-        out.append("%s" if sql[i] == "?" else sql[i])
+        ch = sql[i]
+        if ch == "?":
+            out.append("%s")
+        elif ch == "%":
+            out.append("%%")
+        else:
+            out.append(ch)
         i += 1
     return "".join(out)
 
@@ -367,28 +373,53 @@ class PGCursor:
                     match = _TABLE_IN_INSERT.match(translated)
                     if match and self.connection._integer_id_default(_bare_table(match.group(1))):
                         translated = translated.rstrip().rstrip(";") + " RETURNING id"
-            try:
-                cur = self._ensure()
-                cur.execute(translated, tuple(params or ()))
-                if cur.description is not None:
-                    keys = [d.name for d in cur.description]
-                    raw = cur.fetchall()
-                    self._rows = [Row(keys, vals) for vals in raw]
-                    if (re.match(r"^INSERT\s+INTO\b", translated, re.I)
-                            and re.search(r"\bRETURNING\s+id\s*$", translated, re.I)):
-                        try:
-                            pos = [k.lower() for k in keys].index("id")
-                            self._lastrowid = raw[0][pos] if raw else None
-                        except Exception:
-                            self._lastrowid = None
-                self._rowcount = cur.rowcount
-                create = _TABLE_IN_CREATE.match(translated)
-                if create and not self.connection.readonly:
-                    self.connection._ensure_id_default(_bare_table(create.group(1)))
-                return self
-            except Exception:
-                self.connection._safe_rollback()
-                raise
+            is_read = bool(re.match(r"^(?:SELECT|WITH|EXPLAIN|SHOW)\b", translated, re.I))
+            is_write = not is_read
+            for attempt in (0, 1):
+                try:
+                    if self.connection._conn.closed:
+                        if self.connection._dirty:
+                            raise psycopg.OperationalError("connection closed mid-transaction")
+                        self.connection._reconnect()
+                        self._cursor = None
+                    cur = self._ensure()
+                    if self.connection._dirty:
+                        with self.connection._conn.transaction():
+                            cur.execute(translated, tuple(params or ()))
+                    else:
+                        cur.execute(translated, tuple(params or ()))
+                    if cur.description is not None:
+                        keys = [d.name for d in cur.description]
+                        raw = cur.fetchall()
+                        self._rows = [Row(keys, vals) for vals in raw]
+                        if (re.match(r"^INSERT\s+INTO\b", translated, re.I)
+                                and re.search(r"\bRETURNING\s+id\s*$", translated, re.I)):
+                            try:
+                                pos = [k.lower() for k in keys].index("id")
+                                self._lastrowid = raw[0][pos] if raw else None
+                            except Exception:
+                                self._lastrowid = None
+                    self._rowcount = cur.rowcount
+                    if is_write:
+                        self.connection._dirty = True
+                    elif not self.connection._dirty:
+                        self.connection._safe_rollback()
+                    create = _TABLE_IN_CREATE.match(translated)
+                    if create and not self.connection.readonly:
+                        self.connection._ensure_id_default(_bare_table(create.group(1)))
+                    return self
+                except (psycopg.OperationalError, psycopg.InterfaceError):
+                    if attempt == 0 and not self.connection._dirty:
+                        self._cursor = None
+                        self.connection._reconnect()
+                        continue
+                    if not self.connection._dirty:
+                        self.connection._safe_rollback()
+                    raise
+                except Exception:
+                    if not self.connection._dirty:
+                        self.connection._safe_rollback()
+                    raise
 
     def executemany(self, sql: str, seq_of_params: Iterable[Sequence[Any]]):
         with self.connection._lock:
@@ -399,15 +430,36 @@ class PGCursor:
                 translated = self.connection._ignore_sql(translated)
             if re.search(r"\bDO\s+UPDATE\s+SET\b", translated, re.I):
                 translated = _qualify_conflict_update(translated)
-            try:
-                cur = self._ensure()
-                cur.executemany(translated, [tuple(p or ()) for p in seq_of_params])
-                self._rowcount = cur.rowcount
-                self._lastrowid = None
-                return self
-            except Exception:
-                self.connection._safe_rollback()
-                raise
+            rows_params = [tuple(p or ()) for p in seq_of_params]
+            for attempt in (0, 1):
+                try:
+                    if self.connection._conn.closed:
+                        if self.connection._dirty:
+                            raise psycopg.OperationalError("connection closed mid-transaction")
+                        self.connection._reconnect()
+                        self._cursor = None
+                    cur = self._ensure()
+                    if self.connection._dirty:
+                        with self.connection._conn.transaction():
+                            cur.executemany(translated, rows_params)
+                    else:
+                        cur.executemany(translated, rows_params)
+                    self._rowcount = cur.rowcount
+                    self._lastrowid = None
+                    self.connection._dirty = True
+                    return self
+                except (psycopg.OperationalError, psycopg.InterfaceError):
+                    if attempt == 0 and not self.connection._dirty:
+                        self._cursor = None
+                        self.connection._reconnect()
+                        continue
+                    if not self.connection._dirty:
+                        self.connection._safe_rollback()
+                    raise
+                except Exception:
+                    if not self.connection._dirty:
+                        self.connection._safe_rollback()
+                    raise
 
     def _take(self, n: int) -> list[Row]:
         out = self._rows[self._pos:self._pos + n]
@@ -444,25 +496,36 @@ class PGConnection:
         self.schema = schema
         self.readonly = readonly
         self._lock = threading.RLock()
+        self._dirty = False
         kw = dict(kwargs)
-        if "conninfo" in kw:
-            kw["connect_timeout"] = max(1, int(math.ceil(connect_timeout)))
-        else:
-            kw["connect_timeout"] = max(1, int(math.ceil(connect_timeout)))
+        kw["connect_timeout"] = max(1, int(math.ceil(connect_timeout)))
         kw["application_name"] = "ai-fleet-load-balancer"
-        self._conn = psycopg.connect(**kw, autocommit=True)
+        self._connect_kw = kw
         self.row_factory = None
+        self._conn = self._open()
+
+    def _open(self):
+        conn = psycopg.connect(**self._connect_kw, autocommit=True)
         try:
-            with self._conn.cursor() as c:
+            with conn.cursor() as c:
                 c.execute("SET search_path TO %s, public" % self.schema)
-                if readonly:
+                if self.readonly:
                     c.execute("SET default_transaction_read_only = on")
                 else:
                     c.execute("CREATE SCHEMA IF NOT EXISTS %s" % self.schema)
-            self._conn.autocommit = False
+            conn.autocommit = False
+            return conn
         except Exception:
-            self._conn.close()
+            conn.close()
             raise
+
+    def _reconnect(self):
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        self._dirty = False
+        self._conn = self._open()
 
     def _safe_rollback(self):
         try:
@@ -488,10 +551,12 @@ class PGConnection:
     def commit(self):
         with self._lock:
             self._conn.commit()
+            self._dirty = False
 
     def rollback(self):
         with self._lock:
             self._conn.rollback()
+            self._dirty = False
 
     def close(self):
         with self._lock:
@@ -536,7 +601,10 @@ class PGConnection:
         try:
             with self._conn.cursor() as c:
                 c.execute(q, (table, table))
-                return [Row([d.name for d in c.description], vals) for vals in c.fetchall()]
+                rows = [Row([d.name for d in c.description], vals) for vals in c.fetchall()]
+            if not self._dirty:
+                self._safe_rollback()
+            return rows
         except Exception:
             self._safe_rollback()
             raise

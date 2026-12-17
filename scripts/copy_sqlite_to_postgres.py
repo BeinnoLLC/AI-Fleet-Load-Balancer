@@ -43,8 +43,13 @@ DEFAULT_BADGES = os.path.join("fleet-state", "badges.db")
 DEFAULT_QUALITY = "~/.local/state/openjev-fleet/quality.db"
 
 EVENT_HEAVY_TABLES = ("events", "health_samples", "inventory_snapshots")
-EVENT_SMALL_TABLES = ("test_runs", "telemetry_snapshots", "pc_model_lists", "schema_version",
-                      "diagnostic_batches", "flood_runs", "flood_requests")
+EVENT_SMALL_TABLES = (
+    "test_runs", "telemetry_snapshots", "pc_model_lists", "schema_version",
+    "diagnostic_batches", "flood_runs", "flood_requests",
+    "gpu_pins", "nas_jobs", "placement_breakers", "placement_decisions",
+    "placement_not_fits", "placement_reservations", "placement_residency",
+    "placement_settings", "placement_usage",
+)
 BADGE_TABLES = ("meta", "req_hour", "pair", "perf", "streak", "health_hour", "tests", "awards")
 QUALITY_TABLES = ("requests", "feedback")
 
@@ -103,6 +108,37 @@ TABLE_DDL = {
              device_source TEXT, served_by_header TEXT, shed_why TEXT, false_busy TEXT,
              inventory_verdict TEXT, inventory_detail TEXT, detail_json TEXT)""",
         "CREATE INDEX IF NOT EXISTS flood_requests_run ON events.flood_requests(run_id, idx)",
+        """CREATE TABLE IF NOT EXISTS events.gpu_pins(
+             id BIGSERIAL PRIMARY KEY, host TEXT, gpu INTEGER, model TEXT, kind TEXT,
+             reason TEXT, created_at DOUBLE PRECISION, expires_at DOUBLE PRECISION,
+             released_at DOUBLE PRECISION, released_reason TEXT, source TEXT)""",
+        """CREATE TABLE IF NOT EXISTS events.nas_jobs(
+             id TEXT PRIMARY KEY, kind TEXT, target TEXT, models_json TEXT, state TEXT,
+             progress DOUBLE PRECISION, error TEXT, result_json TEXT,
+             created_at DOUBLE PRECISION, updated_at DOUBLE PRECISION)""",
+        """CREATE TABLE IF NOT EXISTS events.placement_breakers(
+             host TEXT, gpu INTEGER, failures INTEGER, state TEXT, opened_at DOUBLE PRECISION,
+             probe_claimed INTEGER, reason TEXT, updated_at DOUBLE PRECISION,
+             PRIMARY KEY (host, gpu))""",
+        """CREATE TABLE IF NOT EXISTS events.placement_decisions(
+             id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION, kind TEXT, model TEXT, host TEXT,
+             gpu INTEGER, decision TEXT, reason TEXT)""",
+        """CREATE TABLE IF NOT EXISTS events.placement_not_fits(
+             id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION, host TEXT, gpu INTEGER, model TEXT,
+             num_ctx INTEGER, size BIGINT, size_vram BIGINT, reason TEXT)""",
+        """CREATE TABLE IF NOT EXISTS events.placement_reservations(
+             id BIGSERIAL PRIMARY KEY, host TEXT, gpu INTEGER, model TEXT,
+             created_at DOUBLE PRECISION, expires_at DOUBLE PRECISION,
+             released_at DOUBLE PRECISION, released_reason TEXT)""",
+        """CREATE TABLE IF NOT EXISTS events.placement_residency(
+             host TEXT, gpu INTEGER, model TEXT, loaded_at DOUBLE PRECISION,
+             last_used_at DOUBLE PRECISION, PRIMARY KEY (host, gpu, model))""",
+        """CREATE TABLE IF NOT EXISTS events.placement_settings(
+             scope TEXT, target TEXT, key TEXT, value_json TEXT, updated_at DOUBLE PRECISION,
+             PRIMARY KEY (scope, target, key))""",
+        """CREATE TABLE IF NOT EXISTS events.placement_usage(
+             id BIGSERIAL PRIMARY KEY, ts DOUBLE PRECISION, caller TEXT, model TEXT,
+             hour INTEGER, host TEXT, duration_ms DOUBLE PRECISION, load_ms DOUBLE PRECISION)""",
     ),
     "badges": (
         "CREATE TABLE IF NOT EXISTS badges.meta(k TEXT PRIMARY KEY, v TEXT)",
@@ -165,6 +201,11 @@ SEQUENCES = (
     ("events", "pc_model_lists"),
     ("events", "flood_runs"),
     ("events", "flood_requests"),
+    ("events", "gpu_pins"),
+    ("events", "placement_decisions"),
+    ("events", "placement_not_fits"),
+    ("events", "placement_reservations"),
+    ("events", "placement_usage"),
     ("quality", "feedback"),
 )
 
@@ -214,7 +255,7 @@ def _copy_cell(value) -> str:
     if value is None:
         return "\\N"
     if isinstance(value, (bytes, bytearray, memoryview)):
-        return "\\x" + bytes(value).hex()
+        return "\\\\x" + bytes(value).hex()
     return (str(value).replace("\\", "\\\\").replace("\t", "\\t")
             .replace("\n", "\\n").replace("\r", "\\r"))
 
@@ -225,7 +266,11 @@ def copy_table(pg, source: sqlite3.Connection, schema: str, table: str, chunk: i
         return 0
     src_cols = _source_columns(source, table)
     dst_cols = _target_columns(pg, schema, table)
-    columns = [c for c in src_cols if c in set(dst_cols)]
+    dst_set = set(dst_cols)
+    missing = [c for c in src_cols if c not in dst_set]
+    if missing:
+        raise RuntimeError(f"Unmapped columns in {schema}.{table}: {missing}")
+    columns = [c for c in src_cols if c in dst_set]
     if not columns:
         return 0
     select = "SELECT %s FROM %s" % (", ".join(_qi(c) for c in columns), _qi(table))
@@ -303,34 +348,56 @@ def verify(pg, sources: dict[str, str], selected: list[tuple[str, str]]) -> list
 
 def selection(only: str) -> list[tuple[str, str]]:
     tables: list[tuple[str, str]] = []
+    # Copy badges before events so a live run never advances the badge cursor past events.
+    if only in ("all", "badges", "fast"):
+        tables.extend(("badges", t) for t in BADGE_TABLES)
+    if only in ("all", "quality", "fast"):
+        tables.extend(("quality", t) for t in QUALITY_TABLES)
     if only in ("all", "events", "fast", "heavy"):
         if only in ("all", "events", "fast"):
             tables.extend(("events", t) for t in EVENT_SMALL_TABLES)
         if only in ("all", "events", "heavy"):
             tables.extend(("events", t) for t in EVENT_HEAVY_TABLES)
-    if only in ("all", "badges", "fast"):
-        tables.extend(("badges", t) for t in BADGE_TABLES)
-    if only in ("all", "quality", "fast"):
-        tables.extend(("quality", t) for t in QUALITY_TABLES)
     return tables
 
 
+def _source_tables(conn: sqlite3.Connection) -> list[str]:
+    return [r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    )]
+
+
 def copy_database(db: str, events_db: str, badges_db: str, quality_db: str,
-                  only: str = "all", truncate: bool = False, do_verify: bool = False) -> dict:
+                  only: str = "all", truncate: bool = False, do_verify: bool = False,
+                  allow_truncate_live: bool = False) -> dict:
+    if truncate and not allow_truncate_live and fleet_db.postgres_enabled():
+        raise RuntimeError(
+            "Refusing to --truncate while FLEET_DB_BACKEND=postgres is active; "
+            "stop the service and unset FLEET_DB_BACKEND or pass --allow-truncate-live."
+        )
     selected = selection(only)
     sources = {
         "events": os.path.abspath(os.path.expanduser(events_db)),
         "badges": os.path.abspath(os.path.expanduser(badges_db)),
         "quality": os.path.abspath(os.path.expanduser(quality_db)),
     }
-    pg = _connect(db)
-    copied: dict[str, int] = {}
+    selected_schemas = {sc for sc, _ in selected}
+    conns = {schema: _sqlite(path) for schema, path in sources.items() if os.path.exists(path)}
     try:
-        create_schemas(pg)
-        if truncate:
-            truncate_tables(pg, selected)
-        conns = {schema: _sqlite(path) for schema, path in sources.items() if os.path.exists(path)}
+        for schema in selected_schemas:
+            src = conns.get(schema)
+            if src is None:
+                continue
+            known = set(SOURCE_TABLES[schema])
+            unknown = [t for t in _source_tables(src) if t not in known]
+            if unknown:
+                raise RuntimeError(f"Unmapped SQLite tables in {schema}: {unknown}")
+        pg = _connect(db)
+        copied: dict[str, int] = {}
         try:
+            create_schemas(pg)
+            if truncate:
+                truncate_tables(pg, selected)
             for schema, table in selected:
                 src = conns.get(schema)
                 if src is None:
@@ -338,14 +405,14 @@ def copy_database(db: str, events_db: str, badges_db: str, quality_db: str,
                     continue
                 n = copy_table(pg, src, schema, table)
                 copied[f"{schema}.{table}"] = n
+            sync_sequences(pg)
+            mismatches = verify(pg, sources, selected) if do_verify else []
+            return {"copied": copied, "mismatches": mismatches}
         finally:
-            for conn in conns.values():
-                conn.close()
-        sync_sequences(pg)
-        mismatches = verify(pg, sources, selected) if do_verify else []
-        return {"copied": copied, "mismatches": mismatches}
+            pg.close()
     finally:
-        pg.close()
+        for conn in conns.values():
+            conn.close()
 
 
 def main(argv=None) -> int:
@@ -356,11 +423,14 @@ def main(argv=None) -> int:
     ap.add_argument("--quality-db", default=DEFAULT_QUALITY)
     ap.add_argument("--only", choices=("all", "events", "badges", "quality", "fast", "heavy"), default="all")
     ap.add_argument("--truncate", action="store_true", help="truncate the selected tables first")
+    ap.add_argument("--allow-truncate-live", action="store_true",
+                    help="allow --truncate even when FLEET_DB_BACKEND=postgres is set in the environment")
     ap.add_argument("--verify", action="store_true", help="compare source and target row counts")
     args = ap.parse_args(argv)
 
     result = copy_database(args.db, args.events_db, args.badges_db, args.quality_db,
-                           only=args.only, truncate=args.truncate, do_verify=args.verify)
+                           only=args.only, truncate=args.truncate, do_verify=args.verify,
+                           allow_truncate_live=args.allow_truncate_live)
     for name, n in result["copied"].items():
         print("%-32s %d rows" % (name, n))
     if args.verify:

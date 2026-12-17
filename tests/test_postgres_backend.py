@@ -271,7 +271,7 @@ def test_copy_sqlite_to_postgres(tmp_path, monkeypatch):
     assert ("quality", "requests") in copy_pg.selection("fast")
 
     result = copy_pg.copy_database("fleet_lb_test", events_db, badges_db, quality_db,
-                                   only="all", truncate=True, do_verify=True)
+                                   only="all", truncate=True, do_verify=True, allow_truncate_live=True)
     assert result["mismatches"] == []
     assert result["copied"]["events.events"] == 5
     assert result["copied"]["quality.requests"] == 2
@@ -288,3 +288,93 @@ def test_copy_sqlite_to_postgres(tmp_path, monkeypatch):
         assert new_id == 6
     finally:
         log2.close()
+
+
+def test_literal_percent_in_like_and_modulo():
+    import fleet_db
+    conn = fleet_db.connect("events", "events.db")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS _test_pct (id INTEGER PRIMARY KEY, name TEXT)")
+        conn.execute("DELETE FROM _test_pct")
+        conn.execute("INSERT INTO _test_pct (id, name) VALUES (?, ?)", (1, "alpha_one"))
+        conn.execute("INSERT INTO _test_pct (id, name) VALUES (?, ?)", (2, "beta_two"))
+        conn.commit()
+        rows = conn.execute("SELECT name FROM _test_pct WHERE name LIKE 'alpha%'").fetchall()
+        assert [r[0] for r in rows] == ["alpha_one"]
+        rows2 = conn.execute("SELECT id FROM _test_pct WHERE id % 2 = ?", (0,)).fetchall()
+        assert [r[0] for r in rows2] == [2]
+        conn.execute("DROP TABLE _test_pct")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_plain_select_does_not_leave_idle_in_transaction():
+    import fleet_db
+    import psycopg
+    conn = fleet_db.connect("events", "events.db")
+    try:
+        conn.execute("SELECT 1").fetchone()
+        assert conn._conn.info.transaction_status == psycopg.pq.TransactionStatus.IDLE
+    finally:
+        conn.close()
+
+
+def test_failed_statement_preserves_prior_writes_in_transaction():
+    import fleet_db
+    conn = fleet_db.connect("events", "events.db")
+    try:
+        conn.execute("CREATE TABLE IF NOT EXISTS _test_sp (id INTEGER PRIMARY KEY, v TEXT)")
+        conn.execute("DELETE FROM _test_sp")
+        conn.commit()
+        conn.execute("INSERT INTO _test_sp (id, v) VALUES (?, ?)", (1, "ok"))
+        with pytest.raises(fleet_db.DB_ERRORS):
+            conn.execute("INSERT INTO _test_sp (id, v) VALUES (?, ?)", (1, "dup"))
+        conn.commit()
+        rows = conn.execute("SELECT id, v FROM _test_sp").fetchall()
+        assert [(r[0], r[1]) for r in rows] == [(1, "ok")]
+        conn.execute("DROP TABLE _test_sp")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_reconnect_after_closed_connection():
+    import fleet_db
+    conn = fleet_db.connect("events", "events.db")
+    try:
+        assert conn.execute("SELECT 42").fetchone()[0] == 42
+        conn._conn.close()
+        assert conn.execute("SELECT 43").fetchone()[0] == 43
+    finally:
+        conn.close()
+
+
+def test_copier_guards_and_ordering(tmp_path, monkeypatch):
+    import sqlite3
+    from scripts import copy_sqlite_to_postgres as copier
+
+    # Badges must come before events
+    sel = copier.selection("all")
+    first_badge = next(i for i, (sc, _) in enumerate(sel) if sc == "badges")
+    first_event = next(i for i, (sc, _) in enumerate(sel) if sc == "events")
+    assert first_badge < first_event
+
+    # Bytea escaping uses double backslash
+    assert copier._copy_cell(b"\xde\xad") == "\\\\xdead"
+
+    # --truncate refused while FLEET_DB_BACKEND=postgres is set
+    with pytest.raises(RuntimeError, match="Refusing to --truncate"):
+        copier.copy_database("fleet_lb_test", str(tmp_path / "e.db"), str(tmp_path / "b.db"),
+                             str(tmp_path / "q.db"), truncate=True)
+
+    # Unknown table in source SQLite fails closed
+    monkeypatch.delenv("FLEET_DB_BACKEND", raising=False)
+    bad_ev = tmp_path / "events.db"
+    c = sqlite3.connect(bad_ev)
+    c.execute("CREATE TABLE mystery_table (id INTEGER PRIMARY KEY)")
+    c.commit()
+    c.close()
+    with pytest.raises(RuntimeError, match="Unmapped SQLite tables"):
+        copier.copy_database("fleet_lb_test", str(bad_ev), str(tmp_path / "b.db"),
+                             str(tmp_path / "q.db"), only="events")
