@@ -388,8 +388,6 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = "yield state not reported"
         elif m.get("leased"):
             why = "leased"
-        elif isinstance(m.get("inflight"), (int, float)) and m["inflight"] >= 1:
-            why = "busy"
         elif (m.get("slow") or m.get("failing") or
               (isinstance(m.get("open_until"), (int, float)) and m["open_until"] > time.time())):
             why = "unhealthy"
@@ -423,6 +421,8 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
                     why = f"{why2} (counting {reclaim / 1024:.1f} GB held by idle models; {_reclaim_note(detail)})"
             elif why and detail and (detail["ps_mb"] or detail["runner_mb"] or detail["estimate"] or m.get("loaded")):
                 why = f"{why} ({_reclaim_note(detail)})"
+        if why is None and isinstance(m.get("inflight"), (int, float)) and m["inflight"] >= 1:
+            why = f"busy (inflight {m['inflight']})"
         if why:
             skipped[name] = Blocker(why, soft or (has_m and fit_reason_transient(why)))
             continue

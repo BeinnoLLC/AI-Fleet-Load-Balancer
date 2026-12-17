@@ -827,7 +827,7 @@ class Site:
                 continue   # no GPU detected (e.g. medianet5): embeddings only, never generation on its CPU
             # Node agents clamp requested context to their configured window.
             # Fit the window they can actually serve, including direct site calls.
-            configured_ctx = self.config_for(vram).get("ctx") if vram else None
+            configured_ctx = self.config_for(vram).get("ctx") if vram and p.get("version") else None
             served_ctx = min(num_ctx, configured_ctx) if num_ctx and configured_ctx else num_ctx
             fits = bool(gb and vram and vram >= self._need_gb(gb, served_ctx))
             if gb and vram and not fits:
