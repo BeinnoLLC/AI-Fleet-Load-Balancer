@@ -40,6 +40,7 @@ import device_select
 import cf_keepalive
 import client_errors
 import fleet_admission
+import fleet_pins
 import fleet_lb
 import host_models
 import fleet_vramfit as vramfit
@@ -972,6 +973,25 @@ def _build_app() -> FastAPI:
     if staging and os.path.realpath(staging_db) == os.path.realpath(DB_PATH):
         raise ValueError("Staging event database must differ from production")
     events = EventLog(staging_db) if staging else EventLog()
+    import fleet_placement
+
+    async def _placement_unload(host: str, model: str):
+        """Unload only (never delete) on the measured host selected by a guard."""
+        gpu = state.get("gpu")
+        row = next((h for h in (gpu.snapshot() if gpu else []) if h.get("name") == host), None)
+        target = UPSTREAM if row and row.get("is_self") else (row or {}).get("url")
+        if not target or not state.get("client"):
+            raise RuntimeError(f"host {host} is not currently addressable")
+        return await state["client"].post(f"{target.rstrip('/')}/api/generate",
+                                          json={"model": model, "keep_alive": 0}, timeout=15)
+
+    placement = fleet_placement.PlacementEngine(events.db_path, event=events.log, unload=_placement_unload)
+    state["placement"] = placement
+    try:
+        from fleet_modelctl import manage_allowed as _placement_manage_allowed
+    except Exception:
+        _placement_manage_allowed = None
+    fleet_placement.install_routes(app, placement, state, _placement_manage_allowed)
     # Prompt/answer quality rows (fleet_quality.py, ~/.local/state/openjev-fleet/quality.db): X-Fleet-Request-Id on
     # every inference response, POST /fleet/feedback, GET /fleet/quality/summary. Writes run in its own thread.
     import fleet_quality
@@ -1113,6 +1133,7 @@ def _build_app() -> FastAPI:
             await state["gpu"].stop()
         if state.get("health"):
             await state["health"].stop()
+        placement.close()
         if state.get("queue"):
             await state["queue"].stop()
         for batch_id in list(batches.tasks):
@@ -1310,15 +1331,30 @@ def _build_app() -> FastAPI:
                              "reserved_heavy": cfg.get("reserved_heavy"), "power_rank": cfg.get("power_rank"),
                              "backend": cfg.get("backend"), "ram_offload_mb": cfg.get("ram_offload_mb"),
                              "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
+                             "vram_used_mb": card.get("memory_used_mb"), "gpu": card.get("index", 0),
                              "temp": max(temps) if temps else None, "cap": _target_cap(gpu, url),
                              "circuit": circuit,
                              "members": members if isinstance(members, list) else None})
             down = {norm(u) for u in (health.down_urls() if health is not None else set())}
+            any_n = {norm(u) for u in (health.loaded_on(model) if (health is not None and model) else set())}
             excluded = {}
             ys = _yield_status() if any(r.get("is_self") for r in rows) else {}
+            explicit_device = fleet_placement.REQUEST_PIN.get()
+            active_model_pins = [p for p in fleet_pins.active_pins(placement.conn) if p["model"] == model] if model else []
             for r in rows:
                 u = norm(r["url"])
-                if r.get("is_self") and ys.get("yielded") and fleet_admission.host_yield_blocks({"yielded": True, "name": r.get("name")}):
+                if explicit_device and explicit_device not in (r.get("name"), r.get("url"), u,
+                                                                 f"{r.get('name')}:{r.get('gpu', 0)}"):
+                    excluded[r["url"]] = "not the explicitly pinned device"
+                elif not explicit_device and active_model_pins and not any(
+                        p["host"] == str(r.get("name")) and p["gpu"] == int(r.get("gpu") or 0)
+                        for p in active_model_pins):
+                    excluded[r["url"]] = "model pinned to another GPU"
+                elif placement.draining(r.get("name")):
+                    excluded[r["url"]] = "draining"
+                elif placement.reservation(str(r.get("name")), int(r.get("gpu") or 0)) and tier != "heavy":
+                    excluded[r["url"]] = "reserved for queued heavy work"
+                elif r.get("is_self") and ys.get("yielded") and fleet_admission.host_yield_blocks({"yielded": True, "name": r.get("name")}):
                     excluded[r["url"]] = f"yielded to its user ({ys.get('yield_reason') or 'user active'})"
                 elif u in failed:
                     excluded[r["url"]] = fleet_admission.ALREADY_FAILED
@@ -1332,6 +1368,17 @@ def _build_app() -> FastAPI:
                     excluded[r["url"]] = "cooling down after an upstream error"
                 elif not r.get("is_self") and not gpu._serve_probe_ok(r["url"], now):
                     excluded[r["url"]] = "serving port unreachable"
+                elif model and size and r.get("vram_total_mb"):
+                    ok, why, _need = placement.fit(r, size * 1e9,
+                                                   num_ctx=(ctx or {}).get("want", 4096),
+                                                   parallel=r.get("num_parallel") or 1,
+                                                   kv_type=r.get("kv_type"),
+                                                   # Admission below owns measured-free/reclaim accounting.  This
+                                                   # front hook is the strict physical-capacity guard: it must never
+                                                   # reject a busy host merely because its current runner occupies VRAM.
+                                                   already_loaded=True)
+                    if not ok:
+                        excluded[r["url"]] = why
             try:
                 bad = {norm(u) for u in mstats.excluded_for(model, [norm(r["url"]) for r in rows if r["url"] not in excluded])}
                 for r in rows:
@@ -1339,7 +1386,6 @@ def _build_app() -> FastAPI:
                         excluded.setdefault(r["url"], "failing this model recently")
             except Exception:
                 pass
-            any_n = {norm(u) for u in (health.loaded_on(model) if (health is not None and model) else set())}
             exact_host = {norm(u) for u in health.loaded_exact_on(sent_host)} if (health is not None and model) else set()
             exact_site = {norm(u) for u in health.loaded_exact_on(sent_site)} if (health is not None and model) else set()
             loaded_set, other_variant = set(), set()
@@ -2251,7 +2297,8 @@ def _build_app() -> FastAPI:
         except Exception:
             models = None  # local Ollama down: routing treats us as declarable-any
         return {"host": socket.gethostname(), "gpus": gpus, "leased": bool(_read_lease()),
-                "models": models, "num_parallel": reported_num_parallel(), **_yield_status()}
+                "models": models, "num_parallel": reported_num_parallel(),
+                "draining": placement.draining(FLEET_SELF_NAME or socket.gethostname()), **_yield_status()}
 
     @app.get("/gpu/lease")
     async def gpu_lease_get():
@@ -3433,6 +3480,7 @@ def _build_app() -> FastAPI:
         fleet_admission.REQUEST_CTX.set(_site_ctx(path, with_suppress) if routed else None)
         fleet_admission.REQUEST_VARIANT.set(_send_variants(path, with_suppress) if routed else None)
         fleet_admission.REQUEST_PATH.set(path if routed else None)
+        fleet_placement.REQUEST_PIN.set((request.headers.get("x-fleet-device-pin") or "").strip() or None)
         hint = {}
         hermes_req = False
         zed_req = False
@@ -3441,6 +3489,9 @@ def _build_app() -> FastAPI:
             had_route = "hermes_route" in with_suppress
             hint = device_select.request_hint(with_suppress, request.headers.get("X-Hermes-Route"))
             caller = (request.headers.get("user-agent", "") + " " + request.headers.get("x-fleet-client", "")).lower()
+            if not getattr(request.state, "placement_usage_recorded", False) and model:
+                placement.record_usage(placement.caller(request.headers), model)
+                request.state.placement_usage_recorded = True
             # NOTE: Hermes detection is client-controlled (X-Hermes-Route, a hermes_route
             # body key, or "hermes" in User-Agent / X-Fleet-Client). It only unlocks the
             # Raider headroom slot kept for Hermes; it is not an access control.
@@ -3764,6 +3815,13 @@ def _build_app() -> FastAPI:
             cap = _target_cap(gpu, queue_target)
             queue = state.get("queue")
             wait_s = _proxy_queue_wait(request)
+            _model_size = gpu.model_sizes.get(model) or gpu.model_sizes.get(f"{model}:latest") if model else None
+            _tier = device_select.infer_tier(model, _model_size, hint)
+            # The placement setting supplies the heavy-tier default.  An explicit
+            # client cap or legacy server env remains a hard operator override.
+            if (_tier == "heavy" and not request.headers.get("X-Client-Max-Wait")
+                    and "JEV_QUEUE_MAX_WAIT" not in os.environ):
+                wait_s = max(wait_s, placement.setting("heavy_wait_s"))
             if getattr(request.state, "queue_deadline", None) is None:
                 request.state.queue_deadline = time.monotonic() + wait_s     # one queue budget per request
             elif getattr(request.state, "requeued", False):
