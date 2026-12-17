@@ -52,6 +52,26 @@ SETTING_SPECS = {
     "preload_keep_alive_s": (float, 900.0, "global"),
 }
 
+
+def hot_temp_c(engine=None, db_path=None):
+    """Live threshold: persisted setting, then environment, then policy default."""
+    if engine is not None:
+        row = engine.conn.execute("SELECT 1 FROM placement_settings WHERE scope='global' AND target='' AND key='hot_temp_c'").fetchone()
+        if row:
+            return float(engine.setting("hot_temp_c"))
+    elif db_path and os.path.isfile(db_path):
+        try:
+            with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as conn:
+                row = conn.execute("SELECT value_json FROM placement_settings WHERE scope='global' AND target='' AND key='hot_temp_c'").fetchone()
+                if row:
+                    return float(json.loads(row[0]))
+        except (sqlite3.Error, OSError, ValueError, TypeError):
+            pass
+    try:
+        return float(os.environ.get("FLEET_HOT_TEMP_C", 83.0))
+    except ValueError:
+        return 83.0
+
 WIZARD_KEYS = {
     "breaker_cooldown_s": "breaker_cooldown",
     "preload_enabled": "usage_preload",
@@ -483,6 +503,30 @@ class PlacementEngine:
         row = self.conn.execute("SELECT MAX(num_ctx) FROM placement_usage WHERE model=?", (model,)).fetchone()
         return int(row[0]) if row and row[0] else 4096
 
+    def performance_flags(self, host: str, url: str = "") -> dict:
+        """Recent measured request outcomes; absent samples are unknown."""
+        try:
+            rows = self.conn.execute(
+                "SELECT status,duration_ms FROM events WHERE kind='request' AND ts>=? "
+                "AND chosen_upstream IN (?,?) AND status IS NOT NULL ORDER BY id DESC LIMIT 20",
+                (self.clock() - 3600, host, url)).fetchall()
+        except sqlite3.Error:
+            rows = []
+        errors = 0
+        for row in rows:
+            if row[0] >= 500:
+                errors += 1
+            else:
+                break
+        durations = [float(r[1]) for r in rows if 200 <= r[0] < 300 and r[1] is not None]
+        limit = float(os.environ.get("FLEET_SLOW_LATENCY_MS", "30000"))
+        breaker_rows = self.conn.execute("SELECT gpu FROM placement_breakers WHERE host=? AND state='open'", (host,)).fetchall()
+        breaker_open = any(self.breaker_state(host, int(row[0])) == "open" for row in breaker_rows)
+        return {"failing": breaker_open or errors >= self.setting("breaker_errors"),
+                "slow": len(durations) >= 3 and sum(durations) / len(durations) >= limit,
+                "latency_ms": sum(durations) / len(durations) if durations else None,
+                "performance_status": "measured" if rows else "not collected"}
+
     def rate_rph(self, model: str, window_s=3600.0) -> float:
         n = self.conn.execute("SELECT COUNT(*) FROM placement_usage WHERE model=? AND ts>=?", (model, self.clock() - window_s)).fetchone()[0]
         return n * 3600.0 / max(1.0, window_s)
@@ -559,7 +603,8 @@ class PlacementEngine:
             elif isinstance(d.get("temperature_c", d.get("temp")), (int, float)) and d.get("temperature_c", d.get("temp")) >= self.setting("hot_temp_c"): why = "hot"
             else:
                 br = self.breaker_state(host, gpu)
-                if br == "open" and not d.get("_breaker_probe_claimed"): why = "tripped"
+                # Background planning cannot consume the one permitted live probe.
+                if br != "closed" and not d.get("_breaker_probe_claimed"): why = "tripped"
             loaded = self._loaded_row(d, model)
             if why is None:
                 ok, why_fit, need = self.fit(d, size_bytes, num_ctx=num_ctx,
@@ -657,7 +702,10 @@ class PlacementEngine:
             if not size:
                 continue
             simulated = [{**d, "vram_used_mb": planned_used[(str(d.get("host") or d.get("name")), _gpu_index(d))]}
-                         for d in devices]
+                         for d in devices if any(_model_name(r) == model for r in
+                                                  (_loaded(d) + list(d.get("inventory") or [])))]
+            if not simulated:
+                continue
             try:
                 choice = self.choose(simulated, model, size, num_ctx=max(self.observed_num_ctx(model),
                                      max(int(d.get("num_ctx") or 4096) for d in simulated)),

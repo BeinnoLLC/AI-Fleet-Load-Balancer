@@ -230,15 +230,56 @@ def test_abandoned_breaker_probe_expires(engine):
     assert engine.breaker_state("v", 0, claim_probe=True) == "probe"
 
 
+def test_background_plans_never_use_unclaimed_breaker_probe(engine):
+    for _ in range(3):
+        engine.breaker_result("v", 0, False)
+    engine.now[0] += engine.setting("breaker_cooldown_s") + 1
+    assert engine.breaker_state("v", 0) == "probe"
+    choice = engine.choose([dev("v")], "m", 2 * GB)
+    assert choice.device is None and "tripped" in choice.reason
+    engine.record_usage("Hermes", "m", now=engine.now[0])
+    engine.record_usage("Hermes", "m", now=engine.now[0] + 1)
+    inventory = dev("v", inventory=[{"name": "m", "size": 2 * GB}])
+    assert engine.expected_preloads([inventory]) == []
+    assert engine.rebalance([inventory]) == []
+    assert engine.breaker_state("v", 0) == "probe"
+
+
+def test_measured_host_history_produces_slow_and_failing(engine):
+    engine.conn.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL, ts_iso TEXT, kind TEXT, chosen_upstream TEXT, status INTEGER, duration_ms REAL)")
+    assert engine.performance_flags("v")["latency_ms"] is None
+    for _ in range(3):
+        engine.breaker_result("breaker-only", 0, False)
+    assert engine.performance_flags("breaker-only")["failing"] is True
+    for i in range(3):
+        engine.conn.execute("INSERT INTO events(ts,ts_iso,kind,chosen_upstream,status,duration_ms) VALUES(?,?,?,?,?,?)",
+                            (engine.now[0] + i, "", "request", "v", 200, 40000))
+    assert engine.performance_flags("v")["slow"] is True
+    for i in range(3):
+        engine.conn.execute("INSERT INTO events(ts,ts_iso,kind,chosen_upstream,status,duration_ms) VALUES(?,?,?,?,?,?)",
+                            (engine.now[0] + i + 3, "", "request", "v", 502, None))
+    assert engine.performance_flags("v")["failing"] is True
+
+
 def test_14_preload_uses_usage_and_respects_fit(engine):
     future = engine.now[0] + engine.setting("preload_lead_min") * 60
     engine.record_usage("Hermes", "m", now=future)
     engine.record_usage("Hermes", "m", now=future + 1)
     source = dev("source", loaded=[model(gb=10)], yielded=True)
     small = dev("small", total=8192, used=0, gpu="GTX 1650")
-    big = dev("big", total=24576, used=0)
+    big = dev("big", total=24576, used=0, inventory=[{"name": "m", "size": 10 * GB}])
     rows = engine.expected_preloads([source, small, big])
     assert len(rows) == 1 and rows[0]["device"]["host"] == big["host"]
+
+
+def test_preload_requires_inventory_on_chosen_host(engine):
+    future = engine.now[0] + engine.setting("preload_lead_min") * 60
+    engine.record_usage("Hermes", "m", now=future)
+    engine.record_usage("Hermes", "m", now=future + 1)
+    missing = dev("small", total=8192, used=0, gpu="GTX 1650", inventory=[])
+    present = dev("large", total=24576, used=0, inventory=[{"name": "m", "size": 2 * GB}])
+    rows = engine.expected_preloads([missing, present])
+    assert len(rows) == 1 and rows[0]["device"]["host"] == "large"
 
 
 def test_cold_inventory_preload_obeys_wizard_switch_lead_and_context(engine):
