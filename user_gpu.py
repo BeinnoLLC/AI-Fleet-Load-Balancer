@@ -25,26 +25,31 @@ HARD RULE (2026-12-11, "delegate work to a GPU if and only if it has no user act
   * The yield window is `minutes` after the LAST activity: while yielded the host is re-checked
     every few seconds and the window slides forward, so it resumes only after `minutes` of no
     activity (not `minutes` after the first detection).
+An independent llama.cpp/llama-server is user work. Only Ollama's own runners are
+ignored. A per-GPU front also watches GPUs occupied by its own backend descendants,
+since a backend may place a runner outside its configured GPU.
 Status keys (also used by fleet agents on other platforms, e.g. the Windows nodes):
   yielded (bool), yield_until (epoch s | null), yield_reason (str | null),
-  user_yield_enabled (bool), user_active (bool), yield_kind ("session" | "gpu" | "forced" | null).
+  user_yield_enabled (bool), user_active (bool), yield_kind ("session" | "gpu" | "forced" | null),
+  backend_gpus (list | "not collected").
 """
 from __future__ import annotations
 
 import os
 import subprocess
 import time
+from urllib.parse import urlsplit
 from dataclasses import dataclass, field
 
 # Never user use: AI serving, compositor/baseline, voice, renders (they use the render lease).
 DEFAULT_IGNORE = (
-    "ollama", "llama-server", "ollama_llama_server", "xorg", "xwayland", "gnome-shell",
+    "ollama", "ollama_llama_server", "xorg", "xwayland", "gnome-shell",
     "gnome-remote-de", "gnome-remote-desktop", "nvidia-persistenced", "gdm", "mutter",
     "kwin", "plasmashell", "sddm", "lightdm",
 )
 # cmdline fragments that mark non-human GPU work
 DEFAULT_IGNORE_CMD = ("comfyui", "hermes-speech", "hermes-voice", ".hermes-voice", "hermes_voice", "voice-server",
-                      "ollama", "llama-server", "openjev", "fleet-agent", "hex service",
+                      "ollama", "openjev", "fleet-agent", "hex service",
                       "/.hermes/", "hermes-agent", "hermes_cli", "hermes gateway",
                       "strata")   # our own AI (Strata server on Raider :8092): never a human using the GPU
 DEFAULT_DENY = ("steam", "steamwebhelper", "blender", "obs", "vlc", "mpv", "kdenlive",
@@ -64,7 +69,7 @@ DEFAULT_INTERACTIVE = (
 )
 # never a human, even when busy: AI serving, fleet, Hermes, voice, renders, system daemons
 DEFAULT_CPU_IGNORE = (
-    "ollama", "llama-server", "python", "python3", "node", "hermes", "openjev", "fleet-agent", "uvicorn",
+    "ollama", "python", "python3", "node", "hermes", "openjev", "fleet-agent", "uvicorn",
     "comfyui", "kworker", "ksoftirqd", "systemd", "dbus", "pipewire", "pulseaudio", "gnome-shell",
     "xwayland", "xorg", "nvidia", "sshd", "rsync", "tar", "gzip", "zstd", "make", "gcc", "cc1", "rustc",
     "cargo", "ninja", "ld", "restic", "borg", "bwrap",
@@ -171,6 +176,83 @@ def _run(args, timeout=6) -> str:
         return subprocess.run(args, capture_output=True, text=True, timeout=timeout).stdout
     except Exception:
         return ""
+
+
+def _proc_ppid(pid: int) -> int:
+    with open(f"/proc/{pid}/stat") as f:
+        raw = f.read()
+    return int(raw[raw.rindex(")") + 2:].split()[1])
+
+
+def _ollama_runner(p: Proc) -> bool:
+    if "ollama" in p.name.lower() or "ollama" in p.cmd.lower():
+        return True
+    if "llama-server" not in p.name.lower() and "llama-server" not in p.cmd.lower():
+        return False
+    try:
+        if "ollama" in os.readlink(f"/proc/{p.pid}/exe").lower():
+            return True
+    except OSError:
+        pass
+    try:
+        with open(f"/proc/{_proc_ppid(p.pid)}/comm") as f:
+            return "ollama" in f.read().lower()
+    except (OSError, ValueError, IndexError):
+        return False
+
+
+def discover_backend_gpus(procs: list[Proc], upstream: str | None = None) -> dict | None:
+    """GPU -> runner (pid, MB) for this front's Ollama process tree, or None on discovery failure."""
+    try:
+        pid_text = os.environ.get("FLEET_BACKEND_PID")
+        if pid_text:
+            root = int(pid_text)
+        else:
+            unit = os.environ.get("FLEET_BACKEND_UNIT")
+            if not unit:
+                port = urlsplit(upstream or os.environ.get("OLLAMA_UPSTREAM", "http://127.0.0.1:11435")).port
+                if not port:
+                    return None
+                listing = subprocess.run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "ollama*.service"],
+                                         capture_output=True, text=True, timeout=5, check=True).stdout
+                for line in listing.splitlines():
+                    candidate = next((part for part in line.split() if part.startswith("ollama") and part.endswith(".service")), "")
+                    if not candidate.startswith("ollama") or not candidate.endswith(".service"):
+                        continue
+                    shown = subprocess.run(["systemctl", "show", candidate, "-p", "MainPID", "-p", "Environment"],
+                                           capture_output=True, text=True, timeout=5, check=True).stdout
+                    if f"OLLAMA_HOST=0.0.0.0:{port}" in shown or f"OLLAMA_HOST=127.0.0.1:{port}" in shown or f"OLLAMA_HOST=localhost:{port}" in shown:
+                        unit = candidate
+                        break
+                if not unit:
+                    return None
+            shown = subprocess.run(["systemctl", "show", unit, "-p", "MainPID", "-p", "Environment"],
+                                   capture_output=True, text=True, timeout=5, check=True).stdout
+            root = int(next(x.partition("=")[2] for x in shown.splitlines() if x.startswith("MainPID=")))
+        if root <= 0:
+            return None
+        parents = {}
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                try:
+                    parents[int(name)] = _proc_ppid(int(name))
+                except (OSError, ValueError, IndexError):
+                    continue
+        if root not in parents:
+            return None
+        descendants = {root}
+        changed = True
+        while changed:
+            old = len(descendants)
+            descendants.update(pid for pid, parent in parents.items() if parent in descendants)
+            changed = len(descendants) != old
+        result = {}
+        for p in procs:
+            if p.pid in descendants and p.fb_mb > 0:
+                result[p.gpu] = (p.pid, p.fb_mb)
+        return result
+    except (OSError, ValueError, StopIteration, subprocess.SubprocessError):
+        return None
 
 
 IS_WIN = os.name == "nt"
@@ -714,7 +796,7 @@ def display_gpu_indexes(max_age: float = 60.0) -> set:
 
 
 def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str = "", cpu_procs=None, watch=None,
-             display=None) -> Verdict:
+             display=None, backend_gpus=None) -> Verdict:
     """Is a person using this host (or, with cfg["gpu_index"], those GPUs)?
 
     Only real presence decides: input within idle_s (local or via a remote desktop session), watching media
@@ -729,7 +811,9 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         session_detail = session_detail or _session_text(session_active)
         present = bool(session_active.get("present", session_active.get("active")))
         session_active = bool(session_active.get("active"))
-    scope = _idx_set(c.get("gpu_index"))
+    configured = _idx_set(c.get("gpu_index"))
+    scope = (configured | set(backend_gpus)) if configured is not None and backend_gpus is not None else configured
+    leaks = {g: info for g, info in (backend_gpus or {}).items() if configured is not None and g not in configured}
     ign = {x.lower() for x in DEFAULT_IGNORE} | {x.lower() for x in (c.get("ignore") or [])}
     ign_cmd = [x.lower() for x in DEFAULT_IGNORE_CMD] + [x.lower() for x in (c.get("ignore_cmd") or [])]
     deny = {x.lower() for x in DEFAULT_DENY} | {x.lower() for x in (c.get("deny") or [])}
@@ -750,7 +834,7 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         cmd = p.cmd.lower()
         if scope is not None and p.gpu not in scope:
             continue
-        if any(n.startswith(i) for i in ign) or any(f in cmd for f in ign_cmd):
+        if any(n.startswith(i) for i in ign) or any(f in cmd for f in ign_cmd) or _ollama_runner(p):
             continue
         if n.startswith(VM_PREFIXES):
             vm = _vm_name(p.cmd)
@@ -782,6 +866,11 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         sig.append(f"GPU{gi}: {why}")
     for gi in sorted(disp_in):
         sig.append(f"GPU{gi}: display GPU")
+    leak_reason = {}
+    for gi, (pid, mb) in sorted(leaks.items()):
+        msg = f"GPU{gi}: backend ollama runner placed outside FLEET_GPU_INDEXES={','.join(map(str, sorted(configured)))} (pid {pid}, {mb:.0f} MB)"
+        leak_reason[gi] = msg
+        sig.append(msg)
     cpu_hit = ""
     if cpu_procs:
         inter = {x.lower() for x in DEFAULT_INTERACTIVE} | {x.lower() for x in (c.get("interactive") or [])}
@@ -807,6 +896,8 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
     if session_active and c.get("session_yield", True):
         gpus = {g: "display GPU, user at the keyboard" for g in disp_in}
         gpus.update({g: f"user at the keyboard + {why}" for g, why in soft.items()})
+        for g in gpus.keys() & leak_reason.keys():
+            gpus[g] = leak_reason[g] + " + " + gpus[g]
         if scope is None or gpus:
             extra = "; " + "; ".join(sig) if sig else ""
             pres = {}
@@ -851,6 +942,9 @@ class YieldState:
         self.sampler = sampler or read_gpu_procs
         self._cpu = cpu_fn if cpu_fn is not None else (CpuSampler().sample if sampler is None else (lambda: []))
         self.gpus: dict = {}
+        self.backend_gpus: dict | None = None
+        self._backend_checked = 0.0
+        self._last_leak = ()
         self._watch = watch_fn if watch_fn is not None else ((lambda: watching_signals(self.cfg)) if sampler is None else (lambda: {}))
         self.yield_started = 0.0
         self.session_fn = session_fn or (lambda: session_activity(self.cfg["idle_s"], cfg=self.cfg))
@@ -901,6 +995,7 @@ class YieldState:
                 # per-GPU view: which GPUs the user is on right now (index -> reason). A host whose backend
                 # cannot pin work to one GPU (per_gpu_placement false) yields as a whole when any is set.
                 "user_gpus": {str(k): v for k, v in self.gpus.items()} if y else {},
+                "backend_gpus": sorted(self.backend_gpus) if self.backend_gpus is not None else "not collected",
                 "yield_started": self.yield_started or None,
                 "inflight_abort_s": self.cfg.get("inflight_abort_s"),
                 "per_gpu_placement": bool(self.cfg.get("per_gpu_placement"))}
@@ -911,7 +1006,17 @@ class YieldState:
         if os.path.exists(ff):
             return Verdict(True, f"forced by {ff}", kind="forced")
         sa = self.session_fn()
-        v = evaluate(self.sampler(), self.cfg, sa, cpu_procs=self._cpu(),
+        procs = self.sampler()
+        if _idx_set(self.cfg.get("gpu_index")) is not None and (not self._backend_checked or self.now() - self._backend_checked >= 45):
+            self.backend_gpus = discover_backend_gpus(procs)
+            self._backend_checked = self.now()
+            configured = _idx_set(self.cfg.get("gpu_index")) or set()
+            leak = tuple(sorted((g, pid, mb) for g, (pid, mb) in (self.backend_gpus or {}).items() if g not in configured))
+            if leak != self._last_leak:
+                if leak:
+                    print(f"[yield] placement leak: {leak}", flush=True)
+                self._last_leak = leak
+        v = evaluate(procs, self.cfg, sa, cpu_procs=self._cpu(), backend_gpus=self.backend_gpus,
                      watch=self._watch() if (isinstance(sa, dict) and sa.get("present", sa.get("active"))) or sa is True else {})
         self.gpus = dict(v.gpus)
         return v
