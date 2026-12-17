@@ -15,6 +15,10 @@ CREATE TABLE IF NOT EXISTS nas_jobs(
  result_json TEXT, created_at REAL NOT NULL, updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS nas_jobs_updated ON nas_jobs(updated_at);
+CREATE TABLE IF NOT EXISTS nas_job_logs(
+ id INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL, ts REAL NOT NULL, line TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS nas_job_logs_job_id_id ON nas_job_logs(job_id, id);
 """
 TRANSITIONS = {"queued": {"running", "failed"}, "running": {"done", "failed"}, "done": set(), "failed": set()}
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}(?::g(?:0|[1-9][0-9]{0,2}))?$")
@@ -90,6 +94,26 @@ class Jobs:
             self.events.log("nas_job", path="/gpu/settings/nas", model=None,
                             why=scrub_text(f"{job['id']} {job['state']}: {detail}"))
 
+    def append_log(self, jid, line):
+        """Append a scrubbed log line for a job. Never prunes rows."""
+        now = time.time()
+        clean = scrub_text(line, limit=2000)
+        with _connect(self.db) as c:
+            c.execute("INSERT INTO nas_job_logs(job_id, ts, line) VALUES(?,?,?)", (jid, now, clean))
+        return {"job_id": jid, "ts": now, "line": clean}
+
+    def get_logs(self, jid, limit=50):
+        """Return the last N real log lines as [{"ts": float, "line": str}]."""
+        n = max(0, int(limit))
+        with _connect(self.db) as c:
+            rows = c.execute(
+                "SELECT ts, line FROM nas_job_logs WHERE job_id=? ORDER BY id DESC LIMIT ?",
+                (jid, n),
+            ).fetchall()
+        out = [{"ts": float(r["ts"]), "line": r["line"]} for r in rows]
+        out.reverse()
+        return out
+
     def create(self, kind, target=None, models=None, runner=None):
         now, jid = time.time(), uuid.uuid4().hex
         with _connect(self.db) as c:
@@ -143,20 +167,30 @@ class Jobs:
             r = c.execute("SELECT * FROM nas_jobs WHERE id=?", (jid,)).fetchone()
         if not r:
             raise KeyError(jid)
-        return _view(r)
+        return _view(r, log_tail=self.get_logs(jid, limit=30))
 
     def list(self):
         with _connect(self.db) as c:
             rows = c.execute("SELECT * FROM nas_jobs ORDER BY created_at DESC").fetchall()
-        return [_view(r) for r in rows]
+        return [_view(r, log_tail=self.get_logs(r["id"], limit=10)) for r in rows]
 
 
-def _view(row):
+def _view(row, log_tail=None):
     d = dict(row)
     d["error"] = scrub_text(d["error"]) if d.get("error") else d.get("error")
     d["models"] = json.loads(d.pop("models_json") or "[]")
     d["result"] = scrub_value(json.loads(d.pop("result_json"))) if d.get("result_json") else None
     d.pop("result_json", None)
+    now = time.time()
+    state = d.get("state")
+    created = float(d.get("created_at") or now)
+    updated = float(d.get("updated_at") or created)
+    elapsed = (now - created) if state in ("queued", "running") else max(0.0, updated - created)
+    d["elapsed_s"] = round(float(elapsed), 1)
+    progress = float(d.get("progress") or 0.0)
+    # Only real reported numbers: > 0 when reported, or done (complete). Never fabricate.
+    d["progress_reported"] = bool(state == "done" or progress > 0.0)
+    d["log_tail"] = list(log_tail or [])
     return d
 
 

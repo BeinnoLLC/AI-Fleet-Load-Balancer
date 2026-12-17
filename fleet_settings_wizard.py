@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -26,6 +27,17 @@ DEFAULT_ROOTS = ("/media", "/mnt", "/home", "/")
 DENIED_ROOTS = ("/proc", "/sys", "/dev")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|(?:[0-9]{1,3}\.){3}[0-9]{1,3})$")
+NAS_AUTOUPDATE_INTERVALS = {"6h": 21600, "12h": 43200, "24h": 86400, "7d": 604800}
+
+
+def classify_model_source(name: str, strata_tag: str | None = None) -> dict:
+    lower = str(name or "").lower()
+    strata = str(strata_tag or os.environ.get("STRATA_OLLAMA_TAG", "strata:latest")).lower()
+    if lower == "strata" or lower.startswith("strata:") or lower.startswith("strata/") or lower == strata:
+        return {"source_kind": "strata", "source_label": "Strata", "is_cloud": False}
+    if "unsloth" in lower:
+        return {"source_kind": "unsloth", "source_label": "Unsloth", "is_cloud": False}
+    return {"source_kind": "ollama", "source_label": "Ollama", "is_cloud": ":cloud" in lower}
 
 
 def state_dir():
@@ -330,6 +342,7 @@ def test_credential(target, username, password, method="ssh", runner=subprocess.
 
 def build_models_overview(devices=None, strata=None):
     out = []
+    seen_models = {}
     for d in devices or []:
         device = d.get("id") or d.get("name") or NOT_COLLECTED
         gpus = d.get("gpus") or []
@@ -350,12 +363,17 @@ def build_models_overview(devices=None, strata=None):
                 card_models = []
                 for model in installed:
                     row = dict(model)
+                    name = str(row.get("name") or row.get("model") or "")
+                    row.update(classify_model_source(name))
+                    row["installed"] = True
                     size = row.get("size") or row.get("size_bytes")
                     allowed, reason = fleet_pins.validate_pin(size, total, 0)
                     row["fit"] = allowed if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 \
                         and isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0 else None
                     row["fit_reason"] = reason
                     card_models.append(row)
+                    if name and name not in seen_models:
+                        seen_models[name] = {"name": name, **classify_model_source(name)}
             out.append({"device": device, "gpu_index": g.get("index", 0), "gpu_name": g.get("name", NOT_COLLECTED),
                         "vram_total_mb": total if total is not None else NOT_COLLECTED,
                         "vram_used_mb": used if used is not None else NOT_COLLECTED,
@@ -363,9 +381,139 @@ def build_models_overview(devices=None, strata=None):
                         "strata_assignments": d.get("strata_assignments", NOT_COLLECTED),
                         "source": d.get("model_inventory_source") or d.get("source") or NOT_COLLECTED,
                         "observed_at": d.get("model_inventory_at") or d.get("observed_at") or NOT_COLLECTED})
+    source_counts = {"strata": 0, "ollama": 0, "unsloth": 0}
+    for row in seen_models.values():
+        kind = row.get("source_kind")
+        if kind in source_counts:
+            source_counts[kind] += 1
+    catalog_models = sorted(seen_models.values(), key=lambda x: (x.get("source_kind", ""), x.get("name", "").lower()))
     return {"devices": out, "source": "fleet telemetry" if out else NOT_COLLECTED,
             "observed_at": time.time() if out else NOT_COLLECTED,
-            "strata_front": strata if isinstance(strata, dict) and strata else NOT_COLLECTED}
+            "strata_front": strata if isinstance(strata, dict) and strata else NOT_COLLECTED,
+            "source_counts": source_counts, "catalog_models": catalog_models}
+
+
+def init_gpu_toggles(db_path):
+    with sqlite3.connect(str(db_path)) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS gpu_model_toggles(
+            host TEXT NOT NULL, gpu INTEGER NOT NULL, model TEXT NOT NULL,
+            enabled INTEGER NOT NULL, updated_at REAL NOT NULL,
+            PRIMARY KEY(host, gpu, model)
+        )""")
+
+
+def list_gpu_toggles(db_path):
+    with sqlite3.connect(str(db_path)) as c:
+        c.row_factory = sqlite3.Row
+        rows = c.execute("SELECT host, gpu, model, enabled, updated_at FROM gpu_model_toggles ORDER BY host, gpu, model").fetchall()
+    return [{"host": r["host"], "gpu": int(r["gpu"]), "model": r["model"], "enabled": bool(r["enabled"]), "updated_at": r["updated_at"]} for r in rows]
+
+
+def set_gpu_toggle(db_path, host, gpu, model, enabled):
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError("host must be a non-empty string")
+    if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0:
+        raise ValueError("gpu must be an integer >= 0")
+    model = fleet_nas_jobs.validate_model_ref(model)
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be boolean")
+    now = time.time()
+    with sqlite3.connect(str(db_path)) as c:
+        c.execute("""INSERT INTO gpu_model_toggles(host, gpu, model, enabled, updated_at)
+                     VALUES(?,?,?,?,?)
+                     ON CONFLICT(host, gpu, model) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at""",
+                  (host.strip(), int(gpu), model, 1 if enabled else 0, now))
+    return {"host": host.strip(), "gpu": int(gpu), "model": model, "enabled": bool(enabled), "updated_at": now}
+
+
+def init_nas_autoupdate(db_path):
+    with sqlite3.connect(str(db_path)) as c:
+        c.execute("""CREATE TABLE IF NOT EXISTS nas_autoupdate_config(
+            id INTEGER PRIMARY KEY CHECK(id=1),
+            enabled INTEGER NOT NULL DEFAULT 0,
+            interval TEXT NOT NULL DEFAULT '24h',
+            auto_push INTEGER NOT NULL DEFAULT 0,
+            last_run_at REAL,
+            last_status TEXT,
+            last_error TEXT,
+            next_run_at REAL,
+            updated_at REAL NOT NULL
+        )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS nas_autoupdate_runs(
+            id TEXT PRIMARY KEY,
+            started_at REAL NOT NULL,
+            finished_at REAL,
+            status TEXT NOT NULL,
+            error TEXT,
+            job_id TEXT
+        )""")
+
+
+def get_nas_autoupdate(db_path):
+    init_nas_autoupdate(db_path)
+    with sqlite3.connect(str(db_path)) as c:
+        c.row_factory = sqlite3.Row
+        row = c.execute("SELECT * FROM nas_autoupdate_config WHERE id=1").fetchone()
+        runs = c.execute("SELECT * FROM nas_autoupdate_runs ORDER BY started_at DESC LIMIT 20").fetchall()
+    recent_runs = [dict(r) for r in runs]
+    if row is None:
+        return {"enabled": False, "interval": "24h", "auto_push": False,
+                "last_run_at": "never", "last_status": "not collected",
+                "last_error": None, "next_run_at": None, "recent_runs": recent_runs}
+    last_run_at = row["last_run_at"] if row["last_run_at"] is not None else "never"
+    last_status = row["last_status"] if row["last_status"] else "not collected"
+    return {"enabled": bool(row["enabled"]), "interval": row["interval"], "auto_push": bool(row["auto_push"]),
+            "last_run_at": last_run_at, "last_status": last_status,
+            "last_error": row["last_error"], "next_run_at": row["next_run_at"], "recent_runs": recent_runs}
+
+
+def save_nas_autoupdate(db_path, enabled, interval, auto_push):
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be boolean")
+    if not isinstance(auto_push, bool):
+        raise ValueError("auto_push must be boolean")
+    if interval not in NAS_AUTOUPDATE_INTERVALS:
+        raise ValueError("interval must be one of: " + ", ".join(NAS_AUTOUPDATE_INTERVALS))
+    now = time.time()
+    next_run_at = (now + NAS_AUTOUPDATE_INTERVALS[interval]) if enabled else None
+    init_nas_autoupdate(db_path)
+    with sqlite3.connect(str(db_path)) as c:
+        c.execute("""INSERT INTO nas_autoupdate_config(id, enabled, interval, auto_push, last_run_at, last_status, last_error, next_run_at, updated_at)
+                     VALUES(1,?,?,?,NULL,NULL,NULL,?,?)
+                     ON CONFLICT(id) DO UPDATE SET
+                       enabled=excluded.enabled, interval=excluded.interval, auto_push=excluded.auto_push,
+                       next_run_at=excluded.next_run_at, updated_at=excluded.updated_at""",
+                  (1 if enabled else 0, interval, 1 if auto_push else 0, next_run_at, now))
+    return get_nas_autoupdate(db_path)
+
+
+def run_due_nas_autoupdate(db_path, jobs, runner, now=None):
+    now = time.time() if now is None else float(now)
+    cfg = get_nas_autoupdate(db_path)
+    if not cfg["enabled"]:
+        return None
+    next_run_at = cfg.get("next_run_at")
+    if next_run_at is None or float(next_run_at) > now:
+        return None
+    run_id = str(int(now * 1000)) + "-" + str(abs(hash((now, cfg["interval"]))) % 100000)
+    with sqlite3.connect(str(db_path)) as c:
+        c.execute("INSERT INTO nas_autoupdate_runs(id, started_at, status) VALUES(?,?,?)", (run_id, now, "running"))
+        c.execute("""UPDATE nas_autoupdate_config SET last_run_at=?, last_status=?, last_error=NULL, next_run_at=?, updated_at=? WHERE id=1""",
+                  (now, "running", now + NAS_AUTOUPDATE_INTERVALS.get(cfg["interval"], 86400), now))
+    try:
+        job = jobs.create("update", runner=runner)
+        with sqlite3.connect(str(db_path)) as c:
+            c.execute("UPDATE nas_autoupdate_runs SET status=?, job_id=? WHERE id=?", ("queued", job["id"], run_id))
+            c.execute("UPDATE nas_autoupdate_config SET last_status=?, last_error=NULL WHERE id=1", ("queued",))
+        return job
+    except Exception as e:  # noqa: BLE001
+        err = fleet_nas_jobs.scrub_text(f"{type(e).__name__}: {e}")
+        with sqlite3.connect(str(db_path)) as c:
+            c.execute("UPDATE nas_autoupdate_runs SET finished_at=?, status=?, error=? WHERE id=?",
+                      (time.time(), "failed", err, run_id))
+            c.execute("UPDATE nas_autoupdate_config SET last_status=?, last_error=?, next_run_at=?, updated_at=? WHERE id=1",
+                      ("failed", err, now + NAS_AUTOUPDATE_INTERVALS.get(cfg["interval"], 86400), time.time()))
+        return None
 
 
 def copy_models_from_hub(model_hub, hub_spec, store_target, refs, known_targets, progress=lambda _: None):
@@ -407,6 +555,8 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
     import fleet_settings
 
     fleet_pins.init(db_path)
+    init_gpu_toggles(db_path)
+    init_nas_autoupdate(db_path)
     jobs = fleet_nas_jobs.Jobs(db_path, events=events)
 
     def bad_json(message, status=400):
@@ -645,16 +795,33 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
         # Home copies reuse model_hub's digest-aware planner.  Medianet never
         # receives a direct connection: queue only the signed controller op.
         target = job.get("target")
+        jid = job.get("id")
+
+        def log(line):
+            if jid:
+                try:
+                    jobs.append_log(jid, line)
+                except Exception:
+                    pass
+
         if job["kind"] == "update":
+            log("starting NAS hub update")
             refs = fleet_settings.read_models_txt()
             if not refs:
                 raise RuntimeError("no models configured in models.txt")
             refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in refs]
+            log(f"updating {len(refs)} model(s) on NAS hub")
             hub_spec = configured_hub_spec()
             env = dict(os.environ)
             env["FLEET_MODEL_HUB"] = hub_spec
             proc = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "fleet", "model_hub.py"),
                                    "pull", *refs], capture_output=True, text=True, timeout=86400, env=env)
+            for stream_name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
+                if not stream:
+                    continue
+                tail = [ln for ln in str(stream).splitlines() if ln.strip()][-20:]
+                for ln in tail:
+                    log(f"{stream_name}: {ln}")
             if proc.returncode:
                 raise RuntimeError("model_hub update failed: " + (proc.stderr.strip()[-300:] or f"exit {proc.returncode}"))
             from fleet import model_hub
@@ -664,6 +831,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             missing = [row["ref"] for row in outcomes if row["state"] != "available"]
             if missing:
                 raise RuntimeError("update completed without hub manifests for: " + ", ".join(missing))
+            log("NAS hub update complete")
             progress(100)
             return {"outcomes": outcomes, "work": "model_hub pull completed"}
         meta = fleet_nas_jobs.validate_target(target, known_nas_targets()) if target else None
@@ -673,20 +841,30 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             if f is None:
                 raise RuntimeError("Medianet controller unavailable")
             pc = meta.get("pc") or target
+            log(f"queueing {len(models)} model(s) via Medianet controller for {pc}")
             for i, model in enumerate(models):
                 f.queue_command(site_node_fn() if site_node_fn else "medianet-vm", "profile_model",
                                 {"action": "add", "profile": f"pc-{pc}", "model": model},
                                 3600, by="settings-nas")
+                log(f"queued model {model} for {pc}")
                 progress((i + 1) * 100 / max(1, len(models)))
+            log("Medianet controller queue complete")
             return {"queued_via": "medianet-vm"}
         from fleet import model_hub
         stores = model_hub.kv_map(os.environ.get("FLEET_MODEL_STORES", ""), ";")
         store_target = meta.get("store_target") or target
         if store_target not in stores:
             raise RuntimeError("target has no FLEET_MODEL_STORES mapping")
-        return copy_models_from_hub(
-            model_hub, configured_hub_spec(), store_target, job["models"], known_nas_targets(), progress
+        models = [fleet_nas_jobs.validate_model_ref(model) for model in (job.get("models") or [])]
+        log(f"starting model push to {store_target} ({len(models)} model(s))")
+        result = copy_models_from_hub(
+            model_hub, configured_hub_spec(), store_target, models, known_nas_targets(),
+            lambda p: (log(f"progress {int(p)}%"), progress(p))[-1]
         )
+        for outcome in (result or {}).get("outcomes") or []:
+            log(f"{outcome.get('ref')}: {outcome.get('state')} {outcome.get('reason') or ''}".strip())
+        log("model push complete")
+        return result
 
     @app.post("/gpu/settings/nas/update")
     async def nas_update(request: Request):
@@ -732,3 +910,93 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             return jobs.get(jid)
         except KeyError:
             return bad_json("unknown job", 404)
+
+    @app.get("/gpu/settings/jobs/live")
+    async def jobs_live(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        rows = jobs.list()
+        return {"jobs": rows, "active_count": sum(1 for j in rows if j.get("state") in ("queued", "running"))}
+
+    @app.get("/gpu/settings/gpu-models")
+    async def gpu_models_get(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        return {"toggles": list_gpu_toggles(db_path)}
+
+    @app.post("/gpu/settings/gpu-models/toggle")
+    async def gpu_models_toggle(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        try:
+            toggle = set_gpu_toggle(db_path, data.get("host"), data.get("gpu"), data.get("model"), data.get("enabled"))
+        except (ValueError, TypeError) as e:
+            return bad_json(str(e))
+        audit(request, f"gpu model toggle {toggle['host']}:{toggle['gpu']} {toggle['model']} enabled={toggle['enabled']}")
+        return {"ok": True, "toggle": toggle}
+
+    @app.post("/gpu/settings/gpu-models/bulk")
+    async def gpu_models_bulk(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        host = data.get("host")
+        gpu = data.get("gpu")
+        action = data.get("action")
+        models = data.get("models")
+        if not isinstance(host, str) or not host.strip():
+            return bad_json("host must be a non-empty string")
+        if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0:
+            return bad_json("gpu must be an integer >= 0")
+        if action not in ("enable_fitting", "disable_all"):
+            return bad_json("action must be enable_fitting or disable_all")
+        if not isinstance(models, list):
+            return bad_json("models must be a list")
+        try:
+            refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in models]
+        except ValueError as e:
+            return bad_json(str(e))
+        enabled = action == "enable_fitting"
+        # Apply toggles atomically in one transaction.
+        now = time.time()
+        with sqlite3.connect(str(db_path)) as c:
+            c.execute("BEGIN")
+            for ref in refs:
+                c.execute("""INSERT INTO gpu_model_toggles(host, gpu, model, enabled, updated_at)
+                             VALUES(?,?,?,?,?)
+                             ON CONFLICT(host, gpu, model) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at""",
+                          (host.strip(), int(gpu), ref, 1 if enabled else 0, now))
+            c.commit()
+        audit(request, f"gpu model bulk {action} {host}:{gpu} count={len(refs)}")
+        return {"ok": True, "updated": len(refs), "toggles": list_gpu_toggles(db_path)}
+
+    @app.get("/gpu/settings/nas/autoupdate")
+    async def nas_autoupdate_get(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        return get_nas_autoupdate(db_path)
+
+    @app.post("/gpu/settings/nas/autoupdate")
+    async def nas_autoupdate_save(request: Request):
+        denied = refuse(request)
+        if denied is not None:
+            return denied
+        data = await body(request)
+        if data is None:
+            return bad_json("JSON body required")
+        try:
+            cfg = save_nas_autoupdate(db_path, data.get("enabled"), data.get("interval"), data.get("auto_push"))
+        except (ValueError, TypeError) as e:
+            return bad_json(str(e))
+        audit(request, f"nas autoupdate saved enabled={cfg['enabled']} interval={cfg['interval']} auto_push={cfg['auto_push']}")
+        return {"ok": True, "autoupdate": cfg}

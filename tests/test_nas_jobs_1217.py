@@ -85,3 +85,40 @@ def test_strict_model_ref_accepts_expected_refs(ref):
 def test_strict_model_ref_rejects_metacharacters(ref):
     with pytest.raises(ValueError, match="invalid model reference"):
         nas.validate_model_ref(ref)
+
+
+def test_append_log_scrubs_and_job_view_reports_progress(tmp_path):
+    jobs = nas.Jobs(tmp_path / "jobs.db")
+    j = jobs.create("push", "raider", ["qwen3:8b"])
+    jobs.append_log(j["id"], "starting token=abc123 password=hunter2")
+    jobs.append_log(j["id"], "still queued")
+    got = jobs.get(j["id"])
+    assert got["state"] == "queued"
+    assert got["progress_reported"] is False
+    assert got["elapsed_s"] >= 0
+    assert len(got["log_tail"]) == 2
+    assert "abc123" not in str(got["log_tail"])
+    assert "hunter2" not in str(got["log_tail"])
+    assert "[hidden]" in str(got["log_tail"])
+    # get_logs returns scrubbed lines in order
+    logs = jobs.get_logs(j["id"], limit=50)
+    assert [x["line"] for x in logs][0].startswith("starting")
+    assert "abc123" not in str(logs)
+
+    jobs.transition(j["id"], "running", 0)
+    running = jobs.get(j["id"])
+    assert running["progress_reported"] is False  # running but no real progress reported
+    jobs.progress(j["id"], 12.5)
+    mid = jobs.get(j["id"])
+    assert mid["progress_reported"] is True
+    assert mid["progress"] == 12.5
+    jobs.transition(j["id"], "done", result={"ok": True})
+    done = jobs.get(j["id"])
+    assert done["progress_reported"] is True
+    assert done["progress"] == 100.0
+    assert done["elapsed_s"] >= 0
+    # list() includes log_tail (last 10) and fields
+    listed = jobs.list()[0]
+    assert listed["id"] == j["id"]
+    assert "log_tail" in listed and len(listed["log_tail"]) <= 10
+    assert listed["progress_reported"] is True
