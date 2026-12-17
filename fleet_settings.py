@@ -424,7 +424,7 @@ def git_behind(commit: str | None, latest: str | None, repo=None) -> int | None:
 
 # ---------------------------------------------------------------- routes
 def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None, refuse=None, who=None, mk_client=None,
-             site_node_fn=None):
+             site_node_fn=None, read_refuse=None):
     """Mounted by fleet_modelctl.register (shares its LAN guard, matrix and HTTP client)."""
     from fastapi import Request
     from fastapi.responses import JSONResponse
@@ -435,7 +435,8 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
     try:
         import fleet_settings_wizard
         db_path = getattr(events, "db_path", os.path.join(hmod.state_dir(), "events.db"))
-        fleet_settings_wizard.register(app, state, events, db_path, refuse, who, matrix_fn, fleet_state_fn, site_node_fn)
+        fleet_settings_wizard.register(app, state, events, db_path, refuse, who, matrix_fn, fleet_state_fn, site_node_fn,
+                                       read_refuse=read_refuse)
     except Exception as e:  # noqa: BLE001
         try:
             from fleet_nas_jobs import scrub_text

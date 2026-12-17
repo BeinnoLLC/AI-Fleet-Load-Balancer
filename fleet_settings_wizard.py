@@ -176,6 +176,27 @@ def save_settings(changes):
         if not isinstance(changes["mount_disks"], list) or not all(isinstance(x, str) for x in changes["mount_disks"]):
             raise ValueError("mount_disks must be a list of device paths")
         doc["mount_disks"] = sorted(set(changes["mount_disks"]))
+    if "breaker_cooldown" in changes and (isinstance(changes["breaker_cooldown"], bool)
+            or not isinstance(changes["breaker_cooldown"], (int, float))
+            or not 1 <= changes["breaker_cooldown"] <= 86400):
+        raise ValueError("breaker_cooldown must be between 1 and 86400 seconds")
+    if "usage_preload" in changes and not isinstance(changes["usage_preload"], bool):
+        raise ValueError("usage_preload must be boolean")
+    if "preload_lead_time" in changes and (isinstance(changes["preload_lead_time"], bool)
+            or not isinstance(changes["preload_lead_time"], int)
+            or not 0 <= changes["preload_lead_time"] <= 1440):
+        raise ValueError("preload_lead_time must be an integer between 0 and 1440 minutes")
+    if "machine_drain" in changes:
+        drain = changes["machine_drain"]
+        if not isinstance(drain, bool) and not (isinstance(drain, dict)
+                and all(isinstance(k, str) and k and isinstance(v, bool) for k, v in drain.items())):
+            raise ValueError("machine_drain must be boolean or a machine-to-boolean map")
+    if "memory_guard_percent" in changes:
+        guard = changes["memory_guard_percent"]
+        values = guard.values() if isinstance(guard, dict) else (guard,)
+        if (not isinstance(guard, (int, float, dict)) or isinstance(guard, bool)
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 50 <= v <= 99 for v in values)):
+            raise ValueError("memory_guard_percent must be between 50 and 99")
     for key in ("breaker_cooldown", "usage_preload", "preload_lead_time", "machine_drain", "memory_guard_percent", "nas_hub"):
         if key in changes:
             doc[key] = changes[key]
@@ -380,7 +401,8 @@ def copy_models_from_hub(model_hub, hub_spec, store_target, refs, known_targets,
     return result
 
 
-def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, fleet_state_fn=None, site_node_fn=None):
+def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, fleet_state_fn=None, site_node_fn=None,
+             read_refuse=None):
     from fastapi.responses import JSONResponse
     import fleet_settings
 
@@ -404,13 +426,19 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/wizard")
     async def wizard_get(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         cfg = _read_json(settings_path(), {})
+        placement = state.get("placement")
+        routing_live = placement.live_status() if placement is not None else {
+            "breaker_states": NOT_COLLECTED, "drained_machines": NOT_COLLECTED,
+            "reservations": NOT_COLLECTED, "active_pins": NOT_COLLECTED,
+            "last_rebalance_decision": NOT_COLLECTED,
+        }
         return {"settings": cfg, "credentials": public_credentials(), "credential_targets": credential_targets(),
                 "nas_configured": bool(os.environ.get("FLEET_MODEL_HUB") or cfg.get("nas_hub")),
-                "routing_live": NOT_COLLECTED}
+                "routing_live": routing_live}
 
     @app.post("/gpu/settings/wizard")
     async def wizard_save(request: Request):
