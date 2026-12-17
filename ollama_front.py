@@ -1114,6 +1114,54 @@ def _build_app() -> FastAPI:
             await health.probe_once(state["client"], _probe_targets())
             health.start(state["client"], _probe_targets)
             queue.start()
+
+            async def _placement_housekeeping():
+                """Measured spill/memory checks plus the configured fleet-wide replan."""
+                last_rebalance = 0.0
+                while True:
+                    try:
+                        await asyncio.sleep(30)
+                        devices = []
+                        for h in gpu.snapshot():
+                            cards = h.get("gpus") or []
+                            card = max(cards, key=lambda x: x.get("memory_total_mb") or 0, default=None)
+                            if not card:
+                                continue
+                            target = UPSTREAM if h.get("is_self") else h.get("url")
+                            loaded = []
+                            if target:
+                                try:
+                                    ps = await state["client"].get(f"{target.rstrip('/')}/api/ps", timeout=5)
+                                    loaded = ps.json().get("models") or [] if ps.status_code == 200 else []
+                                except Exception:
+                                    loaded = []  # not collected; never fabricate resident models
+                            d = {"host": h.get("name"), "name": h.get("name"), "url": h.get("url"),
+                                 "gpu": card.get("index", 0), "gpu_name": card.get("name"),
+                                 "vram_total_mb": card.get("memory_total_mb"),
+                                 "vram_used_mb": card.get("memory_used_mb"), "temperature_c": card.get("temperature_c"),
+                                 "online": h.get("online"), "yielded": h.get("yielded"),
+                                 "num_parallel": h.get("num_parallel") or 1, "loaded": loaded}
+                            devices.append(d)
+                            await placement.inspect_spills(d)
+                            await placement.memory_guard(d)
+                        now = time.time()
+                        if now - last_rebalance >= placement.setting("rebalance_interval_s"):
+                            placement.rebalance(devices, now=now)
+                            for warm in placement.expected_preloads(devices, now=now):
+                                d, name = warm["device"], warm["model"]
+                                target = UPSTREAM if any(h.get("is_self") and h.get("name") == d.get("host") for h in gpu.snapshot()) else d.get("url")
+                                if target:
+                                    await state["client"].post(f"{target.rstrip('/')}/api/generate",
+                                                               json={"model": name, "keep_alive": -1}, timeout=15)
+                                    events.log("placement", model=name, chosen_upstream=d.get("host"),
+                                               why=f"usage preload: {warm['reason']}")
+                            last_rebalance = now
+                    except asyncio.CancelledError:
+                        return
+                    except Exception as exc:
+                        events.log("error", chosen_upstream="placement", why=f"housekeeping: {type(exc).__name__}: {exc}"[:500])
+
+            state["placement_task"] = asyncio.create_task(_placement_housekeeping())
         else:
             state["gpu"] = None
 
@@ -1133,6 +1181,10 @@ def _build_app() -> FastAPI:
             await state["gpu"].stop()
         if state.get("health"):
             await state["health"].stop()
+        pt = state.get("placement_task")
+        if pt is not None:
+            pt.cancel()
+            await asyncio.gather(pt, return_exceptions=True)
         placement.close()
         if state.get("queue"):
             await state["queue"].stop()
@@ -3847,6 +3899,16 @@ def _build_app() -> FastAPI:
                 except Exception:
                     admit_box.pop("plan", None)
                 p0 = admit_box.get("plan")
+                if (_tier == "heavy" and wait_s > 0 and p0 is not None and p0.candidates
+                        and getattr(request.state, "placement_reservation", None) is None):
+                    reserve_url = p0.candidates[0]
+                    reserve_row = next((h for h in gpu.snapshot()
+                                        if (h.get("url") or "").rstrip("/") == (reserve_url or "").rstrip("/")), None)
+                    report_row = (p0.report or {}).get(reserve_url) or {}
+                    if reserve_row and str(report_row.get("reason") or "").startswith("full"):
+                        request.state.placement_reservation = placement.reserve(
+                            str(reserve_row.get("name")), 0, model,
+                            min(wait_s, placement.setting("heavy_wait_s")))
                 # A site that answered "all PCs busy" a moment ago is only out for a few seconds: wait for it in
                 # the queue instead of answering "no capable device" when it is the only place with this model.
                 site_back_soon = bool(wait_s > 0 and _site_back_soon(p0) is not None)
@@ -3874,6 +3936,8 @@ def _build_app() -> FastAPI:
             except BaseException:
                 acq.cancel()
                 gone.cancel()
+                if getattr(request.state, "placement_reservation", None):
+                    placement.release_reservation(request.state.placement_reservation, "cancelled")
                 raise
             if not acq.done():
                 acq.cancel()
@@ -3886,6 +3950,8 @@ def _build_app() -> FastAPI:
                            chosen_upstream=target, status=499,
                            why="client disconnected while queued for a slot",
                            duration_ms=round((time.monotonic() - t0) * 1000, 1))
+                if getattr(request.state, "placement_reservation", None):
+                    placement.release_reservation(request.state.placement_reservation, "client disconnected")
                 return Response(status_code=499)
             gone.cancel()
             rescued = None
@@ -3905,6 +3971,8 @@ def _build_app() -> FastAPI:
                     events.log("routing", chosen_upstream=rescued[0], model=model, client=who,
                                why=f"queue wait limit {wait_s:.0f}s reached, but a fresh plan found a free slot on {rescued[0]}; not shed")
                 else:
+                    if getattr(request.state, "placement_reservation", None):
+                        placement.release_reservation(request.state.placement_reservation, "queue timeout")
                     emit_route('error')  # PASS K: actual admission rejection
                     ra = queue.retry_after(queue_target, _proxy_busy_retry_after())
                     if held:
@@ -3928,6 +3996,9 @@ def _build_app() -> FastAPI:
                         {"error": f"fleet busy: {why}; retry in {ra}s",
                          "retry_after": ra, "queue_depth": queue.depth()},
                         status_code=503, headers={"Retry-After": str(ra)})
+            if getattr(request.state, "placement_reservation", None):
+                placement.release_reservation(request.state.placement_reservation, "admitted")
+                request.state.placement_reservation = None
             if fleet_wide:
                 granted_url, slot_token = slot_token
                 first_choice = queue_target
