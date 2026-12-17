@@ -646,7 +646,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 .fl-mline{font-size:12px;color:var(--foreground);overflow-wrap:anywhere}
 .fl-chip .fl-basis{color:var(--foreground)}.fl-models .fl-sub{border:0;padding:1px 2px}
 .fl-nchip{--h:200;display:inline-flex;gap:6px;align-items:baseline;padding:1px 8px;border-radius:6px;border:1px solid color-mix(in srgb,hsl(var(--h) 70% 60%) 45%,var(--line));background:color-mix(in srgb,hsl(var(--h) 70% 60%) 9%,var(--card));font-size:11px;max-width:100%}.fl-nchip b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.fl-legend{display:flex;flex-wrap:wrap;gap:6px 14px;margin:18px 0 0;font-size:11px;color:var(--muted-foreground);align-items:center}.fl-legend i{display:inline-block;width:18px;height:3px;border-radius:2px;margin-right:6px;vertical-align:middle;background:var(--c)}
+.fl-legend{display:flex;flex-wrap:wrap;gap:5px 12px;margin:0 0 10px;padding:7px 10px;border:1px solid var(--line);border-radius:8px;font-size:11px;color:var(--muted-foreground);align-items:center;background:color-mix(in srgb,var(--muted-foreground) 4%,transparent)}.fl-legend i{display:inline-block;width:7px;height:7px;border-radius:50%;margin-right:6px;vertical-align:middle;background:var(--c)}.fl-legend .fl-legend-label{margin-right:2px;font-weight:600}.fl-legend .lg-wait{--c:hsl(101 54% 31%)}.fl-legend .lg-route{--c:hsl(212 62% 42%)}.fl-legend .lg-run{--c:hsl(174 64% 29%)}.fl-legend .lg-ok{--c:hsl(135 66% 39%)}.fl-legend .lg-fail{--c:hsl(0 66% 43%)}.fl-legend .lg-model{--c:hsl(262 40% 33%)}
 .fl-ticker{margin-top:18px;border-top:1px solid var(--line);padding-top:14px}.fl-ticker h3{margin:0 0 8px;font-size:13px;display:flex;justify-content:space-between;align-items:center;gap:8px}
 .fl-ticker ol{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
 .fl-ticker li{display:grid;grid-template-columns:62px 92px minmax(0,1fr);gap:4px 10px;align-items:baseline;padding:6px 0;border-bottom:1px solid var(--line);font-size:12px}
@@ -996,6 +996,7 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
 
   <section id="fleet-live" class="card" aria-label="Live fleet view">
     <div class="fl-head"><div><h2 title="Every request as the front logs it; values that are not reported are left out">Live fleet</h2></div><div class="fl-head-r"><span id="fl-status" class="fl-pill d" role="status">Connecting…</span><button id="fl-pause" class="btn" aria-pressed="false">Ⅱ Pause</button></div></div>
+    <div class="fl-legend" aria-label="Request status legend"><span class="fl-legend-label">Legend</span><span class="lg-wait"><i aria-hidden="true"></i>waiting</span><span class="lg-route"><i aria-hidden="true"></i>routing</span><span class="lg-run"><i aria-hidden="true"></i>running</span><span class="lg-ok"><i aria-hidden="true"></i>done</span><span class="lg-fail"><i aria-hidden="true"></i>failed · refused</span><span class="lg-model"><i aria-hidden="true"></i>loaded model</span></div>
     <p id="fl-stalenote" hidden role="status"></p>
     <p id="fl-sample" class="fl-sample hide" role="note">SAMPLE DATA · synthetic requests for a screenshot, not the live fleet</p>
     <div id="fl-kpis" class="fl-kpis"></div>
@@ -1006,7 +1007,6 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
       <section id="fl-unrep" class="fl-unrep hide" aria-label="Device not reported"></section>
       <section id="fl-traysec" class="fl-traysec" aria-label="Completed requests"><h3>Completed</h3><div id="fl-tray" class="fl-tray" role="list"></div></section>
     </div>
-    <div class="fl-legend" aria-label="Brick colours"><span class="bk xs bk-wait"><span class="bk-n">waiting</span></span><span class="bk xs bk-route"><span class="bk-n">routing</span></span><span class="bk xs bk-run"><span class="bk-n">running</span></span><span class="bk xs bk-ok"><span class="bk-n">done</span></span><span class="bk xs bk-fail"><span class="bk-n">failed · refused</span></span><span class="bk xs bk-m model-badge" style="--h:262"><span class="bk-n">loaded model</span></span></div>
     <section class="fl-ticker" aria-label="Routing decisions"><h3>Routing decisions <button id="fl-tmore" class="btn fl-tmore" type="button" hidden aria-controls="fl-ticker"></button></h3><ol id="fl-ticker"></ol><p id="fl-tempty" class="fl-empty">Waiting for feed</p></section>
   </section>
   <details class="fl-classic"><summary>Classic routing list · per-request details</summary>
@@ -2289,7 +2289,7 @@ function deviceCard(d){
 }
 function renderDeviceGrid(el,devices){setHTML(el,stateLegend()+devices.map(deviceCard).join('')+(devices.length?'':'<div class="empty">No device inventory available.</div>'))}
 async function refreshDevices(){
-  try{const r=await fetch('/gpu/devices',{cache:'no-store'});if(!r.ok)throw Error('Device inventory unavailable');DEV=await r.json();DEV_FETCH_FAILED=false;DEV_RECEIVED=performance.now();for(const d of DEV.devices)d._receivedAt=DEV_RECEIVED;refreshDetailInventory();if(tab==='tests')renderTests();if(tab==='overview')renderHosts();if(tab==='nodes')renderNodes()}
+  try{const r=await fetch('/gpu/devices',{cache:'no-store'});if(!r.ok)throw Error('Device inventory unavailable');DEV=await r.json();DEV_FETCH_FAILED=false;DEV_RECEIVED=performance.now();for(const d of DEV.devices){d._receivedAt=DEV_RECEIVED;d.models=(d.models||[]).filter(m=>!isCloudModelName(m.name))}refreshDetailInventory();if(tab==='tests')renderTests();if(tab==='overview')renderHosts();if(tab==='nodes')renderNodes()}
   catch(e){DEV_FETCH_FAILED=true;setText($('#hostsnote'),'Device inventory unavailable');setText($('#nnote'),'Device inventory unavailable');if(tab==='tests')renderTests();refreshDetailInventory()}
 }
 function eventDeviceLinks(e,host){
@@ -2326,7 +2326,8 @@ function mergeTestResult(key,result,meta={}){
   if(!testResultCanReplace(TEST_RESULTS.get(key),candidate,next))return false;
   TEST_RESULTS.set(key,candidate);return true;
 }
-function testModelAllowed(d,m){return !(Number.isFinite(d?.model_limit_bytes)&&Number.isFinite(m?.size)&&m.size>d.model_limit_bytes)}
+function isCloudModelName(name){const n=String(name||'').replace(/-ctx\d+k$/i,'');return n.endsWith(':cloud')||n.endsWith('-cloud')||n.includes(':cloud-')}
+function testModelAllowed(d,m){return !isCloudModelName(m?.name)&&!(Number.isFinite(d?.model_limit_bytes)&&Number.isFinite(m?.size)&&m.size>d.model_limit_bytes)}
 function testPairs(){return DEV.devices.filter(d=>d.kind!=='controller'&&inventoryVerified(d)&&($('#t-controller-filter').value==='*'||(d.controller?.id||'')===$('#t-controller-filter').value)).flatMap(d=>(d.models||[]).filter(m=>testModelAllowed(d,m)).map(m=>({d,m})))}
 function testAction(d,m){const r=TEST_RESULTS.get(testKey(d.id,m.name));return `<button role="menuitem" class="btn t-test" ${TEST_PENDING.has(testKey(d.id,m.name))||r?.running||r?.queued?'disabled':''}>Test</button>`}
 function testPresentation(r){
@@ -2351,8 +2352,11 @@ function testWhereHTML(d,m,r){
   const a=r.actual||{},sel=r.selected||{},name=id=>{const x=DEV.devices.find(v=>v.id===id);return x?(x.name||x.id):id};
   const selDev=sel.device||d.id,actDev=a.device||null,mismatch=actDev&&actDev!==selDev;
   const modelMismatch=a.model&&a.model!==m.name;
-  const err=r.error?(typeof r.error==='string'?r.error:[r.error.code,r.error.message].filter(Boolean).join(': ')):'';
-  const bits=[mismatch?`<span class="warn">answered by <b class="warn">${esc(name(actDev))}</b></span>`:'',modelMismatch?`<span class="warn">answered as ${esc(a.model)}</span>`:'',err?`<span class="t-err">${esc(err)}</span>`:''].filter(Boolean);
+  const neutral=['skipped','cancelled','interrupted'].includes(r.status)||['cancelled','interrupted','not_applicable'].includes(r.error?.code);
+  let err=r.error?(typeof r.error==='string'?r.error:[r.error.code,r.error.message].filter(Boolean).join(': ')):'';
+  if(neutral)err=String(err).replace(/^not_applicable:\s*/,'');
+  const errClass=neutral?'t-note':'t-err';
+  const bits=[mismatch?`<span class="warn">answered by <b class="warn">${esc(name(actDev))}</b></span>`:'',modelMismatch?`<span class="warn">answered as ${esc(a.model)}</span>`:'',err?`<span class="${errClass}">${esc(err)}</span>`:''].filter(Boolean);
   return bits.length?`<div class="t-where">${bits.join('')}</div>`:'';
 }
 /* Tests tab GPU column: one badge per GPU with a small static GPU board (the Live card look: board, fins, fan),
@@ -2450,7 +2454,7 @@ async function runTestPair({d,m},batchId){
   const preset=$('#t-preset').value;
   const body={batch_id:batchId,device:d.id,controller:d.controller?.id||null,model:m.name,timeout_s:120,manual:true,...(preset==='custom'?{prompt:$('#t-prompt').value}:{preset})};
   const started=performance.now(),abort=new AbortController(),timer=setTimeout(()=>abort.abort(),125000);
-  try{const r=await fetch('/gpu/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:abort.signal});const j=await r.json();if(!r.ok){const error=typeof j.error==='object'?j.error:{code:'http_'+r.status,message:typeof j.error==='string'?j.error:'Test request returned HTTP '+r.status};TEST_RESULTS.set(key,{...j,ok:false,error,finished_at_iso:new Date().toISOString(),elapsed_ms:Math.round(performance.now()-started)})}else TEST_RESULTS.set(key,j)}
+  try{const r=await fetch('/gpu/test',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:abort.signal});let j=null;try{j=JSON.parse(await r.text())}catch(_){j={ok:false,error:{code:'http_'+r.status,message:'Server returned HTTP '+r.status+' (non-JSON response)'}}}if(!r.ok){const error=typeof j.error==='object'?j.error:{code:'http_'+r.status,message:typeof j.error==='string'?j.error:'Test request returned HTTP '+r.status};TEST_RESULTS.set(key,{...j,ok:false,error,finished_at_iso:new Date().toISOString(),elapsed_ms:Math.round(performance.now()-started)})}else TEST_RESULTS.set(key,j)}
   catch(e){TEST_RESULTS.set(key,{ok:false,selected:{device:d.id,controller:d.controller?.id||null},model:m.name,finished_at_iso:new Date().toISOString(),elapsed_ms:Math.round(performance.now()-started),error:{code:e.name==='AbortError'?'timeout':'request_failed',message:e.name==='AbortError'?'The browser stopped waiting for the test response. The server may still be running it.':String(e)}})}
   finally{clearTimeout(timer);const completed=TEST_RESULTS.get(key);TEST_RESULTS.set(key,{...completed,_uiRun:execution});TEST_PENDING.delete(key);const deferred=TEST_DEFERRED.get(key);TEST_DEFERRED.delete(key);if(deferred)mergeTestResult(key,deferred);const result=TEST_RESULTS.get(key);$('#t-single-status').textContent=(d.name||d.id)+' · '+m.name+' · '+(result?.ok?'passed':result?.error?.message||'failed');renderTests()}
 }
@@ -2499,7 +2503,7 @@ async function runTestRows(rows,single=false){
   try{
     const preset=$('#t-preset').value,body={source:'test_all',targets:rows.map(({d,m})=>({device:d.id,model:m.name})),manual:true,timeout_s:120,...(preset==='custom'?{prompt:$('#t-prompt').value}:{preset})};
     const response=await fetch('/gpu/test/batches',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
-    const state=await response.json();if(!response.ok)throw Error(state.error||'Could not start batch');TestProgress.minimized=false;await TestProgress.attach(state);
+    let state=null;try{state=JSON.parse(await response.text())}catch(_){state={error:{code:'http_'+response.status,message:'Server returned HTTP '+response.status+' (non-JSON response)'}}}if(!response.ok)throw Error((typeof state?.error==='string'?state.error:state?.error?.message)||'Could not start batch');TestProgress.minimized=false;await TestProgress.attach(state);
   }catch(e){TEST_BUSY=false;$('#t-progress').textContent=String(e)}finally{$('#t-run-all').disabled=TEST_BUSY}
 }
 $('#t-run-all').onclick=()=>runTestRows(testPairs());
@@ -3979,7 +3983,7 @@ DASHBOARD_UI_OVERRIDES = """
 #mt .c-worker,#mt .c-server,#mt .c-site{white-space:normal;overflow-wrap:anywhere}
 #nt .c-st,#ht .c-st{width:44px!important;max-width:44px;text-align:center}
 #nt .c-st .sub,#ht .c-st .sub{display:block!important;white-space:normal}
-.m-prov{display:block;font-size:11px;color:var(--muted-foreground);white-space:normal}#t-kpis{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}@media(max-width:600px){#t-table td[data-label="Result"]{width:100%!important;display:block!important}#t-table td[data-label] .t-where{grid-column:1/-1}}.t-where span{white-space:normal;overflow-wrap:anywhere}.t-where{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11.5px;color:var(--muted-foreground)}.t-where b{color:var(--foreground);font-weight:600}.t-where .warn,.t-where b.warn{color:var(--warning)}.t-where .t-err{flex-basis:100%;color:var(--destructive);overflow-wrap:anywhere}
+.m-prov{display:block;font-size:11px;color:var(--muted-foreground);white-space:normal}#t-kpis{grid-template-columns:repeat(auto-fit,minmax(180px,1fr))}@media(max-width:600px){#t-table td[data-label="Result"]{width:100%!important;display:block!important}#t-table td[data-label] .t-where{grid-column:1/-1}}.t-where span{white-space:normal;overflow-wrap:anywhere}.t-where{display:flex;flex-wrap:wrap;gap:2px 10px;margin-top:4px;font-size:11.5px;color:var(--muted-foreground)}.t-where b{color:var(--foreground);font-weight:600}.t-where .warn,.t-where b.warn{color:var(--warning)}.t-where .t-err{flex-basis:100%;color:var(--destructive);overflow-wrap:anywhere}.t-where .t-note{flex-basis:100%;color:var(--muted-foreground);overflow-wrap:anywhere}
 #nt .c-st{width:auto!important;max-width:220px!important;text-align:left}#nt .nstat{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;min-width:0}#nt .nact{font-size:12px;color:var(--muted-foreground);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:180px}#nt .nact.warn{color:var(--warning)}#nt .nact.info{color:var(--blue)}#nt .nstat .cd{font-size:11px;white-space:nowrap}#nt th:nth-child(2){width:15%}
 .rt-viewport{flex:1;min-width:0}.rt-queue{max-width:220px}.rt-queue-list{max-height:240px;overflow:auto}.rt-queue-slot{flex:none}
 #mt{table-layout:auto!important}#mt td,#mt th{width:auto!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-worker{min-width:170px!important}#mt .c-model{min-width:232px!important;white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important}#mt .c-model .model-badge{white-space:nowrap!important;overflow-wrap:normal!important;word-break:normal!important;max-width:none!important}#tab-models .tbl-wrap{max-width:100%;overflow-x:auto}

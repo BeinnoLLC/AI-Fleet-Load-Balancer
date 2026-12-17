@@ -74,7 +74,10 @@ class DiagnosticBatches:
                         out['error'] = dict(code='controller_unreachable', message=f'{type(exc).__name__}: {exc}')
                     if row['status'] == 'cancelled':
                         continue
-                    row.update(status='ok' if out['ok'] else 'failed', result=out)
+                    row_status = ('ok' if out.get('ok') else
+                                  'skipped' if out.get('status') == 'skipped' or
+                                  (out.get('error') or {}).get('code') in ('not_applicable', 'cancelled', 'interrupted', 'model_not_installed', 'reserved_for_user') else 'failed')
+                    row.update(status=row_status, result=out)
                     self.store.save_batch(state)
         tasks = [asyncio.create_task(lane(rows)) for rows in queues.values()]
         try:
