@@ -183,8 +183,6 @@ class Front:
         self.tmp = tempfile.mkdtemp()
         state_dir = os.path.join(self.tmp, "state")
         os.makedirs(state_dir)
-        with open(os.path.join(state_dir, "settings_wizard.json"), "w") as fh:
-            json.dump({"memory_guard_percent": 99}, fh)
         force = os.path.join(self.tmp, "force")
         hosts = [{"name": "selfhost", "url": f"http://127.0.0.1:{self.front}",
                   "user_yield": {"enabled": True, "sustain_s": 0, "minutes": 15, "force_file": force}},
@@ -198,6 +196,8 @@ class Front:
                "JEV_EVENT_DB": os.path.join(self.tmp, "e.db"), "GPU_POLL_INTERVAL": "1", "JEV_V1_MAX_WAIT": "4",
                "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192", "FLEET_YIELD_EXEMPT_HOSTS": exempt,
                "FLEET_STATE_DIR": state_dir}
+        from tests.fake_local_gpu import install as fake_local_gpu
+        fake_local_gpu(self.tmp, env)
         self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "ollama_front.py")], cwd=HERE, env=env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):

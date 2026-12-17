@@ -224,7 +224,7 @@ class SelfHostDisabled(_Env):
             code, _, body = f.chat()
             self.assertIn(code, (404, 503)); self.assertEqual(f.counts["local"], 0)
             if code == 503:
-                self.assertTrue("No GPU in the fleet can run" in body or "fleet busy" in body, body)
+                self.assertIn("No GPU in the fleet can run", body)
             # a client pinning num_ctx must not bring the request back to the disabled local host either
             code, _, _ = f.call("/v1/chat/completions", {"model": MODEL, "max_tokens": 3, "options": {"num_ctx": 16384},
                                                            "messages": [{"role": "user", "content": "hi"}]})
@@ -249,8 +249,6 @@ class _FrontNoYield(_BaseFront):
         self.tmp = tempfile.mkdtemp()
         state_dir = os.path.join(self.tmp, "state")
         os.makedirs(state_dir)
-        with open(os.path.join(state_dir, "settings_wizard.json"), "w") as fh:
-            json.dump({"memory_guard_percent": 99}, fh)
         hosts = [{"name": "selfhost", "url": f"http://127.0.0.1:{self.front}"},
                  {"name": "peer", "url": f"http://127.0.0.2:{self.peer}"}]
         hf = os.path.join(self.tmp, "hosts.json")
@@ -262,6 +260,8 @@ class _FrontNoYield(_BaseFront):
                "JEV_EVENT_DB": os.path.join(self.tmp, "e.db"), "GPU_POLL_INTERVAL": "1", "JEV_V1_MAX_WAIT": "4",
                "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192", "FLEET_HOST_MODELS": hm_path,
                "FLEET_STATE_DIR": state_dir}
+        from tests.fake_local_gpu import install as fake_local_gpu
+        fake_local_gpu(self.tmp, env)
         self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "ollama_front.py")], cwd=HERE, env=env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):

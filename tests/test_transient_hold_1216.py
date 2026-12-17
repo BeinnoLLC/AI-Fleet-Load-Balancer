@@ -319,7 +319,8 @@ class Peer:
                                             "models": rows, "num_parallel": 2, "yielded": outer.yielded,
                                             "yield_until": outer.yield_until, "yield_reason": "user at the keyboard"})
                 if self.path.startswith("/api/ps"):
-                    return self._send(200, {"models": [{"name": m, "size_vram": 1} for m in outer.resident]})
+                    return self._send(200, {"models": [{"name": m, "size": models[m], "size_vram": models[m]}
+                                                       for m in outer.resident]})
                 return self._send(200, {"models": rows})
 
             def do_POST(self):

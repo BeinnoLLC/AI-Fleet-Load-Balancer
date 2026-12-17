@@ -64,8 +64,6 @@ class YieldRouting(unittest.TestCase):
         cls.force = os.path.join(cls.tmp, "force")
         state_dir = os.path.join(cls.tmp, "state")
         os.makedirs(state_dir)
-        with open(os.path.join(state_dir, "settings_wizard.json"), "w") as fh:
-            json.dump({"memory_guard_percent": 99}, fh)
         hosts = [{"name": "selfhost", "url": f"http://127.0.0.1:{FRONT}",
                   "user_yield": {"enabled": True, "sustain_s": 0, "minutes": 15, "force_file": cls.force}},
                  {"name": "peer", "url": f"http://127.0.0.2:{PEER}"}]
@@ -78,6 +76,8 @@ class YieldRouting(unittest.TestCase):
                "FLEET_HOSTS_FILE": hf, "JEV_PORT": str(FRONT), "JEV_HOST": "127.0.0.1", "JEV_EVENT_DB": os.path.join(cls.tmp, "e.db"),
                "GPU_POLL_INTERVAL": "1", "JEV_V1_MAX_WAIT": "4", "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192",
                "FLEET_STATE_DIR": state_dir}
+        from tests.fake_local_gpu import install as fake_local_gpu
+        fake_local_gpu(cls.tmp, env)
         cls.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "ollama_front.py")], cwd=HERE, env=env,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):

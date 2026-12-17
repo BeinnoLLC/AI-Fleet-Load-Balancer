@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from tests.fake_local_gpu import install as fake_local_gpu
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -127,6 +128,7 @@ class HubCase(unittest.TestCase):
                "FLEET_STATE_DIR": os.path.join(cls.d, "state")}
         env.pop("DEVICE_SELECT", None)
         env.update(cls.ENV)
+        fake_local_gpu(cls.d, env)
         cls.proc = subprocess.Popen([PY, os.path.join(ROOT, "ollama_front.py")],
                                     cwd=cls.d, env=env, stdout=subprocess.DEVNULL,
                                     stderr=open(os.path.join(tempfile.gettempdir(), f"fleet-e2e-{cls.__name__}.log"), "w"))
@@ -312,12 +314,6 @@ class LocalServes(HubCase):
     def prepare(cls):
         cls.local = Peer("local")
         cls.local.resident = True
-        state_dir = os.path.join(cls.d, "state")
-        os.makedirs(state_dir, exist_ok=True)
-        # This test exercises route lifecycle, not the runner's current host GPU
-        # occupancy. Keep it deterministic when the developer machine happens to
-        # be above the production 90% cold-load guard.
-        json.dump({"memory_guard_percent": 99}, open(os.path.join(state_dir, "settings_wizard.json"), "w"))
 
     @classmethod
     def upstream(cls):
