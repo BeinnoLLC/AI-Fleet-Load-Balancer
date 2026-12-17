@@ -21,6 +21,8 @@ Environment="OLLAMA_HOST=127.0.0.1:11436"
 # pin by PCI bus order so index 0 is always the same card (nvidia-smi index 0)
 Environment="CUDA_DEVICE_ORDER=PCI_BUS_ID"
 Environment="CUDA_VISIBLE_DEVICES=0"
+# Vulkan ignores CUDA_VISIBLE_DEVICES and sees every GPU: without this, a full GPU0 made Ollama place runners on the other GPU via Vulkan (live: g1 runner landed on the 3090 Ti display GPU) (2026-12-17)
+Environment=OLLAMA_VULKAN=0
 Environment="OLLAMA_SCHED_SPREAD=0"
 Environment="OLLAMA_NUM_PARALLEL=2"
 Environment="OLLAMA_MAX_LOADED_MODELS=2"

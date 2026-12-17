@@ -1272,7 +1272,7 @@ def _build_app() -> FastAPI:
     def _yield_status() -> dict:
         w = state.get("yield")
         return w.status() if w else {"yielded": False, "yield_until": None, "yield_reason": None,
-                                     "user_yield_enabled": False}
+                                     "user_yield_enabled": False, "backend_gpus": "not collected"}
 
     def _self_yield_blocks() -> bool:
         """This host is yielded to its user AND the current request is not exempt for this host."""

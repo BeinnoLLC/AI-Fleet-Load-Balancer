@@ -38,6 +38,15 @@ status=$(curl -s --max-time 5 "$FRONT/gpu/status")
 if printf '%s' "$status" | grep -q '"yielded": *true'; then
   echo "$(date '+%F %T') host yielded to its user: warm skipped"; exit 0
 fi
+# A sibling front may have found user activity on a GPU where this backend can
+# place a runner (including a Vulkan placement outside CUDA_VISIBLE_DEVICES).
+for port in ${FLEET_LOCAL_FRONTS:-11434 11444 11445}; do
+  case "$port" in ''|*[!0-9]*) continue;; esac
+  local_status=$(curl -s --max-time 2 "http://127.0.0.1:$port/gpu/status")
+  if printf '%s' "$local_status" | grep -q '"yielded": *true'; then
+    echo "$(date '+%F %T') local front :$port yielded to its user: warm skipped"; exit 0
+  fi
+done
 
 # canonical "name:tag" (an untagged name means :latest)
 canon() { case "$1" in *:*) printf '%s' "$1";; *) printf '%s:latest' "$1";; esac; }

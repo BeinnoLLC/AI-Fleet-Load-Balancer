@@ -1,4 +1,7 @@
 import json, os, tempfile, time, unittest
+from unittest.mock import patch
+from io import StringIO
+from types import SimpleNamespace
 import user_gpu as u
 from user_gpu import Proc, evaluate, YieldState
 from gpu_monitor import FleetMonitor
@@ -12,7 +15,7 @@ def P(name, sm=0, fb=0, cmd=""):
 
 class Detect(unittest.TestCase):
     def test_ai_and_baseline_ignored(self):
-        procs = [P("llama-server", 90, 20000), P("gnome-shell", 5, 300), P("Xwayland", 0, 4),
+        procs = [P("llama-server", 90, 20000, "/usr/local/lib/ollama/llama-server"), P("gnome-shell", 5, 300), P("Xwayland", 0, 4),
                  P("python3", 80, 5000, "python ComfyUI/main.py"), P("python", 40, 6900, "/x/hermes-speech/venv/bin/python srv")]
         self.assertFalse(evaluate(procs, {}, False).in_use)
 
@@ -23,7 +26,7 @@ class Detect(unittest.TestCase):
     def test_any_session_activity_is_ineligible_even_with_no_gpu_use(self):
         v = evaluate([], {}, True)
         self.assertTrue(v.in_use); self.assertEqual(v.kind, "session"); self.assertIn("USER ACTIVE", v.reason)
-        v = evaluate([P("llama-server", 90, 20000)], {}, {"active": True, "idle_s": 12.0, "session": "7", "user": "bob", "source": "mutter"})
+        v = evaluate([P("llama-server", 90, 20000, "/usr/local/lib/ollama/llama-server")], {}, {"active": True, "idle_s": 12.0, "session": "7", "user": "bob", "source": "mutter"})
         self.assertTrue(v.in_use); self.assertIn("input 12 s ago", v.reason); self.assertIn("session 7", v.reason)
 
     def test_session_yield_can_be_switched_off(self):
@@ -49,6 +52,81 @@ def PG(name, gpu, sm=0, fb=0, kind="C+G", cmd=""):
 
 
 class CpuAndPerGpu(unittest.TestCase):
+    def test_unsloth_model_path_containing_ollama_yields_gpu1(self):
+        cmd = ("/home/hazemhagrass/.unsloth/llama.cpp/llama-server "
+               "-m /media/hazemhagrass/Master/AI/ollama/.studio_links/b590fed263/deepseek-coder-v2-16b.gguf "
+               "--port 55265 --parallel 4 --flash-attn on")
+        p = PG("llama-server", 1, 12, 11250, "C", cmd)
+        with patch("user_gpu._proc_ppid", return_value=123), patch("builtins.open", side_effect=PermissionError):
+            v = evaluate([p], {"gpu_index": 1}, {"active": True, "idle_s": 2.0}, display={0})
+        self.assertTrue(v.in_use)
+        self.assertEqual(v.kind, "session")
+        self.assertIn(1, v.gpus)
+        self.assertIn(p, v.procs)
+
+    def test_unsloth_llama_server_is_user_work_on_gpu1(self):
+        p = PG("llama-server", 1, 12, 11250, "C", "/home/user/.unsloth/llama.cpp/llama-server -m model.gguf")
+        with patch("user_gpu._proc_ppid", return_value=123), patch("builtins.open", side_effect=PermissionError):
+            v = evaluate([p], {"gpu_index": 1}, True, display={0})
+        self.assertTrue(v.in_use)
+        self.assertIn(1, v.gpus)
+        self.assertFalse(evaluate([p], {"gpu_index": 1, "ignore": ["llama-server"]}, False, display={0}).in_use)
+
+    def test_ollama_runner_ignored_on_gpu1(self):
+        p = PG("llama-server", 1, 90, 11000, "C", "/usr/local/lib/ollama/llama-server --model /media/hazemhagrass/Master/AI/ollama/blobs/sha256-abc --port 43913")
+        self.assertFalse(evaluate([p], {"gpu_index": 1}, False, display={0}).in_use)
+
+    def test_ollama_executable_ignored_on_gpu1(self):
+        p = PG("ollama", 1, 90, 11000, "C", "/usr/local/bin/ollama runner")
+        self.assertFalse(evaluate([p], {"gpu_index": 1}, False, display={0}).in_use)
+
+    def test_ollama_parent_also_identifies_runner(self):
+        p = PG("llama-server", 1, 90, 11000, "C", "/tmp/llama-server")
+        with patch("user_gpu._proc_ppid", return_value=123), patch("builtins.open", return_value=StringIO("ollama\n")):
+            self.assertFalse(evaluate([p], {"gpu_index": 1}, False, display={0}).in_use)
+
+    def test_backend_leak_expands_scope_and_status(self):
+        t = [100.0]
+        p = PG("llama-server", 0, 90, 10351, "C", "/usr/local/lib/ollama/llama-server")
+        p.pid = 432
+        with patch("user_gpu.discover_backend_gpus", return_value={0: (432, 10351)}):
+            st = YieldState({"gpu_index": 1, "force_file": "/nonexistent/x"}, sampler=lambda: [p],
+                            session_fn=lambda: True, now=lambda: t[0], cpu_fn=lambda: [])
+            st.tick(); t[0] += 11
+            self.assertEqual(st.tick(), "yield")
+        s = st.status()
+        self.assertEqual(s["backend_gpus"], [0])
+        self.assertEqual(s["backend_runners"], {"0": {"pid": 432, "mb": 10351}})
+        self.assertIn("placed outside FLEET_GPU_INDEXES=1", s["yield_reason"])
+        self.assertIn("display GPU", s["user_gpus"]["0"])
+
+    def test_backend_discovery_failure_retains_scoped_behavior(self):
+        with patch.dict(os.environ, {"FLEET_BACKEND_PID": "", "FLEET_BACKEND_UNIT": ""}), \
+             patch("user_gpu.subprocess.run", side_effect=OSError("systemd unavailable")):
+            self.assertIsNone(u.discover_backend_gpus([], "http://127.0.0.1:11437"))
+        with patch("user_gpu.discover_backend_gpus", return_value=None):
+            st = YieldState({"gpu_index": 1, "force_file": "/nonexistent/x"}, sampler=lambda: [],
+                            session_fn=lambda: True, now=lambda: 100.0, cpu_fn=lambda: [])
+            st.tick()
+        self.assertFalse(st.yielded)
+        self.assertEqual(st.status()["backend_gpus"], "not collected")
+        self.assertEqual(st.status()["backend_runners"], "not collected")
+
+    def test_backend_discovery_matches_upstream_unit_and_descendants(self):
+        p = PG("llama-server", 0, 90, 10351, "C", "/usr/local/lib/ollama/llama-server")
+        p.pid = 432
+        def systemctl(args, **kwargs):
+            if "list-units" in args:
+                return SimpleNamespace(stdout="ollama-g0.service loaded active running\nollama-g1.service loaded active running\n")
+            unit = args[2]
+            return SimpleNamespace(stdout=("MainPID=100\nEnvironment=OLLAMA_HOST=127.0.0.1:11436\n" if unit == "ollama-g0.service"
+                                           else "MainPID=200\nEnvironment=OLLAMA_HOST=127.0.0.1:11437\n"))
+        with patch.dict(os.environ, {"FLEET_BACKEND_PID": "", "FLEET_BACKEND_UNIT": ""}), \
+             patch("user_gpu.subprocess.run", side_effect=systemctl), \
+             patch("user_gpu.os.listdir", return_value=["100", "200", "432"]), \
+             patch("user_gpu._proc_ppid", side_effect=lambda pid: {100: 1, 200: 1, 432: 200}[pid]):
+            self.assertEqual(u.discover_backend_gpus([p], "http://127.0.0.1:11437"), {0: (432, 10351)})
+
     def test_interactive_cpu_is_a_user_signal_background_jobs_are_not(self):
         # browser/agent CPU alone is NOT presence (Chrome automation runs all day); with recent input it is only evidence
         self.assertFalse(evaluate([], {}, False, cpu_procs=[("chrome", 0.9), ("Isolated Web Co", 0.1)]).in_use)
@@ -57,6 +135,10 @@ class CpuAndPerGpu(unittest.TestCase):
         self.assertFalse(evaluate([], {}, False, cpu_procs=[("cc1plus", 20.0), ("restic", 8.0), ("ollama", 12.0),
                                                            ("python3", 6.0), ("hermes", 3.0)]).in_use)
 
+    def test_ollama_in_cpu_argument_does_not_hide_interactive_app(self):
+        v = evaluate([], {}, True, cpu_procs=[("chrome", 1.0, "/usr/bin/chrome /media/models/ollama/model.gguf")])
+        self.assertIn("interactive CPU", v.reason)
+
     def test_background_job_plus_input_still_counts_via_session(self):
         self.assertTrue(evaluate([], {}, True, cpu_procs=[("cc1plus", 20.0)]).in_use)
 
@@ -64,19 +146,19 @@ class CpuAndPerGpu(unittest.TestCase):
         self.assertFalse(evaluate([], {"cpu_cores": 2.0}, False, cpu_procs=[("chrome", 0.9)]).in_use)
 
     def test_per_gpu_decision_only_flags_the_gpu_the_user_is_on(self):
-        procs = [PG("gnome-shell", 0, kind="G"), PG("llama-server", 1, 80, 20000, "C"),
+        procs = [PG("gnome-shell", 0, kind="G"), PG("llama-server", 1, 80, 20000, "C", "/usr/local/lib/ollama/llama-server"),
                  PG("steam", 0, 10, 800)]
         v = evaluate(procs, {}, False)
         self.assertTrue(v.in_use); self.assertEqual(set(v.gpus), {0}); self.assertIn("steam", v.gpus[0])
 
     def test_display_gpu_counts_as_users_gpu_when_a_session_is_active(self):
-        procs = [PG("gnome-shell", 0, kind="G"), PG("llama-server", 0, 40, 12000, "C"), PG("llama-server", 1, 70, 20000, "C")]
+        procs = [PG("gnome-shell", 0, kind="G"), PG("llama-server", 0, 40, 12000, "C", "/usr/local/lib/ollama/llama-server"), PG("llama-server", 1, 70, 20000, "C", "/usr/local/lib/ollama/llama-server")]
         v = evaluate(procs, {}, {"active": True, "idle_s": 4.0, "session": "7", "user": "bob", "source": "mutter"})
         self.assertEqual(set(v.gpus), {0}); self.assertIn("display GPU", v.gpus[0]); self.assertEqual(v.kind, "session")
 
     def test_status_exposes_user_gpus_and_placement_capability(self):
         t = [100.0]
-        st = YieldState({"force_file": "/nonexistent/x"}, sampler=lambda: [PG("gnome-shell", 0, kind="G"), PG("llama-server", 1, 50, 9000, "C")],
+        st = YieldState({"force_file": "/nonexistent/x"}, sampler=lambda: [PG("gnome-shell", 0, kind="G"), PG("llama-server", 1, 50, 9000, "C", "/usr/local/lib/ollama/llama-server")],
                         session_fn=lambda: {"active": True, "idle_s": 1.0}, now=lambda: t[0], cpu_fn=lambda: [])
         st.tick(); t[0] += 11; self.assertEqual(st.tick(), "yield")
         s = st.status()
@@ -354,7 +436,7 @@ class BackgroundIsNotPresence(unittest.TestCase):
     HERE = {"active": True, "idle_s": 3.0, "present": True, "session": "7", "user": "u", "source": "mutter"}
 
     def test_open_session_with_chrome_automation_and_inhibitors_is_eligible(self):
-        procs = [PG("gnome-shell", 0, kind="G"), PG("chrome", 0, 40, 2500, "C+G"), PG("llama-server", 0, 60, 9000, "C")]
+        procs = [PG("gnome-shell", 0, kind="G"), PG("chrome", 0, 40, 2500, "C+G"), PG("llama-server", 0, 60, 9000, "C", "/usr/local/lib/ollama/llama-server")]
         v = evaluate(procs, {}, self.OPEN, cpu_procs=[("chrome", 3.0, "/opt/google/chrome/chrome"), ("claude", 1.0, "claude")],
                      watch={"inhibitors": ["mutter: idle-inhibit", "Claude: keep awake"], "audio": []})
         self.assertFalse(v.in_use)
