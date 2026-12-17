@@ -701,6 +701,8 @@ class Site:
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
                         "gizmo": self._gizmo_view(n), "inflight": max(0, int(p.get("inflight") or 0)) if self.online(p) else None,
+                        "slow": bool(p.get("slow")), "failing": bool(p.get("failing")),
+                        "open_until": p.get("open_until") if isinstance(p.get("open_until"), (int, float)) else None,
                         "loaded": _loaded_view(p.get("loaded")) if self.online(p) else None, "loaded_at": p.get("ts") if self.online(p) else None, "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
@@ -714,7 +716,7 @@ class Site:
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
+    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "slow", "failing", "open_until", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
                    "ts", "enrolled_id", "models_last_seen", "inventory_provenance", "agent_hash", "ollama_version", "asset_sha", "up_to_date", "models_path",
                    "gpu_procs", "max_loaded_models")
     PROTECTED_NODE_KEYS = frozenset(NODE_FIELDS) | {"name", "online", "yielded", "vram_gb", "locked", "session_user", "customer_active"}
@@ -803,8 +805,15 @@ class Site:
         KV cache of num_ctx, the daemon floor when unknown), so the bigger cards stay free for bigger models.
         When no card is known to fit (size or VRAM not reported), the largest card is taken, as before."""
         now, best = time.time(), None
+        ties = []
         for n, p in self.pcs.items():
-            if n in exclude or not self.online(p) or self.effective_yield(n, p) or (p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked") or p.get("open_until", 0) > now:
+            if (n in exclude or not self.online(p) or self.effective_yield(n, p)
+                    or p.get("slow") or p.get("failing")
+                    or (p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked")
+                    or p.get("open_until", 0) > now
+                    or any(isinstance(g.get("temperature_c"), (int, float)) and
+                           g["temperature_c"] >= float(os.environ.get("FLEET_HOT_TEMP_C", "83"))
+                           for g in p.get("gpus") or [])):
                 continue
             if self.fst._read()["nodes"].get(n, {}).get("status") != "approved":
                 continue
@@ -816,16 +825,28 @@ class Site:
             gb, vram = self._model_gb(p, model), p.get("vram_gb") or 0
             if not vram and not p.get("gpus") and not _is_embedding(model):
                 continue   # no GPU detected (e.g. medianet5): embeddings only, never generation on its CPU
-            fits = bool(gb and vram and vram >= self._need_gb(gb, num_ctx))
+            # Node agents clamp requested context to their configured window.
+            # Fit the window they can actually serve, including direct site calls.
+            configured_ctx = self.config_for(vram).get("ctx") if vram else None
+            served_ctx = min(num_ctx, configured_ctx) if num_ctx and configured_ctx else num_ctx
+            fits = bool(gb and vram and vram >= self._need_gb(gb, served_ctx))
+            if gb and vram and not fits:
+                continue
             # the model already resident first (no load), then a card with nothing else loaded (no eviction of an
             # idle model, e.g. another PC's warm default), then the weakest card that fits
             res = _resident(p, model)
             evict = 0 if res or not (p.get("loaded") or []) else 1
             # equally good PCs (same card class): the least loaded one, so the same PC is not taken every time
-            key = (p.get("inflight", 0), 0 if res else 1, 0 if fits else 1, evict, vram if fits else -vram, self._pc_load(p), n)
-            if best is None or key < best[0]:
-                best = (key, n)
-        return best[1] if best else None
+            key = (p.get("inflight", 0), 0 if res else 1, 0 if fits else 1, evict, vram if fits else -vram, self._pc_load(p))
+            if best is None or key < best:
+                best, ties = key, [n]
+            elif key == best:
+                ties.append(n)
+        if not ties:
+            return None
+        # The route handler records _last_pick after reserving the PC. That
+        # yields a stable least-recently-used rotation within equal card bands.
+        return min(ties)
 
     def handle(self, method: str, path: str, headers: dict, body: bytes, notify=None):
         """Tunnel/router entry: -> (status, headers, iterator).

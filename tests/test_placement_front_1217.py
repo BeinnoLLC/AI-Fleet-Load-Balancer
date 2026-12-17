@@ -5,8 +5,10 @@ pytest's temporary directory.
 """
 import asyncio
 import sqlite3
+import time
 
 import ollama_front
+import fleet_site
 from tests import inproc_front as F
 
 
@@ -87,11 +89,14 @@ def test_wizard_settings_change_live_drain_memory_guard_and_breaker_cooldown(mon
         assert blocked.status_code == 503 and "load guard 90%" in blocked.text
 
         saved = await client.post("/gpu/settings/wizard", json={
-            "machine_drain": {"a": False}, "memory_guard_percent": {"a:0": 95},
+            "machine_drain": {"a": False}, "memory_guard_percent": {"a:0": 90},
             "breaker_cooldown": 1, "usage_preload": False, "preload_lead_time": 5,
         })
         assert saved.status_code == 200, saved.text
-        assert placement.setting("load_guard_used_ratio", machine="a", gpu=0) == .95
+        assert placement.setting("load_guard_used_ratio", machine="a", gpu=0) == .90
+        assert (await client.post("/gpu/settings/wizard", json={"memory_guard_percent": {"a:0": 95}})).status_code == 400
+        a.used_mb = 500
+        await asyncio.sleep(1.1)
         allowed = await chat(client, TINY, "a", .2)
         assert allowed.status_code == 200, allowed.text
 
@@ -117,7 +122,7 @@ def test_reservations_release_on_admission_timeout_and_disconnect(monkeypatch, t
 
     async def scenario(client, state, db):
         placement = state["placement"]
-        admitted = await chat(client, HEAVY, "a", .5)
+        admitted = await chat(client, HEAVY, wait=.5)
         assert admitted.status_code == 200
 
         token = state["gpu"].begin_request(a.url)
@@ -164,6 +169,7 @@ def test_spill_is_excluded_guard_blocks_cold_load_and_real_failure_trips_breaker
         a.response_status = 200
         a.ps_models = []
         state["placement"].breaker_result("a", 0, True)
+        monkeypatch.setattr(state["gpu"], "_upstream_ok", lambda *_: True)
         a.used_mb = 23500
         await asyncio.sleep(1.1)
         state["health"].get(a.url).loaded_rows = []
@@ -194,3 +200,106 @@ def test_housekeeping_executes_rebalance_move_on_target(monkeypatch, tmp_path):
 
     run_front(monkeypatch, tmp_path, [a, b], scenario,
               env={"FLEET_PLACEMENT_HOUSEKEEPING_S": ".05"})
+
+
+def test_medianet_band_route_through_front(monkeypatch, tmp_path):
+    model, large = "light:latest", "large:latest"
+    sizes = {model: 400_000_000, large: 9_000_000_000}
+    controller = fleet_site.Site(str(tmp_path / "site-state"))
+    members = []
+    for i, (name, total, card) in enumerate((("medianet1", 4096, "GTX 1650"),
+                                             ("medianet2", 4096, "GTX 1650"),
+                                             ("medianet7", 8192, "RTX 3070"),
+                                             ("medianet8", 8192, "RTX 3070"))):
+        m = F.site_pc(i, sizes, total_mb=total, name=name)
+        m["gpus"][0]["name"] = card
+        members.append(m)
+    controller.pcs = {m["name"]: {"vram_gb": m["gpus"][0]["memory_total_mb"] / 1024,
+                                  "gpus": m["gpus"], "models": [{"name": k, "size": v} for k, v in sizes.items()],
+                                  "online": True, "ollama_ok": True} for m in members}
+    monkeypatch.setattr(controller, "online", lambda p: p.get("online", False))
+    monkeypatch.setattr(controller, "effective_yield", lambda n, p: p.get("yielded", False))
+    monkeypatch.setattr(controller, "inventory_routing", lambda p: "verified")
+    monkeypatch.setattr(controller.fst, "_read", lambda: {"nodes": {n: {"status": "approved"} for n in controller.pcs}})
+
+    def site_reply(_path, body):
+        pc = controller.pick(body["model"])
+        if pc:
+            controller.pcs[pc]["_last_pick"] = time.time()
+        return (f'{{"message":{{"role":"assistant","content":"{pc}"}},"done":true}}\n').encode()
+
+    site = F.FakeHost("medianet-vm", sizes, reply=site_reply)
+    sonic = F.FakeHost("sonic", sizes, gpu=("RTX 3090", 24576))
+    vulcan = F.FakeHost("vulcan-g1", sizes, gpu=("RTX 3090 Ti", 24576))
+    raider = F.FakeHost("raider", sizes, gpu=("RTX 4090", 16384))
+    hosts = ([{"name": "medianet-vm", "url": site.url, "mode": "push", "token": "test-only"}]
+             + [host_cfg(p) for p in (sonic, vulcan, raider)])
+    app, state, _db = F.build(monkeypatch, tmp_path, hosts)
+
+    async def go():
+        await F.start(app, state, wait_for=("sonic", "vulcan-g1", "raider"))
+        try:
+            F.feed_site(state, "medianet-vm", members, sizes)
+            async with F.client(app) as client:
+                async def ask(which=model):
+                    return await chat(client, which, wait=.2)
+                picks = [(await ask()).text for _ in range(4)]
+                assert "medianet1" in picks[0] and "medianet2" in picks[1]
+                assert "medianet1" in picks[2] and "medianet2" in picks[3]
+                assert not sonic.posts and not vulcan.posts and not raider.posts
+                for m in members[:2]:
+                    m["inflight"] = 1
+                    controller.pcs[m["name"]]["inflight"] = 1
+                F.feed_site(state, "medianet-vm", members, sizes)
+                picks = [(await ask()).text for _ in range(2)]
+                assert "medianet7" in picks[0] and "medianet8" in picks[1]
+                for m in members[2:]:
+                    m["inflight"] = 1
+                    controller.pcs[m["name"]]["inflight"] = 1
+                F.feed_site(state, "medianet-vm", members, sizes)
+                spill = await ask()
+                assert "sonic" in spill.text or "vulcan-g1" in spill.text
+                assert not raider.posts
+                for m in members:
+                    m["inflight"] = 0
+                    controller.pcs[m["name"]]["inflight"] = 0
+                members[0]["online"] = False
+                members[1]["yielded"] = True
+                controller.pcs["medianet1"]["online"] = False
+                controller.pcs["medianet2"]["yielded"] = True
+                for m in members[2:]:
+                    controller.pcs[m["name"]]["inflight"] = 0
+                F.feed_site(state, "medianet-vm", members, sizes)
+                available = await ask()
+                assert "medianet7" in available.text or "medianet8" in available.text
+                members[2]["gpus"][0]["temperature_c"] = 90
+                controller.pcs["medianet7"]["gpus"][0]["temperature_c"] = 90
+                members[3]["slow"] = True
+                controller.pcs["medianet8"]["slow"] = True
+                F.feed_site(state, "medianet-vm", members, sizes)
+                spill = await ask()
+                assert "sonic" in spill.text or "vulcan-g1" in spill.text
+                members[2]["gpus"][0]["temperature_c"] = 45
+                controller.pcs["medianet7"]["gpus"][0]["temperature_c"] = 45
+                members[2]["failing"] = True
+                controller.pcs["medianet7"]["failing"] = True
+                F.feed_site(state, "medianet-vm", members, sizes)
+                spill = await ask()
+                assert "sonic" in spill.text or "vulcan-g1" in spill.text
+                members[2]["failing"] = False
+                controller.pcs["medianet7"]["failing"] = False
+                members[2]["open_until"] = time.time() + 30
+                controller.pcs["medianet7"]["open_until"] = members[2]["open_until"]
+                F.feed_site(state, "medianet-vm", members, sizes)
+                spill = await ask()
+                assert "sonic" in spill.text or "vulcan-g1" in spill.text
+                site_posts = len(site.posts)
+                large_reply = await ask(large)
+                assert large_reply.status_code == 200 and len(site.posts) == site_posts
+                assert "sonic" in large_reply.text or "vulcan-g1" in large_reply.text or "raider" in large_reply.text
+        finally:
+            await F.stop(state)
+            for peer in (site, sonic, vulcan, raider):
+                peer.close()
+
+    asyncio.run(go())

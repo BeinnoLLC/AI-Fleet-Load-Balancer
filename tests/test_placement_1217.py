@@ -69,6 +69,16 @@ def test_03_model_larger_than_measured_gpu_never_placed(engine):
     assert c.device is None and "measured GPU" in c.reason
 
 
+def test_cold_fit_counts_only_measured_eviction_and_keeps_fixed_90_percent(engine):
+    d = dev("v", total=24576, used=12000, reclaimable_mb=4000)
+    assert not engine.fit(d, 20 * GB)[0]
+    assert engine.fit(d, 14 * GB)[0]
+    with pytest.raises(PlacementError):
+        engine.set_setting("memory_guard_percent", 95, "gpu", "v:0")
+    d["vram_used_mb"] = 24576 * .9
+    assert not engine.fit(d, GB)[0]
+
+
 def test_04_spill_detected_unloaded_and_recorded(tmp_path):
     calls = []
     async def unload(host, name): calls.append((host, name))
@@ -117,6 +127,16 @@ def test_06_residency_grows_is_bounded_and_hysteretic(engine):
     engine.now[0] += engine.setting("residency_max_s") + 1
     assert not engine.can_evict(d, "m", engine.setting("eviction_margin"))
     assert engine.can_evict(d, "m", engine.setting("eviction_margin") + .01)
+
+
+def test_heavy_reservation_can_evict_after_minimum_but_never_a_pin(engine):
+    d = dev("v")
+    engine.note_loaded(d, "m")
+    engine.now[0] += engine.setting("residency_min_s") + 1
+    assert engine.can_evict(d, "m", 1.0, heavy_reservation=True)
+    fleet_pins.add_pin(engine.conn, "v", 0, "m", kind="always", size_bytes=4 * GB,
+                       vram_mb=24576, now=engine.now[0])
+    assert not engine.can_evict(d, "m", 1.0, heavy_reservation=True)
 
 
 def test_07_measured_loading_cost_controls_second_copy(engine):
@@ -201,6 +221,15 @@ def test_13_breaker_trip_one_probe_and_restore(engine):
     assert engine.breaker_state("v", 0) == "closed"
 
 
+def test_abandoned_breaker_probe_expires(engine):
+    for _ in range(3): engine.breaker_result("v", 0, False)
+    engine.now[0] += engine.setting("breaker_cooldown_s") + 1
+    assert engine.breaker_state("v", 0, claim_probe=True) == "probe"
+    assert engine.breaker_state("v", 0) == "open"
+    engine.now[0] += engine.setting("breaker_cooldown_s") + 1
+    assert engine.breaker_state("v", 0, claim_probe=True) == "probe"
+
+
 def test_14_preload_uses_usage_and_respects_fit(engine):
     future = engine.now[0] + engine.setting("preload_lead_min") * 60
     engine.record_usage("Hermes", "m", now=future)
@@ -210,6 +239,19 @@ def test_14_preload_uses_usage_and_respects_fit(engine):
     big = dev("big", total=24576, used=0)
     rows = engine.expected_preloads([source, small, big])
     assert len(rows) == 1 and rows[0]["device"]["host"] == big["host"]
+
+
+def test_cold_inventory_preload_obeys_wizard_switch_lead_and_context(engine):
+    d = dev("v", total=8192, used=0, inventory=[{"name": "m", "size": 2 * GB}], num_parallel=2)
+    engine.record_usage("Hermes", "m", now=engine.now[0] + 300, num_ctx=131072)
+    engine.record_usage("Hermes", "m", now=engine.now[0] + 301, num_ctx=131072)
+    engine.set_setting("usage_preload", False)
+    assert engine.expected_preloads([d]) == []
+    engine.set_setting("usage_preload", True)
+    engine.set_setting("preload_lead_time", 5)
+    assert engine.expected_preloads([d]) == []  # measured free cannot hold 128k x 2 KV
+    d["vram_total_mb"] = 24576
+    assert len(engine.expected_preloads([d])) == 1
 
 
 def test_15_drain_is_persisted_and_blocks_new_routes(engine):
