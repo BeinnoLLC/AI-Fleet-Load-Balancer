@@ -52,6 +52,18 @@ def PG(name, gpu, sm=0, fb=0, kind="C+G", cmd=""):
 
 
 class CpuAndPerGpu(unittest.TestCase):
+    def test_unsloth_model_path_containing_ollama_yields_gpu1(self):
+        cmd = ("/home/hazemhagrass/.unsloth/llama.cpp/llama-server "
+               "-m /media/hazemhagrass/Master/AI/ollama/.studio_links/b590fed263/deepseek-coder-v2-16b.gguf "
+               "--port 55265 --parallel 4 --flash-attn on")
+        p = PG("llama-server", 1, 12, 11250, "C", cmd)
+        with patch("user_gpu._proc_ppid", return_value=123), patch("builtins.open", side_effect=PermissionError):
+            v = evaluate([p], {"gpu_index": 1}, {"active": True, "idle_s": 2.0}, display={0})
+        self.assertTrue(v.in_use)
+        self.assertEqual(v.kind, "session")
+        self.assertIn(1, v.gpus)
+        self.assertIn(p, v.procs)
+
     def test_unsloth_llama_server_is_user_work_on_gpu1(self):
         p = PG("llama-server", 1, 12, 11250, "C", "/home/user/.unsloth/llama.cpp/llama-server -m model.gguf")
         with patch("user_gpu._proc_ppid", return_value=123), patch("builtins.open", side_effect=PermissionError):
@@ -61,7 +73,11 @@ class CpuAndPerGpu(unittest.TestCase):
         self.assertFalse(evaluate([p], {"gpu_index": 1, "ignore": ["llama-server"]}, False, display={0}).in_use)
 
     def test_ollama_runner_ignored_on_gpu1(self):
-        p = PG("llama-server", 1, 90, 11000, "C", "/usr/local/lib/ollama/llama-server --model blob")
+        p = PG("llama-server", 1, 90, 11000, "C", "/usr/local/lib/ollama/llama-server --model /media/hazemhagrass/Master/AI/ollama/blobs/sha256-abc --port 43913")
+        self.assertFalse(evaluate([p], {"gpu_index": 1}, False, display={0}).in_use)
+
+    def test_ollama_executable_ignored_on_gpu1(self):
+        p = PG("ollama", 1, 90, 11000, "C", "/usr/local/bin/ollama runner")
         self.assertFalse(evaluate([p], {"gpu_index": 1}, False, display={0}).in_use)
 
     def test_ollama_parent_also_identifies_runner(self):
@@ -80,6 +96,7 @@ class CpuAndPerGpu(unittest.TestCase):
             self.assertEqual(st.tick(), "yield")
         s = st.status()
         self.assertEqual(s["backend_gpus"], [0])
+        self.assertEqual(s["backend_runners"], {"0": {"pid": 432, "mb": 10351}})
         self.assertIn("placed outside FLEET_GPU_INDEXES=1", s["yield_reason"])
         self.assertIn("display GPU", s["user_gpus"]["0"])
 
@@ -93,6 +110,7 @@ class CpuAndPerGpu(unittest.TestCase):
             st.tick()
         self.assertFalse(st.yielded)
         self.assertEqual(st.status()["backend_gpus"], "not collected")
+        self.assertEqual(st.status()["backend_runners"], "not collected")
 
     def test_backend_discovery_matches_upstream_unit_and_descendants(self):
         p = PG("llama-server", 0, 90, 10351, "C", "/usr/local/lib/ollama/llama-server")
@@ -116,6 +134,10 @@ class CpuAndPerGpu(unittest.TestCase):
         self.assertTrue(v.in_use); self.assertEqual(v.kind, "session"); self.assertIn("interactive CPU", v.reason)
         self.assertFalse(evaluate([], {}, False, cpu_procs=[("cc1plus", 20.0), ("restic", 8.0), ("ollama", 12.0),
                                                            ("python3", 6.0), ("hermes", 3.0)]).in_use)
+
+    def test_ollama_in_cpu_argument_does_not_hide_interactive_app(self):
+        v = evaluate([], {}, True, cpu_procs=[("chrome", 1.0, "/usr/bin/chrome /media/models/ollama/model.gguf")])
+        self.assertIn("interactive CPU", v.reason)
 
     def test_background_job_plus_input_still_counts_via_session(self):
         self.assertTrue(evaluate([], {}, True, cpu_procs=[("cc1plus", 20.0)]).in_use)

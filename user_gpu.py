@@ -31,7 +31,7 @@ since a backend may place a runner outside its configured GPU.
 Status keys (also used by fleet agents on other platforms, e.g. the Windows nodes):
   yielded (bool), yield_until (epoch s | null), yield_reason (str | null),
   user_yield_enabled (bool), user_active (bool), yield_kind ("session" | "gpu" | "forced" | null),
-  backend_gpus (list | "not collected").
+  backend_gpus (list | "not collected"), backend_runners (dict | "not collected").
 """
 from __future__ import annotations
 
@@ -184,10 +184,20 @@ def _proc_ppid(pid: int) -> int:
     return int(raw[raw.rindex(")") + 2:].split()[1])
 
 
+def _cmd_executable(cmd: str) -> str:
+    """Return argv[0] from a sampled command line, without searching its arguments."""
+    return cmd.split(None, 1)[0].lower() if cmd.strip() else ""
+
+
+def _ignored_cmd(cmd: str, fragments: list[str]) -> bool:
+    executable = _cmd_executable(cmd)
+    return any((f in executable if f == "ollama" else f in cmd) for f in fragments)
+
+
 def _ollama_runner(p: Proc) -> bool:
-    if "ollama" in p.name.lower() or "ollama" in p.cmd.lower():
+    if "ollama" in p.name.lower() or "ollama" in _cmd_executable(p.cmd):
         return True
-    if "llama-server" not in p.name.lower() and "llama-server" not in p.cmd.lower():
+    if "llama-server" not in p.name.lower() and "llama-server" not in _cmd_executable(p.cmd):
         return False
     try:
         if "ollama" in os.readlink(f"/proc/{p.pid}/exe").lower():
@@ -834,7 +844,7 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
         cmd = p.cmd.lower()
         if scope is not None and p.gpu not in scope:
             continue
-        if any(n.startswith(i) for i in ign) or any(f in cmd for f in ign_cmd) or _ollama_runner(p):
+        if any(n.startswith(i) for i in ign) or _ignored_cmd(cmd, ign_cmd) or _ollama_runner(p):
             continue
         if n.startswith(VM_PREFIXES):
             vm = _vm_name(p.cmd)
@@ -880,7 +890,7 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
             name, cores = item[0], item[1]
             cmdl = (item[2] if len(item) > 2 else "").lower()
             n = name.lower()
-            if cmdl and any(f in cmdl for f in ign_cmd):
+            if cmdl and _ignored_cmd(cmdl, ign_cmd):
                 continue  # python/node/etc. classified by command line: AI service, fleet, voice, ComfyUI ...
             if any(n.startswith(i) for i in cign) and not any(n.startswith(i) for i in inter):
                 continue
@@ -996,6 +1006,8 @@ class YieldState:
                 # cannot pin work to one GPU (per_gpu_placement false) yields as a whole when any is set.
                 "user_gpus": {str(k): v for k, v in self.gpus.items()} if y else {},
                 "backend_gpus": sorted(self.backend_gpus) if self.backend_gpus is not None else "not collected",
+                "backend_runners": ({str(g): {"pid": pid, "mb": mb} for g, (pid, mb) in sorted(self.backend_gpus.items())}
+                                    if self.backend_gpus is not None else "not collected"),
                 "yield_started": self.yield_started or None,
                 "inflight_abort_s": self.cfg.get("inflight_abort_s"),
                 "per_gpu_placement": bool(self.cfg.get("per_gpu_placement"))}
