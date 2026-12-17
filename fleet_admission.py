@@ -96,6 +96,7 @@ class Blocker(str):
 
 
 _FREE_OF = re.compile(r"([\d.]+) GB free of ([\d.]+) GB, needs ([\d.]+) GB")
+_PLACEMENT_FREE = re.compile(r"needs ([\d.]+) MB, only ([\d.]+) MB measured free")
 
 
 def fit_reason_transient(why: str) -> bool:
@@ -104,7 +105,9 @@ def fit_reason_transient(why: str) -> bool:
     if why.startswith("hot"):
         return True
     m = _FREE_OF.search(why)
-    return bool(m) and float(m.group(2)) + 0.5 >= float(m.group(3))
+    if m:
+        return float(m.group(2)) + 0.5 >= float(m.group(3))
+    return bool(_PLACEMENT_FREE.search(why) or why.startswith("blocked: measured VRAM"))
 
 
 def _num(name: str, default: float) -> float:
@@ -601,6 +604,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             or (url not in members_of and not has_model(r, model)
                 and not (url == primary and (r.get("is_self") or usable_models(r) is None)))
             or (size_gb and r.get("max_model_gb") and size_gb > float(r["max_model_gb"])))
+        if str(excluded.get(url) or "").startswith("not-fitting:"):
+            permanent = not fit_reason_transient(str(excluded[url]))
         transient = bool(why is not None and not permanent
                          and not str(excluded.get(url) or "").startswith(ALREADY_FAILED))
         band = (bands.get(url) or (reserved, 0))[1]
