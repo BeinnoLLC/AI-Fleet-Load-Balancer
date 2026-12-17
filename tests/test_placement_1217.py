@@ -135,6 +135,21 @@ def test_08_rebalancer_bounds_moves_and_logs_every_decision(engine):
     assert engine.conn.execute("SELECT COUNT(*) FROM placement_decisions WHERE kind='rebalance'").fetchone()[0] >= 2
 
 
+def test_08_hot_owner_goes_to_vulcan_and_lower_rate_model_to_sonic(engine):
+    engine.set_setting("daily_pin_threshold_rph", 10.0)
+    engine.set_setting("rebalance_max_moves", 2)
+    for _ in range(20): engine.record_usage("Hermes", "qwen")
+    for _ in range(5): engine.record_usage("Hermes", "glm")
+    raider = dev("raider", gpu="RTX 4090", loaded=[model("qwen", 10), model("glm", 4)])
+    vulcan = dev("vulcan-g1", slots=3)
+    sonic = dev("sonic", slots=2)
+    moves = engine.rebalance([raider, sonic, vulcan])
+    assert any(m["model"] == "qwen" and m["host"] == "vulcan-g1" for m in moves)
+    assert any(m["model"] == "glm" and m["host"] == "sonic" for m in moves)
+    assert any(p["model"] == "qwen" and p["host"] == "vulcan-g1"
+               for p in fleet_pins.active_pins(engine.conn, now=engine.now[0]))
+
+
 def test_09_daily_pin_persists_across_rebalancer_cycles(engine):
     engine.set_setting("daily_pin_threshold_rph", 1.0)
     for _ in range(2): engine.record_usage("Hermes", "m")
@@ -189,11 +204,12 @@ def test_13_breaker_trip_one_probe_and_restore(engine):
 def test_14_preload_uses_usage_and_respects_fit(engine):
     future = engine.now[0] + engine.setting("preload_lead_min") * 60
     engine.record_usage("Hermes", "m", now=future)
+    engine.record_usage("Hermes", "m", now=future + 1)
     source = dev("source", loaded=[model(gb=10)], yielded=True)
     small = dev("small", total=8192, used=0, gpu="GTX 1650")
     big = dev("big", total=24576, used=0)
     rows = engine.expected_preloads([source, small, big])
-    assert len(rows) == 1 and rows[0]["device"] is big
+    assert len(rows) == 1 and rows[0]["device"]["host"] == big["host"]
 
 
 def test_15_drain_is_persisted_and_blocks_new_routes(engine):

@@ -159,7 +159,9 @@ def _fake(host, port, name, counts):
         def do_GET(self):
             if self.path.startswith("/gpu/status"):
                 self._send(200, {"host": name, "gpus": GPU24, "leased": False, "models": [{"name": "qwen2.5:7b", "size": 4683087332}]})
-            elif self.path.startswith("/api/ps"): self._send(200, {"models": []})
+            elif self.path.startswith("/api/ps"):
+                self._send(200, {"models": [{"name": "qwen2.5:7b", "size": 4683087332,
+                                                "size_vram": 4683087332}]})
             elif self.path.startswith("/api/tags"): self._send(200, {"models": [{"name": "qwen2.5:7b", "size": 4683087332}]})
             else: self._send(200, {})
         def do_POST(self):
@@ -179,6 +181,10 @@ class Front:
         self.front, self.local, self.peer = _free(), _free(), _free()
         self.counts = {"local": 0, "peer": 0}
         self.tmp = tempfile.mkdtemp()
+        state_dir = os.path.join(self.tmp, "state")
+        os.makedirs(state_dir)
+        with open(os.path.join(state_dir, "settings_wizard.json"), "w") as fh:
+            json.dump({"memory_guard_percent": 99}, fh)
         force = os.path.join(self.tmp, "force")
         hosts = [{"name": "selfhost", "url": f"http://127.0.0.1:{self.front}",
                   "user_yield": {"enabled": True, "sustain_s": 0, "minutes": 15, "force_file": force}},
@@ -190,7 +196,8 @@ class Front:
         env = {**os.environ, "OLLAMA_UPSTREAM": f"http://127.0.0.1:{self.local}", "ENABLE_GPU_ROUTE": "1",
                "FLEET_SELF_NAME": "selfhost", "FLEET_HOSTS_FILE": hf, "JEV_PORT": str(self.front), "JEV_HOST": "127.0.0.1",
                "JEV_EVENT_DB": os.path.join(self.tmp, "e.db"), "GPU_POLL_INTERVAL": "1", "JEV_V1_MAX_WAIT": "4",
-               "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192", "FLEET_YIELD_EXEMPT_HOSTS": exempt}
+               "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192", "FLEET_YIELD_EXEMPT_HOSTS": exempt,
+               "FLEET_STATE_DIR": state_dir}
         self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "ollama_front.py")], cwd=HERE, env=env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):

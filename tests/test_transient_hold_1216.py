@@ -433,8 +433,9 @@ def test_e2e_held_then_served_when_a_host_frees_never_the_yielded_one(rig):
     assert 2.0 < took < 6.0
     assert r.y.posts == [] and len(r.b.posts) == 1       # HARD STOP: never the yielded host
     held = r.held_events()
-    assert held and held[0].startswith("held: only temporary blockers (") and "waiting up to 6s" in held[0]
-    assert "sonic-y: yielded to its user" in held[0] and "vulcan-b: busy with another model" in held[0]
+    assert held and held[0].startswith("held: only temporary blockers (") and "waiting up to 150s" in held[0]
+    assert "sonic-y: yielded to its user" in held[0]
+    assert "vulcan-b: not-fitting:" in held[0] and "measured free" in held[0]
     assert not [1 for (_k, up, _m, _s, _w) in F.events(r.db, "routing") if up == "refused"]
 
 
@@ -446,7 +447,7 @@ def test_e2e_yielded_host_is_never_used_even_when_it_is_the_only_free_one(rig):
         await asyncio.sleep(1.5)
         r.busy_b()                                      # vulcan-b never frees; sonic-y is free but yielded
         t0 = time.monotonic()
-        resp = await chat(c, **ZED)
+        resp = await chat(c, **{**ZED, "X-Client-Max-Wait": "3"})
         return resp, time.monotonic() - t0
 
     resp, took = run(r, scenario)
@@ -465,7 +466,7 @@ def test_e2e_retry_after_follows_the_earliest_yield_expiry(rig):
 
     async def scenario(c):
         await asyncio.sleep(1.5)
-        return await chat(c, **ZED)
+        return await chat(c, **{**ZED, "X-Client-Max-Wait": "2"})
 
     resp = run(r, scenario)
     assert resp.status_code == 503, resp.text
@@ -480,7 +481,7 @@ def test_e2e_retry_after_is_capped_at_30(rig):
 
     async def scenario(c):
         await asyncio.sleep(1.5)
-        return await chat(c, **ZED)
+        return await chat(c, **{**ZED, "X-Client-Max-Wait": "2"})
 
     resp = run(r, scenario)
     assert resp.status_code == 503 and resp.headers["retry-after"] == "30", resp.headers

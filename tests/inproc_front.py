@@ -21,9 +21,12 @@ class FakeHost:
     reply: optional callable(path, body) -> bytes, the NDJSON/JSON answer instead of the default one.
     """
 
-    def __init__(self, name, models, gpu=("NVIDIA GeForce RTX 3090", 24576), refuse=(), fail_body=None, served_by=None, served_header="x-served-by", reply=None):
+    def __init__(self, name, models, gpu=("NVIDIA GeForce RTX 3090", 24576), refuse=(), fail_body=None, served_by=None, served_header="x-served-by", reply=None,
+                 ps_models=None, used_mb=500.0, yielded=False, response_status=200):
         self.name, self.posts, self.refuse, self.fail_body = name, [], set(refuse), fail_body
         self.reply = reply
+        self.ps_models = list(ps_models or [])
+        self.used_mb, self.yielded, self.response_status = float(used_mb), bool(yielded), int(response_status)
         self.served_by, self.served_header = served_by, served_header
         rows = [{"name": m, "size": s, "digest": "sha256:x"} for m, s in models.items()]
         outer = self
@@ -49,11 +52,12 @@ class FakeHost:
 
             def do_GET(self):
                 if self.path.startswith("/gpu/status"):
-                    return self._send(200, {"gpus": [{"index": 0, "name": gpu[0], "utilization_pct": 1.0, "memory_used_mb": 500.0,
+                    return self._send(200, {"gpus": [{"index": 0, "name": gpu[0], "utilization_pct": 1.0, "memory_used_mb": outer.used_mb,
                                                       "memory_total_mb": float(gpu[1]), "temperature_c": 45.0}],
-                                            "models": rows, "num_parallel": 2})
+                                            "models": rows, "num_parallel": 2, "yielded": outer.yielded,
+                                            "yield_until": time.time() + 600 if outer.yielded else None})
                 if self.path.startswith("/api/ps"):
-                    return self._send(200, {"models": []})
+                    return self._send(200, {"models": outer.ps_models})
                 return self._send(200, {"models": rows})
 
             def do_POST(self):
@@ -62,6 +66,8 @@ class FakeHost:
                 if self.path.startswith("/api/show"):
                     return self._send(200, {"model_info": {}})
                 outer.posts.append((self.path, body))
+                if outer.response_status >= 400:
+                    return self._send(outer.response_status, {"error": f"{outer.name} forced failure"})
                 if body.get("model") in outer.refuse:
                     return self._send(503, outer.fail_body or {"error": "no PC available for this request"},
                                       extra={"retry-after": "3"})
@@ -102,7 +108,8 @@ def build(monkeypatch, tmp_path, hosts, env=None):
     hf = tmp_path / "fleet_hosts.json"
     hf.write_text(json.dumps([{"name": "home", "url": "http://127.0.0.1:9", "route": False}] + hosts))
     monkeypatch.delenv("FLEET_STAGING", raising=False)
-    for k, v in {"DEVICE_SELECT": "weakest_capable", "JEV_QUEUE_MAX_WAIT": "5", **(env or {})}.items():
+    for k, v in {"DEVICE_SELECT": "weakest_capable", "JEV_QUEUE_MAX_WAIT": "5",
+                 "FLEET_STATE_DIR": str(tmp_path / "state"), **(env or {})}.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setattr(ollama_front, "ENABLE_GPU_ROUTE", True)
     monkeypatch.setattr(ollama_front, "FLEET_HOSTS_FILE", str(hf))
@@ -128,7 +135,7 @@ async def start(app, state, wait_for=()):
 
 async def stop(state):
     # Not the app's shutdown hook: it arms a hard os._exit timer for the service.
-    for key in ("yield_task",):
+    for key in ("yield_task", "placement_task"):
         t = state.get(key)
         if t is not None:
             t.cancel()
