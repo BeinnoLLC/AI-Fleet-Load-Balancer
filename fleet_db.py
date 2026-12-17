@@ -32,14 +32,41 @@ STORE_SCHEMAS = {"events": "events", "badges": "badges", "quality": "quality"}
 DB_ERRORS = (sqlite3.Error,) + ((psycopg.Error,) if psycopg is not None else ())
 
 
+def _file_config() -> dict[str, str]:
+    """Read optional ~/.config/openjev-fleet/postgres.env for systemd units without ~/.env."""
+    if os.environ.get("PYTEST_CURRENT_TEST") and not os.environ.get("FLEET_PG_CONFIG_FILE"):
+        return {}
+    path = os.environ.get("FLEET_PG_CONFIG_FILE") or "~/.config/openjev-fleet/postgres.env"
+    cfg: dict[str, str] = {}
+    try:
+        for line in Path(path).expanduser().read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip()
+    except OSError:
+        return {}
+    return cfg
+
+
+def _cfg(key: str, default: str = "") -> str:
+    val = os.environ.get(key)
+    if val is not None:
+        return val
+    return _file_config().get(key, default)
+
+
 def postgres_enabled() -> bool:
     """True when the opt-in PostgreSQL backend is selected."""
-    return (os.environ.get("FLEET_DB_BACKEND", "").strip().lower() == "postgres"
-            or bool(os.environ.get("FLEET_DATABASE_URL", "").strip()))
+    backend = _cfg("FLEET_DB_BACKEND", "").strip().lower()
+    if backend in ("sqlite", "sqlite3", "off", "0", "false"):
+        return False
+    return backend == "postgres" or bool(_cfg("FLEET_DATABASE_URL", "").strip())
 
 
 def _password() -> Optional[str]:
-    path = os.environ.get("FLEET_PG_PASSWORD_FILE") or "~/.config/openjev-fleet/postgres_password"
+    path = _cfg("FLEET_PG_PASSWORD_FILE") or "~/.config/openjev-fleet/postgres_password"
     try:
         value = Path(path).expanduser().read_text().strip()
     except OSError:
@@ -48,15 +75,15 @@ def _password() -> Optional[str]:
 
 
 def _connect_kwargs() -> dict:
-    url = os.environ.get("FLEET_DATABASE_URL", "").strip()
+    url = _cfg("FLEET_DATABASE_URL", "").strip()
     if url:
         kw: dict[str, Any] = {"conninfo": url}
     else:
         kw = {
-            "host": os.environ.get("FLEET_PG_HOST", "127.0.0.1"),
-            "port": int(os.environ.get("FLEET_PG_PORT", "5432")),
-            "user": os.environ.get("FLEET_PG_USER", "app_fleet_lb"),
-            "dbname": os.environ.get("FLEET_PG_DATABASE", "fleet_lb"),
+            "host": _cfg("FLEET_PG_HOST", "127.0.0.1"),
+            "port": int(_cfg("FLEET_PG_PORT", "5432")),
+            "user": _cfg("FLEET_PG_USER", "app_fleet_lb"),
+            "dbname": _cfg("FLEET_PG_DATABASE", "fleet_lb"),
         }
     password = _password()
     if password:
