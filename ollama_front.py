@@ -982,15 +982,22 @@ def _build_app() -> FastAPI:
         target = UPSTREAM if row and row.get("is_self") else (row or {}).get("url")
         if not target or not state.get("client"):
             raise RuntimeError(f"host {host} is not currently addressable")
-        return await state["client"].post(f"{target.rstrip('/')}/api/generate",
-                                          json={"model": model, "keep_alive": 0}, timeout=15)
+        response = await state["client"].post(f"{target.rstrip('/')}/api/generate",
+                                               headers={HOP_HEADER: "1"} if target != UPSTREAM else None,
+                                               json={"model": model, "keep_alive": 0}, timeout=15)
+        response.raise_for_status()
+        return response
 
-    placement = fleet_placement.PlacementEngine(events.db_path, event=events.log, unload=_placement_unload)
+    import fleet_settings_wizard
+    placement = fleet_placement.PlacementEngine(
+        events.db_path, event=events.log, unload=_placement_unload,
+        wizard_path=fleet_settings_wizard.settings_path(), machine_name=FLEET_SELF_NAME or socket.gethostname())
     state["placement"] = placement
     try:
         from fleet_modelctl import manage_allowed as _placement_manage_allowed
     except Exception:
-        _placement_manage_allowed = None
+        def _placement_manage_allowed(_client, _headers):
+            return False, "placement controls unavailable: authorization guard failed to load"
     fleet_placement.install_routes(app, placement, state, _placement_manage_allowed)
     # Prompt/answer quality rows (fleet_quality.py, ~/.local/state/openjev-fleet/quality.db): X-Fleet-Request-Id on
     # every inference response, POST /fleet/feedback, GET /fleet/quality/summary. Writes run in its own thread.
@@ -1118,9 +1125,22 @@ def _build_app() -> FastAPI:
             async def _placement_housekeeping():
                 """Measured spill/memory checks plus the configured fleet-wide replan."""
                 last_rebalance = 0.0
+                async def load_on(device, model, why):
+                    row = next((h for h in gpu.snapshot() if h.get("name") == device.get("host")), None)
+                    target = UPSTREAM if row and row.get("is_self") else (row or {}).get("url")
+                    if not target:
+                        raise RuntimeError(f"host {device.get('host')} is not currently addressable")
+                    keep = f"{placement.setting('preload_keep_alive_s'):.0f}s"
+                    response = await state["client"].post(
+                        f"{target.rstrip('/')}/api/generate",
+                        headers={HOP_HEADER: "1"} if target != UPSTREAM else None,
+                        json={"model": model, "keep_alive": keep}, timeout=30)
+                    response.raise_for_status()
+                    placement.note_loaded(device, model)
+                    events.log("placement", model=model, chosen_upstream=device.get("host"), why=why)
                 while True:
                     try:
-                        await asyncio.sleep(30)
+                        await asyncio.sleep(max(0.05, float(os.environ.get("FLEET_PLACEMENT_HOUSEKEEPING_S", "30"))))
                         devices = []
                         for h in gpu.snapshot():
                             cards = h.get("gpus") or []
@@ -1140,22 +1160,46 @@ def _build_app() -> FastAPI:
                                  "vram_total_mb": card.get("memory_total_mb"),
                                  "vram_used_mb": card.get("memory_used_mb"), "temperature_c": card.get("temperature_c"),
                                  "online": h.get("online"), "yielded": h.get("yielded"),
-                                 "num_parallel": h.get("num_parallel") or 1, "loaded": loaded}
+                                 "num_parallel": h.get("num_parallel") or 1, "slots": _target_cap(gpu, h.get("url")),
+                                 "inflight": gpu.inflight_counts().get(h.get("url"), 0), "loaded": loaded}
                             devices.append(d)
-                            await placement.inspect_spills(d)
+                            ctx_values = []
+                            for resident in loaded:
+                                match = re.search(r"-ctx(\d+)k", str(resident.get("name") or resident.get("model") or ""), re.I)
+                                if match:
+                                    ctx_values.append(int(match.group(1)) * 1024)
+                            spilled = await placement.inspect_spills(d, max(ctx_values) if ctx_values else None)
+                            if spilled:
+                                removed = [m for m in loaded if (m.get("name") or m.get("model")) in spilled]
+                                d["loaded"] = [m for m in loaded if m not in removed]
+                                d["vram_used_mb"] = max(0.0, float(d.get("vram_used_mb") or 0)
+                                                         - sum(float(m.get("size_vram") or 0) for m in removed) / 1048576.0)
                             await placement.memory_guard(d)
+                            if isinstance(d.get("temperature_c"), (int, float)) and d["temperature_c"] >= placement.setting("hot_temp_c"):
+                                placement.breaker_result(d["host"], d["gpu"], False, "hot telemetry", hot=True)
                         now = time.time()
                         if now - last_rebalance >= placement.setting("rebalance_interval_s"):
-                            placement.rebalance(devices, now=now)
+                            # Claim this interval before planning: one bad model/pin must not
+                            # make the 30-second housekeeping loop rerun a 15-minute cycle.
+                            last_rebalance = now
+                            moves = placement.rebalance(devices, now=now)
+                            for move in moves:
+                                device = next((d for d in devices if d.get("host") == move["host"] and int(d.get("gpu") or 0) == move["gpu"]), None)
+                                if device:
+                                    try:
+                                        await load_on(device, move["model"], f"rebalance executed: {move['action']}")
+                                    except Exception as exc:
+                                        placement.breaker_result(device["host"], device["gpu"], False, f"rebalance load: {type(exc).__name__}")
+                                        events.log("error", model=move["model"], chosen_upstream=device["host"],
+                                                   why=f"rebalance execution failed: {type(exc).__name__}: {exc}"[:500])
                             for warm in placement.expected_preloads(devices, now=now):
                                 d, name = warm["device"], warm["model"]
-                                target = UPSTREAM if any(h.get("is_self") and h.get("name") == d.get("host") for h in gpu.snapshot()) else d.get("url")
-                                if target:
-                                    await state["client"].post(f"{target.rstrip('/')}/api/generate",
-                                                               json={"model": name, "keep_alive": -1}, timeout=15)
-                                    events.log("placement", model=name, chosen_upstream=d.get("host"),
-                                               why=f"usage preload: {warm['reason']}")
-                            last_rebalance = now
+                                try:
+                                    await load_on(d, name, f"usage preload: {warm['reason']}")
+                                except Exception as exc:
+                                    placement.breaker_result(d["host"], d["gpu"], False, f"preload: {type(exc).__name__}")
+                                    events.log("error", model=name, chosen_upstream=d.get("host"),
+                                               why=f"usage preload failed: {type(exc).__name__}: {exc}"[:500])
                     except asyncio.CancelledError:
                         return
                     except Exception as exc:
@@ -1379,12 +1423,20 @@ def _build_app() -> FastAPI:
                         circuit = health.device_health(url)[1]
                     except Exception:
                         circuit = None
+                health_row = getattr(health, "hosts", {}).get(norm(url)) if health is not None else None
+                measured_loaded = list(getattr(health_row, "loaded_rows", []) or [])
                 rows.append({**h, "route": cfg.get("route"), "max_model_gb": cfg.get("max_model_gb"),
                              "reserved_heavy": cfg.get("reserved_heavy"), "power_rank": cfg.get("power_rank"),
                              "backend": cfg.get("backend"), "ram_offload_mb": cfg.get("ram_offload_mb"),
                              "gpu_name": card.get("name"), "vram_total_mb": card.get("memory_total_mb") or 0,
                              "vram_used_mb": card.get("memory_used_mb"), "gpu": card.get("index", 0),
+                             "kv_type": cfg.get("kv_type") or h.get("kv_type") or
+                                        (os.environ.get("OLLAMA_KV_CACHE_TYPE") if h.get("is_self") else None),
+                             "num_parallel": h.get("num_parallel") or cfg.get("num_parallel") or 1,
                              "temp": max(temps) if temps else None, "cap": _target_cap(gpu, url),
+                             "slots": _target_cap(gpu, url), "inflight": gpu.inflight_counts().get(url, 0),
+                             "queue_wait_s": queue.depth(url) if queue is not None else 0,
+                             "loaded": measured_loaded,
                              "circuit": circuit,
                              "members": members if isinstance(members, list) else None})
             down = {norm(u) for u in (health.down_urls() if health is not None else set())}
@@ -1392,7 +1444,21 @@ def _build_app() -> FastAPI:
             excluded = {}
             ys = _yield_status() if any(r.get("is_self") for r in rows) else {}
             explicit_device = fleet_placement.REQUEST_PIN.get()
-            active_model_pins = [p for p in fleet_pins.active_pins(placement.conn) if p["model"] == model] if model else []
+            active_model_pins = [p for p in fleet_pins.active_pins(placement.conn, now=placement.clock()) if p["model"] == model] if model else []
+            # Daily pins are availability promises, not traps. Release one immediately
+            # when its device disappears/yields/drains or its observed runner spills.
+            for pin in list(active_model_pins):
+                pinned_row = next((r for r in rows if str(r.get("name")) == pin["host"] and int(r.get("gpu") or 0) == pin["gpu"]), None)
+                resident = next((m for m in (pinned_row or {}).get("loaded") or []
+                                 if fleet_lb.model_key(m.get("name") or m.get("model")) == fleet_lb.model_key(model)), None)
+                unavailable = (not pinned_row or pinned_row.get("online") is False or pinned_row.get("yielded")
+                               or placement.draining(pin["host"])
+                               or (resident is not None and not fleet_placement.spill_free(
+                                   resident, placement.setting("spill_tolerance"))))
+                if unavailable and pin["kind"] == "daily":
+                    fleet_pins.release_pin(placement.conn, pin_id=pin["id"], released_reason="GPU unavailable", now=placement.clock())
+                    active_model_pins.remove(pin)
+                    placement._decision("route", "release_daily_pin", "GPU unavailable", model, pinned_row)
             for r in rows:
                 u = norm(r["url"])
                 if explicit_device and explicit_device not in (r.get("name"), r.get("url"), u,
@@ -1414,23 +1480,64 @@ def _build_app() -> FastAPI:
                     excluded[r["url"]] = "site refused this model recently"
                 elif u in down:
                     excluded[r["url"]] = "circuit open (recent failures)"
-                elif r.get("is_self") and _read_lease():
+                else:
+                    breaker_key = (str(r.get("name")), int(r.get("gpu") or 0))
+                    breaker = placement.breaker_state(*breaker_key)
+                    if box.get("placement_probe") == breaker_key:
+                        r["_breaker_probe_claimed"] = True
+                    elif breaker == "probe" and box.get("placement_probe") is None:
+                        placement.breaker_state(*breaker_key, claim_probe=True)
+                        box["placement_probe"] = breaker_key
+                        r["_breaker_probe_claimed"] = True
+                    elif breaker != "closed":
+                        excluded[r["url"]] = "tripped"
+                if r["url"] in excluded:
+                    continue
+                if r.get("is_self") and _read_lease():
                     excluded[r["url"]] = "GPU leased for a render"
                 elif not gpu._upstream_ok(r["url"], now):
                     excluded[r["url"]] = "cooling down after an upstream error"
                 elif not r.get("is_self") and not gpu._serve_probe_ok(r["url"], now):
                     excluded[r["url"]] = "serving port unreachable"
-                elif model and size and r.get("vram_total_mb"):
+                elif model and size and r.get("vram_total_mb") and r.get("members") is None:
+                    resident = next((m for m in r.get("loaded") or []
+                                     if fleet_lb.model_key(m.get("name") or m.get("model")) == fleet_lb.model_key(model)), None)
+                    resident_ok = bool(resident and fleet_placement.spill_free(
+                        resident, placement.setting("spill_tolerance")))
+                    if (resident is not None and not resident_ok and isinstance(resident.get("size"), (int, float))
+                            and isinstance(resident.get("size_vram"), (int, float))):
+                        excluded[r["url"]] = "not-fitting: resident copy spills to CPU"
+                        continue
+                    if not resident_ok and not r.get("inflight") and r.get("loaded") and all(
+                            placement.can_evict(r, str(m.get("name") or m.get("model") or ""), challenger_gain=1.0)
+                            for m in r.get("loaded") or []):
+                        measured = sum(float(m.get("size_vram") or 0) for m in r.get("loaded") or []) / 1048576.0
+                        r["reclaimable_mb"] = max(measured, float(r.get("vram_used_mb") or 0))
                     ok, why, _need = placement.fit(r, size * 1e9,
                                                    num_ctx=(ctx or {}).get("want", 4096),
                                                    parallel=r.get("num_parallel") or 1,
                                                    kv_type=r.get("kv_type"),
-                                                   # Admission below owns measured-free/reclaim accounting.  This
-                                                   # front hook is the strict physical-capacity guard: it must never
-                                                   # reject a busy host merely because its current runner occupies VRAM.
-                                                   already_loaded=True)
+                                                   already_loaded=resident_ok)
                     if not ok:
                         excluded[r["url"]] = why
+            policy_choice = None
+            # A site controller is a virtual pool: fleet_admission fits the
+            # reported member GPUs and selects the context window.  Treating
+            # its aggregate row as one physical GPU rejects valid site fits.
+            if model and size and not any(r.get("members") is not None and r["url"] not in excluded for r in rows):
+                policy_rows = [r for r in rows if r["url"] not in excluded]
+                try:
+                    policy_choice = placement.choose(
+                        policy_rows, model, size * 1e9,
+                        num_ctx=(ctx or {}).get("want", 4096),
+                        explicit_pin=explicit_device, tier=tier)
+                    if policy_choice.device and policy_choice.action in ("route_loaded", "stay_queue"):
+                        chosen_url = policy_choice.device.get("url")
+                        for r in policy_rows:
+                            if r["url"] != chosen_url and not placement._loaded_row(r, model):
+                                excluded[r["url"]] = "placement policy: stay with spill-free loaded copy"
+                except fleet_placement.PlacementError as exc:
+                    box["pin_error"] = str(exc)
             try:
                 bad = {norm(u) for u in mstats.excluded_for(model, [norm(r["url"]) for r in rows if r["url"] not in excluded])}
                 for r in rows:
@@ -1450,7 +1557,12 @@ def _build_app() -> FastAPI:
             urls = [r["url"] for r in rows]
             # Match the scheduler's pick to its snapshot row by normalised URL (device
             # candidates strip a trailing slash, the snapshot may not): one host, one entry.
-            prim = next((r["url"] for r in rows if primary and norm(r["url"]) == norm(primary)), None)
+            # The existing admission scheduler owns cold-load band ordering
+            # (including configured power ranks and round-robin). Placement
+            # overrides that order only for residency/second-copy decisions.
+            policy_primary = (policy_choice.device.get("url")
+                              if policy_choice and policy_choice.device and policy_choice.action != "cold_load" else None)
+            prim = next((r["url"] for r in rows if (policy_primary or primary) and norm(r["url"]) == norm(policy_primary or primary)), None)
             p = fleet_admission.plan(
                 rows, model=model, primary=prim, tier=tier, size_gb=size, counts=gpu.inflight_counts(),
                 loaded=loaded_set, other_variant=other_variant, waited_s=time.monotonic() - started, excluded=excluded,
@@ -1459,12 +1571,18 @@ def _build_app() -> FastAPI:
                 hold={u: gpu.hold_estimate(u, k["default_hold_s"]) for u in urls},
                 oldest={u: gpu.oldest_booking_age(u) for u in urls}, k=k, ctx=ctx,
                 resident=_resident_by_url(health, rows))
-            if primary and prim is None:
+            if policy_primary:
+                preferred = next((item for item in p.choices if norm(item[0]) == norm(policy_primary)), None)
+                if preferred:
+                    p.choices = [preferred] + [item for item in p.choices if item is not preferred]
+                    p.candidates = [preferred[0]] + [u for u in p.candidates if norm(u) != norm(preferred[0])]
+            if primary and prim is None and not explicit_device:
                 # A pick with no snapshot row at all (e.g. this host's raw Ollama when it is
                 # not in fleet_hosts.json) is a distinct host: allowed last, never first.
                 p.choices.append((primary, primary_cap))
                 p.candidates.append(primary)
             box["plan"] = p
+            box["policy_choice"] = policy_choice
             return p.choices
         return choose
     state["fleet_chooser"] = _fleet_chooser
@@ -3545,7 +3663,10 @@ def _build_app() -> FastAPI:
             hint = device_select.request_hint(with_suppress, request.headers.get("X-Hermes-Route"))
             caller = (request.headers.get("user-agent", "") + " " + request.headers.get("x-fleet-client", "")).lower()
             _placement = state.get("placement")
-            if _placement is not None and not getattr(request.state, "placement_usage_recorded", False) and model:
+            _keep_alive = with_suppress.get("keep_alive")
+            _internal_keep_alive = _keep_alive in (0, -1, "0", "0s", "-1")
+            if (_placement is not None and not getattr(request.state, "placement_usage_recorded", False) and model
+                    and not request.headers.get(HOP_HEADER) and not _internal_keep_alive):
                 _placement.record_usage(_placement.caller(request.headers), model)
                 request.state.placement_usage_recorded = True
             # NOTE: Hermes detection is client-controlled (X-Hermes-Route, a hermes_route
@@ -3580,7 +3701,66 @@ def _build_app() -> FastAPI:
                 expect = opts["num_predict"]
             elif isinstance(body_json.get("max_tokens"), (int, float)):
                 expect = body_json["max_tokens"]  # OpenAI-compatible
-            if pinned or request.headers.get(HOP_HEADER):
+            explicit_device = __import__("fleet_placement").REQUEST_PIN.get()
+            if explicit_device:
+                matches = []
+                for host in (state.get("gpu").snapshot() if state.get("gpu") else []):
+                    for card in host.get("gpus") or [{}]:
+                        gpu_index = int(card.get("index") or 0)
+                        if explicit_device in (host.get("name"), host.get("url"),
+                                               str(host.get("url") or "").rstrip("/"),
+                                               f"{host.get('name')}:{gpu_index}"):
+                            matches.append((host, card, gpu_index))
+                if not matches:
+                    return JSONResponse({"error": f"pinned device {explicit_device} is unknown"}, status_code=503)
+                host, card, gpu_index = matches[0]
+                pin_reason = None
+                if placement.draining(str(host.get("name"))):
+                    pin_reason = "draining"
+                elif host.get("yielded") or (host.get("is_self") and _self_yield_blocks()):
+                    pin_reason = "yielded"
+                else:
+                    breaker = placement.breaker_state(str(host.get("name")), gpu_index)
+                    if breaker == "probe":
+                        if not _fleet_wide_on():
+                            placement.breaker_state(str(host.get("name")), gpu_index, claim_probe=True)
+                            request.state.placement_probe = (str(host.get("name")), gpu_index)
+                    elif breaker != "closed":
+                        pin_reason = "tripped"
+                if pin_reason is None:
+                    size_gb = (state["gpu"].model_sizes.get(model) or state["gpu"].model_sizes.get(f"{model}:latest")) if model else None
+                    if size_gb:
+                        ctx_request = fleet_admission.REQUEST_CTX.get() or {}
+                        health_row = getattr(state.get("health"), "hosts", {}).get(str(host.get("url") or "").rstrip("/"))
+                        residents = list(getattr(health_row, "loaded_rows", []) or [])
+                        resident = next((m for m in residents if fleet_lb.model_key(m.get("name") or m.get("model")) == fleet_lb.model_key(model)), None)
+                        resident_ok = bool(resident and fleet_placement.spill_free(resident, placement.setting("spill_tolerance")))
+                        device = {"host": host.get("name"), "gpu": gpu_index,
+                                  "vram_total_mb": card.get("memory_total_mb"),
+                                  "vram_used_mb": card.get("memory_used_mb"),
+                                  "num_parallel": host.get("num_parallel") or 1,
+                                  "kv_type": (state["gpu"].host_cfg(host.get("url")) or {}).get("kv_type"),
+                                  "loaded": residents}
+                        if not resident_ok and not state["gpu"].inflight_counts().get(host.get("url"), 0) and residents and all(
+                                placement.can_evict(device, str(m.get("name") or m.get("model") or ""), challenger_gain=1.0)
+                                for m in residents):
+                            measured = sum(float(m.get("size_vram") or 0) for m in residents) / 1048576.0
+                            device["reclaimable_mb"] = max(measured, float(device.get("vram_used_mb") or 0))
+                        ok, why, _ = placement.fit(device, size_gb * 1e9,
+                                                   num_ctx=ctx_request.get("want", 4096),
+                                                   parallel=device["num_parallel"], kv_type=device["kv_type"],
+                                                   already_loaded=resident_ok)
+                        if (resident is not None and not resident_ok and isinstance(resident.get("size"), (int, float))
+                                and isinstance(resident.get("size_vram"), (int, float))):
+                            ok, why = False, "not-fitting: resident copy spills to CPU"
+                        if not ok:
+                            pin_reason = why if str(why).startswith("not-fitting") else f"not-fitting: {why}"
+                if pin_reason:
+                    return JSONResponse({"error": f"pinned device {explicit_device} unavailable: {pin_reason}"}, status_code=503)
+                target = UPSTREAM if host.get("is_self") else host.get("url")
+                route_reason = f"strict device pin {explicit_device}"
+                selection_cap = None
+            elif pinned or request.headers.get(HOP_HEADER):
                 # already forwarded by a peer front: serve here, never bounce back
                 target = UPSTREAM
             else:
@@ -3790,6 +3970,17 @@ def _build_app() -> FastAPI:
         else:
             body, with_suppress, v1_native = await _shape_for(target, body, with_suppress)
         queue_target = _queue_key(target, gpu.snapshot()) if gpu is not None else target
+        def _placement_device_for(url):
+            key = str(url or "").rstrip("/")
+            host = next((h for h in (gpu.snapshot() if gpu else [])
+                         if str(h.get("url") or "").rstrip("/") == key), None)
+            if not host and target == UPSTREAM:
+                host = next((h for h in (gpu.snapshot() if gpu else []) if h.get("is_self")), None)
+            card = max((host or {}).get("gpus") or [], key=lambda g: g.get("memory_total_mb") or 0, default={})
+            return ({"host": (host or {}).get("name"), "name": (host or {}).get("name"),
+                     "gpu": int(card.get("index") or 0), "url": (host or {}).get("url"),
+                     "vram_total_mb": card.get("memory_total_mb"), "vram_used_mb": card.get("memory_used_mb")}
+                    if host else None)
         request.state.chosen_url = queue_target if target != UPSTREAM else None
         if routed and target != UPSTREAM:
             headers[HOP_HEADER] = "1"
@@ -3875,8 +4066,7 @@ def _build_app() -> FastAPI:
             _tier = device_select.infer_tier(model, _model_size, hint)
             # The placement setting supplies the heavy-tier default.  An explicit
             # client cap or legacy server env remains a hard operator override.
-            if (_tier == "heavy" and not request.headers.get("X-Client-Max-Wait")
-                    and "JEV_QUEUE_MAX_WAIT" not in os.environ):
+            if _tier == "heavy" and not request.headers.get("X-Client-Max-Wait"):
                 wait_s = max(wait_s, placement.setting("heavy_wait_s"))
             if getattr(request.state, "queue_deadline", None) is None:
                 request.state.queue_deadline = time.monotonic() + wait_s     # one queue budget per request
@@ -3899,15 +4089,31 @@ def _build_app() -> FastAPI:
                 except Exception:
                     admit_box.pop("plan", None)
                 p0 = admit_box.get("plan")
-                if (_tier == "heavy" and wait_s > 0 and p0 is not None and p0.candidates
+                if fleet_placement.REQUEST_PIN.get() and (admit_box.get("pin_error") or not (p0 and p0.candidates)):
+                    reason = admit_box.get("pin_error") or next(
+                        (str(r.get("reason")) for r in (p0.report or {}).values() if r.get("reason")),
+                        "not-fitting")
+                    if getattr(request.state, "placement_reservation", None):
+                        placement.release_reservation(request.state.placement_reservation, "strict pin rejected")
+                    emit_route('error')
+                    return JSONResponse(
+                        {"error": f"pinned device {fleet_placement.REQUEST_PIN.get()} unavailable: {reason}"},
+                        status_code=503)
+                reserve_options = list(p0.candidates if p0 is not None else [])
+                if not reserve_options and p0 is not None:
+                    reserve_options = [u for u in p0.transient if any(
+                        word in str((p0.report.get(u) or {}).get("reason") or "")
+                        for word in ("full", "busy", "measured free"))]
+                if (_tier == "heavy" and wait_s > 0 and reserve_options
                         and getattr(request.state, "placement_reservation", None) is None):
-                    reserve_url = p0.candidates[0]
+                    reserve_url = reserve_options[0]
                     reserve_row = next((h for h in gpu.snapshot()
                                         if (h.get("url") or "").rstrip("/") == (reserve_url or "").rstrip("/")), None)
-                    report_row = (p0.report or {}).get(reserve_url) or {}
-                    if reserve_row and str(report_row.get("reason") or "").startswith("full"):
+                    if reserve_row:
+                        reserve_card = max(reserve_row.get("gpus") or [],
+                                           key=lambda g: g.get("memory_total_mb") or 0, default={})
                         request.state.placement_reservation = placement.reserve(
-                            str(reserve_row.get("name")), 0, model,
+                            str(reserve_row.get("name")), int(reserve_card.get("index") or 0), model,
                             min(wait_s, placement.setting("heavy_wait_s")))
                 # A site that answered "all PCs busy" a moment ago is only out for a few seconds: wait for it in
                 # the queue instead of answering "no capable device" when it is the only place with this model.
@@ -4053,12 +4259,25 @@ def _build_app() -> FastAPI:
             emit_route('routed')
         status = None
         send_watch = None
+        placement_device = None
+        placement_outcome_recorded = False
+        def _placement_outcome(success, reason):
+            nonlocal placement_outcome_recorded
+            if placement_outcome_recorded or not placement_device:
+                return
+            placement_outcome_recorded = True
+            placement.breaker_result(placement_device["host"], placement_device["gpu"], bool(success), reason)
+            if success and model:
+                placement.note_loaded(placement_device, model)
         try:
             # A client may abort while the upstream is still producing headers
             # (cold model load can take minutes). The streaming watcher below
             # starts only after send() returns, so race send() itself here —
             # otherwise the slot booked above leaks until the read timeout.
             emit_route('started')  # PASS K: actual upstream send
+            placement_device = _placement_device_for(queue_target) if routed else None
+            if placement_device:
+                placement.breaker_state(placement_device["host"], placement_device["gpu"], claim_probe=True)
             send_task = asyncio.ensure_future(state["client"].send(req, stream=True))
             send_watch = asyncio.ensure_future(_poll_client_disconnect(request))
             try:
@@ -4160,6 +4379,7 @@ def _build_app() -> FastAPI:
                 # load the model) triggers a pick_host cooldown so the next
                 # burst of traffic stops landing here.
                 gpu.note_upstream_fail(queue_target)
+                _placement_outcome(False, f"upstream HTTP {status}")
             if routed and (route_cfg.get('tunnel') or str(route_device).startswith('controller:')):
                 served = re.sub(r'[^A-Za-z0-9._-]', '', resp.headers.get('x-served-by') or resp.headers.get('x-fleet-pc') or '')[:64]
                 if served and served != str(route_device).split(':', 1)[-1] and served != route_pc:
@@ -4345,6 +4565,11 @@ def _build_app() -> FastAPI:
                         # The upstream's own reason ("does not support tools", "not found"...) for events.db.
                         err_why = client_errors.upstream_reason(status, tail or b"")
                     if routed:
+                        if completed:
+                            _placement_outcome(bool(status is not None and status < 500 and not err_why),
+                                               err_why or f"upstream HTTP {status}")
+                        elif err_why and "client disconnected" not in err_why:
+                            _placement_outcome(False, err_why)
                         emit_route('finished' if completed and status and 200 <= status < 400 else 'error')  # PASS K
                         extra = {"why": err_why} if err_why else {}
                         events.log("request" if completed else "error", path=path, model=model, stream=stream,
@@ -4356,6 +4581,7 @@ def _build_app() -> FastAPI:
                                      headers=fwd, media_type=media_type_out,
                                      background=BackgroundTask(_route_guard) if routed else None)
         except httpx.TimeoutException as _tex:
+            _placement_outcome(False, f"upstream timeout ({type(_tex).__name__})")
             emit_route('error')  # PASS K: real upstream timeout
             if send_watch is not None and not send_watch.done():
                 send_watch.cancel()
@@ -4383,6 +4609,8 @@ def _build_app() -> FastAPI:
                 status_code=502,
             )
         except BaseException as exc:
+            if not isinstance(exc, asyncio.CancelledError):
+                _placement_outcome(False, f"proxy failure: {type(exc).__name__}")
             if send_watch is not None and not send_watch.done():
                 send_watch.cancel()
             if routed:
