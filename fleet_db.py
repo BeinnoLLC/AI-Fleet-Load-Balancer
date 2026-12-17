@@ -339,7 +339,7 @@ class PGCursor:
         return getattr(self._cursor, "description", None)
 
     def _ensure(self):
-        if self._cursor is None:
+        if self._cursor is None or self._cursor.connection is not self.connection._conn:
             self._cursor = self.connection._conn.cursor()
         return self._cursor
 
@@ -373,7 +373,7 @@ class PGCursor:
                     match = _TABLE_IN_INSERT.match(translated)
                     if match and self.connection._integer_id_default(_bare_table(match.group(1))):
                         translated = translated.rstrip().rstrip(";") + " RETURNING id"
-            is_read = bool(re.match(r"^(?:SELECT|WITH|EXPLAIN|SHOW)\b", translated, re.I))
+            is_read = bool(re.match(r"^(?:SELECT|WITH|EXPLAIN|SHOW)\b", translated, re.I)) and not (re.match(r"^WITH\b", translated, re.I) and re.search(r"\b(?:INSERT|UPDATE|DELETE)\b", translated, re.I))
             is_write = not is_read
             for attempt in (0, 1):
                 try:
@@ -550,13 +550,18 @@ class PGConnection:
 
     def commit(self):
         with self._lock:
-            self._conn.commit()
-            self._dirty = False
+            try:
+                self._conn.commit()
+            finally:
+                self._dirty = False
 
     def rollback(self):
         with self._lock:
-            self._conn.rollback()
-            self._dirty = False
+            try:
+                if not self._conn.closed:
+                    self._conn.rollback()
+            finally:
+                self._dirty = False
 
     def close(self):
         with self._lock:
