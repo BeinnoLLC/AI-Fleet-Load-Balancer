@@ -10,7 +10,7 @@ The five routing-safety controls owned by the settings wizard are the exception:
 | `usage_preload` | `preload_enabled` | boolean | same |
 | `preload_lead_time` | `preload_lead_min` | integer, 0–1440 minutes | same |
 | `machine_drain` | per-machine `drain` | boolean for this front, or `{machine: boolean}` | same |
-| `memory_guard_percent` | per-GPU maximum used ratio; low-free threshold is `(100 - value)%` of measured total VRAM | number 50–99, or `{host:index: number}` | same |
+| `memory_guard_percent` | per-GPU maximum used ratio; low-free threshold is `(100 - value)%` of measured total VRAM | number 50–90, or `{host:index: number}` | same |
 
 | Key | Type | Default | Scope | Endpoint |
 |---|---:|---:|---|---|
@@ -37,4 +37,4 @@ The five routing-safety controls owned by the settings wizard are the exception:
 | `preload_min_events` | integer | `2` | global | `/fleet/placement/settings` |
 | `preload_keep_alive_s` | number | `900` | global | `/fleet/placement/settings` |
 
-Drain state is exposed by `GET /fleet/placement/status`, `GET /gpu/settings/wizard` (`routing_live.drained_machines`), and the local `/gpu/status` response. Placement values are bounded: spill tolerance cannot exceed `0.25`, load guard must be `0.50–0.99`, ratios must be `0–1`, and `residency_min_s` cannot exceed `residency_max_s`.
+Drain state is exposed by `GET /fleet/placement/status`, `GET /gpu/settings/wizard` (`routing_live.drained_machines`), and the local `/gpu/status` response. Placement values are bounded: spill tolerance cannot exceed `0.25`, memory guard must be `0.50–0.90`, ratios must be `0–1`, and `residency_min_s` cannot exceed `residency_max_s`. Cold loads have a fixed 90% measured-used ceiling independent of the memory guard. Existing wizard values above 90 are clamped to 90 when read; new values above 90 are rejected.
