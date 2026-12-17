@@ -24,6 +24,8 @@ import time
 from datetime import datetime
 from typing import Callable, Optional
 
+import fleet_db
+
 STATS_TTL = 15.0      # s — model/fleet aggregates over 24 h
 FEED_TTL = 1.0        # s — filtered events list
 PS_TTL = 8.0          # s — per-host /api/ps detail
@@ -153,8 +155,8 @@ class DashboardData:
         self._ps_lock = asyncio.Lock()
 
     # ------------------------------------------------------------ sqlite
-    def _conn(self) -> sqlite3.Connection:
-        c = sqlite3.connect(f"file:{self.db_path}?mode=ro", uri=True, timeout=2.0)
+    def _conn(self):
+        c = fleet_db.connect("events", self.db_path, readonly=True, timeout=2.0)
         c.execute("PRAGMA query_only=1")
         return c
 
@@ -383,7 +385,7 @@ class DashboardData:
                                  "AND +kind IN ('request','error','test')", (now - 86400,)).fetchall()
             finally:
                 c.close()
-        except sqlite3.Error:
+        except fleet_db.DB_ERRORS:
             rows = []
         for kind, upstream, status, why, path in rows:
             if kind != "test" and path not in ("/api/generate", "/api/chat", "/api/embed", "/api/embeddings", "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/responses"):

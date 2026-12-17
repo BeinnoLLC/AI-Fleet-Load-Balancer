@@ -28,6 +28,8 @@ from typing import Any, Optional
 
 import httpx
 
+import fleet_db
+
 NOT_COLLECTED = "not collected"
 TOOL_VERSION = 1
 
@@ -225,7 +227,7 @@ def inventory_from_snapshots(conn: sqlite3.Connection) -> Optional[list]:
         rows = conn.execute("SELECT device_json FROM inventory_snapshots WHERE id IN "
                             "(SELECT max(id) FROM inventory_snapshots GROUP BY device_id)").fetchall()
         return [json.loads(r[0]) for r in rows]
-    except (sqlite3.Error, ValueError, TypeError):
+    except (*fleet_db.DB_ERRORS, ValueError, TypeError):
         return None
 
 
@@ -256,17 +258,17 @@ def read_route_groups(db_path: str, t0: float, t1: float, models: set) -> Option
 
     Returns None when the DB can't be read (the caller then uses /fleet/live routes).
     """
-    if not db_path or not os.path.exists(db_path):
+    if not db_path or (not fleet_db.postgres_enabled() and not os.path.exists(db_path)):
         return None
     try:
-        conn = sqlite3.connect("file:%s?mode=ro" % db_path, uri=True, timeout=3.0)
+        conn = fleet_db.connect("events", db_path, readonly=True, timeout=3.0)
         try:
             conn.execute("PRAGMA query_only=1")
             rows = conn.execute("SELECT id, ts, model, why FROM events WHERE kind='route' AND ts>=? AND ts<=? ORDER BY id",
                                 (t0, t1)).fetchall()
         finally:
             conn.close()
-    except sqlite3.Error:
+    except fleet_db.DB_ERRORS:
         return None
     groups: dict = {}
     for eid, ts, model, why in rows:
@@ -644,14 +646,14 @@ async def run_flood(front: str, *, n: int = 10, models: Optional[list] = None, a
     devices = (devices_payload or {}).get("devices") if isinstance(devices_payload, dict) else None
     if devices:
         inv_source = "/gpu/devices"
-    elif db and os.path.exists(db):
+    elif db and (fleet_db.postgres_enabled() or os.path.exists(db)):
         try:
-            c = sqlite3.connect("file:%s?mode=ro" % db, uri=True, timeout=3.0)
+            c = fleet_db.connect("events", db, readonly=True, timeout=3.0)
             devices = inventory_from_snapshots(c)
             c.close()
             if devices:
                 inv_source = "inventory_snapshots"
-        except sqlite3.Error:
+        except fleet_db.DB_ERRORS:
             devices = None
     inv = normalize_inventory(devices or [])
 
@@ -695,7 +697,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
 
 def save_run(db_path: str, result: dict, mirror_test_runs: bool = False) -> int:
     """Append the run and its per-request rows. Returns the number of request rows written."""
-    conn = sqlite3.connect(db_path, timeout=30.0)
+    conn = fleet_db.connect("events", db_path, timeout=30.0)
     try:
         conn.execute("PRAGMA journal_mode=WAL")
         ensure_schema(conn)
@@ -825,7 +827,7 @@ def main(argv=None) -> int:
         try:
             n = save_run(db, result, a.mirror_test_runs)
             print("stored run %s (%d request rows) in %s" % (result["run_id"], n, os.path.basename(db)))
-        except sqlite3.Error as exc:
+        except fleet_db.DB_ERRORS as exc:
             print("fleet_flood: could not store the run: %s" % exc, file=sys.stderr)
     return 0 if result["verdict"]["pass"] else 1
 

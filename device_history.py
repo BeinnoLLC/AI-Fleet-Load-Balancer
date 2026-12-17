@@ -6,6 +6,8 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 
+import fleet_db
+
 RANGES = {"1h": 3600, "6h": 21600, "24h": 86400, "7d": 604800}
 UNITS = {"requests": "count", "errors": "count", "success_rate": "%", "gpu_temp_c": "°C",
          "gpu_util_pct": "%", "vram_used_mb": "MB", "tokens_per_s": "tokens/s", "cpu_pct": "%", "ram_used_mb": "MB", "ram_total_mb": "MB", "vram_total_mb": "MB"}
@@ -62,7 +64,7 @@ def read_history(db_path, device, range_, gpu_history, name_of, now=None, gpu_in
 
     available = True
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        conn = fleet_db.connect("events", db_path, readonly=True, timeout=5)
         conn.row_factory = sqlite3.Row
         try:
             has_runs = conn.execute("SELECT 1 FROM sqlite_master WHERE name='test_runs'").fetchone()
@@ -106,7 +108,7 @@ def read_history(db_path, device, range_, gpu_history, name_of, now=None, gpu_in
                             cell[1] += 1
         finally:
             conn.close()
-    except sqlite3.Error:
+    except fleet_db.DB_ERRORS:
         available = False
 
     for (index, bucket), (requests, failed, successes, completed) in sorted(buckets.items(), key=lambda item: item[0][1]):
@@ -143,7 +145,7 @@ def read_history(db_path, device, range_, gpu_history, name_of, now=None, gpu_in
 
     # SQLite samples are authoritative and survive monitor/app restarts.
     try:
-        with sqlite3.connect(f"file:{db_path}?mode=ro", uri=True) as db:
+        with fleet_db.connect("events", db_path, readonly=True) as db:
             samples = db.execute("SELECT observed_at,gpu_index,util,vram_used_mb,temp_c,cpu_pct,ram_used_mb,ram_total_mb,vram_total_mb FROM health_samples WHERE device_id=? AND observed_at>=? AND observed_at<=? ORDER BY observed_at", (device['id'], since, now)).fetchall()
         if samples:
             for target in [series, *per_gpu.values()]:
@@ -157,7 +159,7 @@ def read_history(db_path, device, range_, gpu_history, name_of, now=None, gpu_in
                     if target is not series and (len(device.get('gpus', [])) == 1 or key in ('cpu_pct', 'ram_used_mb', 'ram_total_mb')):
                         if not series[key]['points'] or series[key]['points'][-1][0] != iso(ts):
                             add(series, key, ts, value)
-    except sqlite3.Error:
+    except fleet_db.DB_ERRORS:
         pass
 
     if gpu_index is not None:

@@ -42,6 +42,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+import fleet_db
 from model_stats import classify
 import badges_catalog as cat
 
@@ -145,19 +146,20 @@ class BadgeEngine:
         self.name_of = name_of
         self._lock = threading.Lock()
         self.last_run: Optional[dict] = None
-        d = os.path.dirname(os.path.abspath(badges_db))
-        os.makedirs(d, exist_ok=True)
+        if not fleet_db.postgres_enabled():
+            d = os.path.dirname(os.path.abspath(badges_db))
+            os.makedirs(d, exist_ok=True)
         with self._db() as c:
             c.executescript(_SCHEMA)
 
     # ------------------------------------------------------------------ connections
     def _db(self):
-        c = sqlite3.connect(self.badges_db, timeout=30)
+        c = fleet_db.connect("badges", self.badges_db, timeout=30)
         c.execute("PRAGMA busy_timeout=30000")
         return c
 
     def _src(self):
-        return sqlite3.connect(f"file:{self.events_db}?mode=ro", uri=True, timeout=10)
+        return fleet_db.connect("events", self.events_db, readonly=True, timeout=10)
 
     @staticmethod
     def _meta(c, k, default=None):
@@ -265,7 +267,7 @@ class BadgeEngine:
     def ingest_health(self, src, step: int = 300000) -> int:
         try:
             top = src.execute("SELECT MAX(id) FROM health_samples").fetchone()[0] or 0
-        except sqlite3.OperationalError:
+        except fleet_db.DB_ERRORS:
             return 0
         done = 0
         while True:
@@ -318,7 +320,7 @@ class BadgeEngine:
             try:
                 rows = src.execute("SELECT id, device_id, model, tokens, tokens_per_s, error_code FROM test_runs "
                                    "WHERE id > ? ORDER BY id", (cur,)).fetchall()
-            except sqlite3.OperationalError:
+            except fleet_db.DB_ERRORS:
                 return 0
             if not rows:
                 return 0

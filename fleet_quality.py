@@ -49,6 +49,8 @@ import urllib.request
 import uuid
 from datetime import datetime, timezone
 
+import fleet_db
+
 try:  # the route signatures below need Request resolvable at module level (postponed annotations)
     from fastapi import Request
 except Exception:  # the site controller and CLI import this module without FastAPI
@@ -550,12 +552,13 @@ class QualityTracker:
             self.start()
 
     # ---- lifecycle
-    def _open(self) -> sqlite3.Connection:
-        d = os.path.dirname(os.path.abspath(self.db_path))
-        os.makedirs(d, mode=0o700, exist_ok=True)
-        fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
-        os.close(fd)
-        conn = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10)
+    def _open(self):
+        if not fleet_db.postgres_enabled():
+            d = os.path.dirname(os.path.abspath(self.db_path))
+            os.makedirs(d, mode=0o700, exist_ok=True)
+            fd = os.open(self.db_path, os.O_CREAT | os.O_RDWR, 0o600)
+            os.close(fd)
+        conn = fleet_db.connect("quality", self.db_path, check_same_thread=False, timeout=10)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.executescript(_SCHEMA)
@@ -564,6 +567,8 @@ class QualityTracker:
         return conn
 
     def _chmod(self):
+        if fleet_db.postgres_enabled():
+            return
         for suffix in ("", "-wal", "-shm"):
             try:
                 os.chmod(self.db_path + suffix, 0o600)
@@ -573,7 +578,7 @@ class QualityTracker:
     def start(self):
         if self._threads:
             return
-        if os.path.exists(self.db_path):   # else opened on the first row: a front that never serves leaves no file
+        if fleet_db.postgres_enabled() or os.path.exists(self.db_path):   # else opened on the first row: a front that never serves leaves no file
             self._conn = self._open()
         t = threading.Thread(target=self._writer, name="fleet-quality-writer", daemon=True)
         t.start()
@@ -821,7 +826,7 @@ class QualityTracker:
 
     # ---- judge thread
     def _judge_loop(self):
-        conn = sqlite3.connect(self.db_path, timeout=10)
+        conn = fleet_db.connect("quality", self.db_path, timeout=10)
         try:
             while not self._stop.is_set():
                 try:
@@ -875,8 +880,8 @@ class QualityTracker:
                                                                        "retention_days": self.retention_days})
 
 
-def _ro(db_path: str) -> sqlite3.Connection:
-    return sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+def _ro(db_path: str):
+    return fleet_db.connect("quality", db_path, readonly=True, timeout=5)
 
 
 _AGG = ("COUNT(*) AS n, ROUND(AVG(auto_ok), 4) AS success_rate, ROUND(AVG(feedback_score), 3) AS avg_feedback, "
@@ -892,7 +897,7 @@ def _rank_key(r: dict):
 
 def summarize(db_path: str, days: float = 7.0, min_n: int = 3, extra: dict | None = None) -> dict:
     out = {"db": os.path.basename(db_path), "window_days": days, "min_n": min_n, **(extra or {})}
-    if not os.path.exists(db_path):
+    if not fleet_db.postgres_enabled() and not os.path.exists(db_path):
         return {**out, "total": 0, "by_kind": {}, "best_by_kind": {}, "by_host": [], "failures": []}
     since = time.time() - days * 86400
     conn = _ro(db_path)

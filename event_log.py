@@ -12,6 +12,8 @@ import threading
 import time
 from datetime import datetime, timezone
 
+import fleet_db
+
 DB_PATH = os.environ.get(
     "JEV_EVENT_DB",
     os.path.expanduser("~/workspace/openjev-ollama/events.db"),
@@ -66,7 +68,7 @@ class EventLog:
     def __init__(self, db_path: str = DB_PATH):
         self.db_path = db_path
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        self._conn = fleet_db.connect("events", db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         with self._conn:

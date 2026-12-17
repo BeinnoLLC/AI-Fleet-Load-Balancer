@@ -30,6 +30,8 @@ import time
 from collections import deque
 from typing import Callable, Iterable, Optional
 
+import fleet_db
+
 try:  # model naming shared with the circuit breaker
     from fleet_lb import model_key as _model_key
 except Exception:  # pragma: no cover
@@ -156,7 +158,7 @@ class ModelStats:
         """Replay the events table (request/error/model_perf) so scores survive restarts."""
         n = 0
         try:
-            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+            conn = fleet_db.connect("events", db_path, readonly=True, timeout=5)
             rows = conn.execute(
                 "SELECT ts, kind, path, model, chosen_upstream, status, why, duration_ms FROM events "
                 "WHERE ts > ? AND kind IN ('request','error','model_perf') AND model IS NOT NULL "

@@ -20,6 +20,7 @@ import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
+import fleet_db
 from dashboard_api import ROUTE_EXPIRE_S, route_fields
 
 try:  # priority names live next to the admission queue
@@ -105,7 +106,7 @@ def _short(request_id: Any) -> Optional[str]:
 
 
 def _read(db_path: str, sql: str, args: tuple) -> list:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    conn = fleet_db.connect("events", db_path, readonly=True, timeout=2.0)
     try:
         conn.execute("PRAGMA query_only=1")
         return conn.execute(sql, args).fetchall()

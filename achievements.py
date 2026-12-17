@@ -26,6 +26,7 @@ import threading
 import time
 from typing import Callable, Optional
 
+import fleet_db
 from model_stats import classify
 
 WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
@@ -345,7 +346,7 @@ def compute(db_path: str, window: str = "7d", name_of: Optional[Callable[[str], 
     name_of = name_of or (lambda u: u)
     out = {"window": window, "since": since, "until": until, "awards": [], "available": True}
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        conn = fleet_db.connect("events", db_path, readonly=True, timeout=5)
     except Exception as exc:  # pragma: no cover - depends on the filesystem
         return {**out, "available": False, "error": str(exc)}
     try:
@@ -369,13 +370,13 @@ def compute(db_path: str, window: str = "7d", name_of: Optional[Callable[[str], 
                 "SUM(CASE WHEN util >= 50 AND temp_c IS NOT NULL THEN temp_c ELSE 0 END) "
                 "FROM health_samples WHERE observed_at > ? AND observed_at <= ? GROUP BY 1, 2, 3",
                 (since, until)).fetchall()
-        except sqlite3.OperationalError:
+        except fleet_db.DB_ERRORS:
             health_h = []
         try:
             tests = conn.execute(
                 "SELECT device_id, tokens, tokens_per_s, error_code FROM test_runs WHERE observed_at > ? AND observed_at <= ?",
                 (since, until)).fetchall()
-        except sqlite3.OperationalError:
+        except fleet_db.DB_ERRORS:
             tests = []
     except Exception as exc:
         conn.close()

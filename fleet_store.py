@@ -8,6 +8,8 @@ import time
 from datetime import datetime, timezone
 import uuid
 
+import fleet_db
+
 # Keys dropped (at any depth) from a device before it is fingerprinted for inventory_snapshots.
 # Each one changes on (nearly) every poll without the device itself changing; everything else in the
 # device dict (identity, kind, controller, models, GPU names/VRAM totals, states, model_inventory_*
@@ -60,7 +62,7 @@ class FleetStore:
         self.path = path
         self.lock = threading.RLock()
         self._inventory_stored = {}   # device_id -> (fingerprint, stored_at) of the last inventory_snapshots row of this process
-        self.db = sqlite3.connect(path, check_same_thread=False)
+        self.db = fleet_db.connect("events", path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA journal_mode=WAL')
         with self.db:
@@ -186,7 +188,7 @@ class FleetStore:
             try:
                 if self.prune_inventory(now) >= self.INVENTORY_PRUNE_BATCH:
                     self._inventory_pruned_at = now - self.INVENTORY_PRUNE_EVERY_S + 2   # backlog: next batch in ~2 s
-            except sqlite3.Error as e:
+            except fleet_db.DB_ERRORS as e:
                 print(f'fleet_store: inventory prune failed: {e}', flush=True)
         persist_s = self.inventory_persist_s()
         with self.lock, self.db:
