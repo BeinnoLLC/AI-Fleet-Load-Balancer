@@ -79,7 +79,7 @@ CREATE TABLE IF NOT EXISTS placement_breakers(
   reason TEXT, updated_at REAL NOT NULL, PRIMARY KEY(host,gpu));
 CREATE TABLE IF NOT EXISTS placement_usage(
   id INTEGER PRIMARY KEY, ts REAL NOT NULL, caller TEXT NOT NULL, model TEXT NOT NULL,
-  hour INTEGER NOT NULL, host TEXT, duration_ms REAL, load_ms REAL);
+  hour INTEGER NOT NULL, host TEXT, duration_ms REAL, load_ms REAL, num_ctx INTEGER);
 CREATE INDEX IF NOT EXISTS idx_placement_usage_model_ts ON placement_usage(model,ts);
 CREATE INDEX IF NOT EXISTS idx_placement_usage_hour ON placement_usage(caller,model,hour,ts);
 CREATE TABLE IF NOT EXISTS placement_residency(
@@ -159,6 +159,8 @@ class PlacementEngine:
         self.conn.row_factory = sqlite3.Row
         with self.conn:
             self.conn.executescript(SCHEMA)
+            if "num_ctx" not in {r[1] for r in self.conn.execute("PRAGMA table_info(placement_usage)")}:
+                self.conn.execute("ALTER TABLE placement_usage ADD COLUMN num_ctx INTEGER")
         fleet_pins.init(self.conn)
 
     def close(self):
@@ -226,7 +228,9 @@ class PlacementEngine:
         if key == "load_guard_used_ratio":
             target = f"{machine}:{int(gpu or 0)}" if machine else ""
             pct = self._target_value(value, target, value if not isinstance(value, dict) else None)
-            return None if pct is None else float(pct) / 100.0
+            # Older wizard files allowed 99. Clamp them on read so they cannot
+            # relax the fixed cold-load ceiling or break routing after upgrade.
+            return None if pct is None else min(90.0, max(50.0, float(pct))) / 100.0
         return value
 
     def _validate_setting(self, key, value, scope):
@@ -254,7 +258,7 @@ class PlacementEngine:
             "rebalance_interval_s": (30, 86400), "rebalance_max_moves": (0, 100),
             "daily_pin_threshold_rph": (0, 1000000), "daily_pin_release_ratio": (0, 1),
             "second_copy_sustain_window_s": (1, 86400), "load_mb_s": (1, 100000),
-            "kv_bytes_per_token": (1, 1048576), "load_guard_used_ratio": (.5, .99),
+            "kv_bytes_per_token": (1, 1048576), "load_guard_used_ratio": (.5, .90),
             "preload_min_events": (1, 1000000), "preload_keep_alive_s": (1, 86400),
         }
         if key in bounds and not bounds[key][0] <= value <= bounds[key][1]:
@@ -342,9 +346,12 @@ class PlacementEngine:
             return False, f"not-fitting: needs {need:.0f} MB, measured GPU has {total:.0f} MB", need
         host, gpu = str(device.get("host") or device.get("name") or ""), _gpu_index(device)
         guard_ratio = self.setting("load_guard_used_ratio", machine=host, gpu=gpu)
-        if not already_loaded and used / total >= guard_ratio:
+        # Cold loads have an absolute 90% safety ceiling. The memory guard may
+        # reclaim earlier, but its setting can never relax this admission rule.
+        cold_limit = min(0.90, guard_ratio)
+        if not already_loaded and used / total >= cold_limit:
             return False, (f"blocked: measured VRAM is {used / total:.0%} used "
-                           f"(load guard {guard_ratio:.0%})"), need
+                           f"(load guard {cold_limit:.0%})"), need
         reclaim = device.get("reclaimable_mb") if not already_loaded else 0.0
         reclaim = float(reclaim) if isinstance(reclaim, (int, float)) and reclaim > 0 else 0.0
         free = min(total, total - used + reclaim)
@@ -363,14 +370,18 @@ class PlacementEngine:
             if (not model or not isinstance(row.get("size"), (int, float))
                     or not isinstance(row.get("size_vram"), (int, float))):
                 continue
-            spilled.append(model)
             with self._lock, self.conn:
                 self.conn.execute("INSERT INTO placement_not_fits(ts,host,gpu,model,num_ctx,size,size_vram,reason) VALUES(?,?,?,?,?,?,?,?)",
                                   (self.clock(), host, gpu, model, num_ctx, row.get("size"), row.get("size_vram"), "partial CPU offload"))
             pinned = any(p["model"] == model for p in fleet_pins.active_pins(self.conn, host, gpu, now=self.clock()))
             self._decision("spill", "unload", "partial CPU offload" + ("; active pin unhealthy" if pinned else ""), model, device)
             if self.unload:
-                await self.unload(host, model)
+                try:
+                    await self.unload(host, model)
+                except Exception as exc:
+                    self._decision("spill", "unload_failed", type(exc).__name__, model, device)
+                    continue
+            spilled.append(model)
         return spilled
 
     # ---- reservations -----------------------------------------------------
@@ -422,7 +433,7 @@ class PlacementEngine:
             return "closed"
         if self.clock() - (row["opened_at"] or 0) < self.setting("breaker_cooldown_s"):
             return "open"
-        if row["probe_claimed"]:
+        if row["probe_claimed"] and self.clock() - row["updated_at"] < self.setting("breaker_cooldown_s"):
             return "open"
         if claim_probe:
             with self._lock, self.conn:
@@ -461,12 +472,16 @@ class PlacementEngine:
             return "bots"
         return (str(headers.get("x-fleet-client") or "").strip()[:80] or "unknown")
 
-    def record_usage(self, caller: str, model: str, host=None, duration_ms=None, load_ms=None, now=None):
+    def record_usage(self, caller: str, model: str, host=None, duration_ms=None, load_ms=None, now=None, num_ctx=None):
         now = self.clock() if now is None else now
         hour = time.localtime(now).tm_hour
         with self._lock, self.conn:
-            self.conn.execute("INSERT INTO placement_usage(ts,caller,model,hour,host,duration_ms,load_ms) VALUES(?,?,?,?,?,?,?)",
-                              (now, caller or "unknown", model, hour, host, duration_ms, load_ms))
+            self.conn.execute("INSERT INTO placement_usage(ts,caller,model,hour,host,duration_ms,load_ms,num_ctx) VALUES(?,?,?,?,?,?,?,?)",
+                              (now, caller or "unknown", model, hour, host, duration_ms, load_ms, num_ctx))
+
+    def observed_num_ctx(self, model: str) -> int:
+        row = self.conn.execute("SELECT MAX(num_ctx) FROM placement_usage WHERE model=?", (model,)).fetchone()
+        return int(row[0]) if row and row[0] else 4096
 
     def rate_rph(self, model: str, window_s=3600.0) -> float:
         n = self.conn.execute("SELECT COUNT(*) FROM placement_usage WHERE model=? AND ts>=?", (model, self.clock() - window_s)).fetchone()[0]
@@ -611,7 +626,11 @@ class PlacementEngine:
             if model in pinned:
                 continue
             if self.unload:
-                await self.unload(host, model)
+                try:
+                    await self.unload(host, model)
+                except Exception as exc:
+                    self._decision("memory_guard", "unload_failed", type(exc).__name__, model, device)
+                    continue
             unloaded.append(model)
             free += float(row.get("size_vram") or 0) / 1048576.0
             self._decision("memory_guard", "unload", f"free VRAM below {threshold:.0f} MB; LRU non-pin", model, device)
@@ -633,20 +652,25 @@ class PlacementEngine:
         for row in hist:
             model = row["model"]
             # A size must come from measured inventory, never a static machine spec.
-            size = next((r.get("size") for d in devices for r in _loaded(d) if _model_name(r) == model and r.get("size")), None)
+            size = next((r.get("size") for d in devices for r in (_loaded(d) + list(d.get("inventory") or []))
+                         if _model_name(r) == model and r.get("size")), None)
             if not size:
                 continue
             simulated = [{**d, "vram_used_mb": planned_used[(str(d.get("host") or d.get("name")), _gpu_index(d))]}
                          for d in devices]
             try:
-                choice = self.choose(simulated, model, size, demand_sustained=True)
+                choice = self.choose(simulated, model, size, num_ctx=max(self.observed_num_ctx(model),
+                                     max(int(d.get("num_ctx") or 4096) for d in simulated)),
+                                     demand_sustained=True)
             except PlacementError as exc:
                 self._decision("preload", "skip", str(exc), model)
                 continue
             if choice.device and not self._loaded_row(choice.device, model):
                 result.append({"model": model, "device": choice.device, "reason": f"expected hour {hour}"})
                 key = (str(choice.device.get("host") or choice.device.get("name")), _gpu_index(choice.device))
-                planned_used[key] += required_mb(size)
+                planned_used[key] += required_mb(size, max(self.observed_num_ctx(model), choice.device.get("num_ctx") or 4096),
+                                                 choice.device.get("num_parallel") or 1,
+                                                 choice.device.get("kv_type") or "f16", self.setting("kv_bytes_per_token"))
         return result
 
     def rebalance(self, devices: list[dict], now=None) -> list[dict]:
@@ -679,7 +703,8 @@ class PlacementEngine:
                 else:
                     self._decision("rebalance", "stay_pinned", f"active pin; rate {rate:.1f} rph", model)
                 continue
-            size = next((r.get("size") for d in devices for r in _loaded(d) if _model_name(r) == model and r.get("size")), None)
+            size = next((r.get("size") for d in devices for r in (_loaded(d) + list(d.get("inventory") or []))
+                         if _model_name(r) == model and r.get("size")), None)
             if not size:
                 self._decision("rebalance", "stay", "measured model size not collected", model)
                 continue
@@ -691,20 +716,29 @@ class PlacementEngine:
                 # deterministic host order makes vulcan-g1 win a tie over Sonic.
                 capable = []
                 for candidate in pool:
-                    ok, _why, _need = self.fit(candidate, size, num_ctx=candidate.get("num_ctx") or 4096,
+                    ok, _why, _need = self.fit(candidate, size, num_ctx=max(self.observed_num_ctx(model), candidate.get("num_ctx") or 4096),
                                                parallel=candidate.get("num_parallel") or 1,
                                                kv_type=candidate.get("kv_type"),
                                                already_loaded=bool(self._loaded_row(candidate, model)))
-                    if ok and self._band(candidate) < 3 and not candidate.get("yielded") and candidate.get("online") is not False:
+                    if (ok and self._band(candidate) < 3 and not candidate.get("yielded")
+                            and candidate.get("online") is not False and not self.draining(str(candidate.get("host") or candidate.get("name")))
+                            and self.breaker_state(str(candidate.get("host") or candidate.get("name")), _gpu_index(candidate)) == "closed"
+                            and int(candidate.get("inflight") or 0) < int(candidate.get("slots") or 1)):
                         capable.append(candidate)
                 preferred = max(capable, key=lambda d: (int(d.get("slots") or 0),
                                                           float(d.get("vram_total_mb") or 0),
                                                           str(d.get("host") or d.get("name"))), default=None)
                 if preferred:
-                    choice = self.choose(pool, model, size, demand_sustained=True,
-                                         explicit_pin=f"{preferred.get('host') or preferred.get('name')}:{_gpu_index(preferred)}")
+                    try:
+                        choice = self.choose(pool, model, size, num_ctx=max(self.observed_num_ctx(model), preferred.get("num_ctx") or 4096),
+                                             demand_sustained=True,
+                                             explicit_pin=f"{preferred.get('host') or preferred.get('name')}:{_gpu_index(preferred)}")
+                    except PlacementError:
+                        choice = None
             if choice is None:
-                choice = self.choose(pool, model, size, demand_sustained=True)
+                choice = self.choose(pool, model, size, num_ctx=max(self.observed_num_ctx(model),
+                                     max(int(d.get("num_ctx") or 4096) for d in pool)),
+                                     demand_sustained=True)
             if rate >= self.setting("daily_pin_threshold_rph") and choice.device:
                 d, host, gpu = choice.device, str(choice.device.get("host") or choice.device.get("name")), _gpu_index(choice.device)
                 existing = sum((r.get("size") or 0) for r in _loaded(d) if any(
@@ -753,7 +787,11 @@ def install_routes(app, engine: PlacementEngine, state: dict, manage_allowed=Non
     from fastapi.responses import JSONResponse
 
     @app.get("/fleet/placement/settings")
-    async def placement_settings_get():
+    async def placement_settings_get(request: Request):
+        if manage_allowed:
+            ok, why = manage_allowed(request.client.host if request.client else "", request.headers)
+            if not ok:
+                return JSONResponse({"ok": False, "error": why}, status_code=403)
         wizard = engine._wizard_settings()
         aliases = {alias: wizard.get(alias) for alias in WIZARD_ALIASES}
         return {"settings": engine.settings(), **aliases,
@@ -777,8 +815,8 @@ def install_routes(app, engine: PlacementEngine, state: dict, manage_allowed=Non
                 for alias, value in aliases.items():
                     canonical = WIZARD_ALIASES[alias]
                     if alias == "memory_guard_percent":
-                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 50 <= value <= 99:
-                            raise PlacementError("memory_guard_percent must be between 50 and 99")
+                        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 50 <= value <= 90:
+                            raise PlacementError("memory_guard_percent must be between 50 and 90")
                     elif alias == "machine_drain":
                         if not isinstance(value, (bool, dict)):
                             raise PlacementError("machine_drain must be boolean or a machine map")

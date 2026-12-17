@@ -1161,19 +1161,29 @@ def _build_app() -> FastAPI:
                                  "vram_used_mb": card.get("memory_used_mb"), "temperature_c": card.get("temperature_c"),
                                  "online": h.get("online"), "yielded": h.get("yielded"),
                                  "num_parallel": h.get("num_parallel") or 1, "slots": _target_cap(gpu, h.get("url")),
-                                 "inflight": gpu.inflight_counts().get(h.get("url"), 0), "loaded": loaded}
+                                 "inflight": gpu.inflight_counts().get(h.get("url"), 0), "loaded": loaded,
+                                 "inventory": [{"name": name, "size": size * 1e9} for name, size in gpu.model_sizes.items()],
+                                 "kv_type": (gpu.host_cfg(h.get("url")) or {}).get("kv_type") or
+                                            (os.environ.get("OLLAMA_KV_CACHE_TYPE") if h.get("is_self") else None)}
                             devices.append(d)
                             ctx_values = []
                             for resident in loaded:
                                 match = re.search(r"-ctx(\d+)k", str(resident.get("name") or resident.get("model") or ""), re.I)
                                 if match:
                                     ctx_values.append(int(match.group(1)) * 1024)
+                                context_length = resident.get("context_length") or (resident.get("options") or {}).get("num_ctx")
+                                if isinstance(context_length, int) and context_length > 0:
+                                    ctx_values.append(context_length)
+                            d["num_ctx"] = max(ctx_values) if ctx_values else 4096
+                            for resident in loaded:
+                                resident_name = str(resident.get("name") or resident.get("model") or "")
+                                ctx_values.append(placement.observed_num_ctx(resident_name))
                             spilled = await placement.inspect_spills(d, max(ctx_values) if ctx_values else None)
                             if spilled:
                                 removed = [m for m in loaded if (m.get("name") or m.get("model")) in spilled]
                                 d["loaded"] = [m for m in loaded if m not in removed]
-                                d["vram_used_mb"] = max(0.0, float(d.get("vram_used_mb") or 0)
-                                                         - sum(float(m.get("size_vram") or 0) for m in removed) / 1048576.0)
+                                # An unload response does not prove how much GPU memory
+                                # was released. Keep the measured usage until fresh telemetry.
                             await placement.memory_guard(d)
                             if isinstance(d.get("temperature_c"), (int, float)) and d["temperature_c"] >= placement.setting("hot_temp_c"):
                                 placement.breaker_result(d["host"], d["gpu"], False, "hot telemetry", hot=True)
@@ -1192,7 +1202,7 @@ def _build_app() -> FastAPI:
                                         placement.breaker_result(device["host"], device["gpu"], False, f"rebalance load: {type(exc).__name__}")
                                         events.log("error", model=move["model"], chosen_upstream=device["host"],
                                                    why=f"rebalance execution failed: {type(exc).__name__}: {exc}"[:500])
-                            for warm in placement.expected_preloads(devices, now=now):
+                        for warm in placement.expected_preloads(devices, now=now):
                                 d, name = warm["device"], warm["model"]
                                 try:
                                     await load_on(d, name, f"usage preload: {warm['reason']}")
@@ -1512,7 +1522,7 @@ def _build_app() -> FastAPI:
                             placement.can_evict(r, str(m.get("name") or m.get("model") or ""), challenger_gain=1.0)
                             for m in r.get("loaded") or []):
                         measured = sum(float(m.get("size_vram") or 0) for m in r.get("loaded") or []) / 1048576.0
-                        r["reclaimable_mb"] = max(measured, float(r.get("vram_used_mb") or 0))
+                        r["reclaimable_mb"] = min(measured, max(0.0, float(r.get("vram_used_mb") or 0)))
                     ok, why, _need = placement.fit(r, size * 1e9,
                                                    num_ctx=(ctx or {}).get("want", 4096),
                                                    parallel=r.get("num_parallel") or 1,
@@ -3667,7 +3677,10 @@ def _build_app() -> FastAPI:
             _internal_keep_alive = _keep_alive in (0, -1, "0", "0s", "-1")
             if (_placement is not None and not getattr(request.state, "placement_usage_recorded", False) and model
                     and not request.headers.get(HOP_HEADER) and not _internal_keep_alive):
-                _placement.record_usage(_placement.caller(request.headers), model)
+                options = with_suppress.get("options") if isinstance(with_suppress.get("options"), dict) else {}
+                observed_ctx = options.get("num_ctx") or with_suppress.get("context_length")
+                _placement.record_usage(_placement.caller(request.headers), model,
+                                        num_ctx=observed_ctx if isinstance(observed_ctx, int) and observed_ctx > 0 else None)
                 request.state.placement_usage_recorded = True
             # NOTE: Hermes detection is client-controlled (X-Hermes-Route, a hermes_route
             # body key, or "hermes" in User-Agent / X-Fleet-Client). It only unlocks the
@@ -3715,7 +3728,9 @@ def _build_app() -> FastAPI:
                     return JSONResponse({"error": f"pinned device {explicit_device} is unknown"}, status_code=503)
                 host, card, gpu_index = matches[0]
                 pin_reason = None
-                if placement.draining(str(host.get("name"))):
+                if host.get("online") is False:
+                    pin_reason = "offline"
+                elif placement.draining(str(host.get("name"))):
                     pin_reason = "draining"
                 elif host.get("yielded") or (host.get("is_self") and _self_yield_blocks()):
                     pin_reason = "yielded"
@@ -3727,6 +3742,12 @@ def _build_app() -> FastAPI:
                             request.state.placement_probe = (str(host.get("name")), gpu_index)
                     elif breaker != "closed":
                         pin_reason = "tripped"
+                if pin_reason is None and host.get("is_self") and _read_lease():
+                    pin_reason = "GPU leased for a render"
+                if pin_reason is None and not state["gpu"]._upstream_ok(str(host.get("url") or ""), time.time()):
+                    pin_reason = "cooling down after an upstream error"
+                if pin_reason is None and not host.get("is_self") and not state["gpu"]._serve_probe_ok(str(host.get("url") or ""), time.time()):
+                    pin_reason = "serving port unreachable"
                 if pin_reason is None:
                     size_gb = (state["gpu"].model_sizes.get(model) or state["gpu"].model_sizes.get(f"{model}:latest")) if model else None
                     if size_gb:
@@ -3745,7 +3766,7 @@ def _build_app() -> FastAPI:
                                 placement.can_evict(device, str(m.get("name") or m.get("model") or ""), challenger_gain=1.0)
                                 for m in residents):
                             measured = sum(float(m.get("size_vram") or 0) for m in residents) / 1048576.0
-                            device["reclaimable_mb"] = max(measured, float(device.get("vram_used_mb") or 0))
+                            device["reclaimable_mb"] = min(measured, max(0.0, float(device.get("vram_used_mb") or 0)))
                         ok, why, _ = placement.fit(device, size_gb * 1e9,
                                                    num_ctx=ctx_request.get("want", 4096),
                                                    parallel=device["num_parallel"], kv_type=device["kv_type"],
@@ -3758,6 +3779,7 @@ def _build_app() -> FastAPI:
                 if pin_reason:
                     return JSONResponse({"error": f"pinned device {explicit_device} unavailable: {pin_reason}"}, status_code=503)
                 target = UPSTREAM if host.get("is_self") else host.get("url")
+                strict_target = True
                 route_reason = f"strict device pin {explicit_device}"
                 selection_cap = None
             elif pinned or request.headers.get(HOP_HEADER):
@@ -3984,6 +4006,7 @@ def _build_app() -> FastAPI:
         request.state.chosen_url = queue_target if target != UPSTREAM else None
         if routed and target != UPSTREAM:
             headers[HOP_HEADER] = "1"
+            headers.pop("x-fleet-device-pin", None)
             if zed_req:
                 headers[YIELD_EXEMPT_HEADER] = "1"
         # PASS K: real proxy lifecycle; unknown site PC/GPU attribution stays null.

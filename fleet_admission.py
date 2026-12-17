@@ -49,6 +49,7 @@ from __future__ import annotations
 import contextvars
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -387,6 +388,11 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = "yield state not reported"
         elif m.get("leased"):
             why = "leased"
+        elif isinstance(m.get("inflight"), (int, float)) and m["inflight"] >= 1:
+            why = "busy"
+        elif (m.get("slow") or m.get("failing") or
+              (isinstance(m.get("open_until"), (int, float)) and m["open_until"] > time.time())):
+            why = "unhealthy"
         elif m.get("ollama_ok") is False:
             why = "Ollama not ready"
         elif why is None and want and want not in _names(rows):
@@ -605,7 +611,7 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
                 and not (url == primary and (r.get("is_self") or usable_models(r) is None)))
             or (size_gb and r.get("max_model_gb") and size_gb > float(r["max_model_gb"])))
         if str(excluded.get(url) or "").startswith("not-fitting:"):
-            permanent = not fit_reason_transient(str(excluded[url]))
+            permanent = permanent or not fit_reason_transient(str(excluded[url]))
         transient = bool(why is not None and not permanent
                          and not str(excluded.get(url) or "").startswith(ALREADY_FAILED))
         band = (bands.get(url) or (reserved, 0))[1]

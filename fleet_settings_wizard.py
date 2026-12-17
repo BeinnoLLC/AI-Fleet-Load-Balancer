@@ -195,8 +195,8 @@ def save_settings(changes):
         guard = changes["memory_guard_percent"]
         values = guard.values() if isinstance(guard, dict) else (guard,)
         if (not isinstance(guard, (int, float, dict)) or isinstance(guard, bool)
-                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 50 <= v <= 99 for v in values)):
-            raise ValueError("memory_guard_percent must be between 50 and 99")
+                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not 50 <= v <= 90 for v in values)):
+            raise ValueError("memory_guard_percent must be between 50 and 90")
     for key in ("breaker_cooldown", "usage_preload", "preload_lead_time", "machine_drain", "memory_guard_percent", "nas_hub"):
         if key in changes:
             doc[key] = changes[key]
