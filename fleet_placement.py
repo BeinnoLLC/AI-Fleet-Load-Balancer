@@ -171,6 +171,7 @@ class PlacementEngine:
                  clock: Callable[[], float] = time.time, wizard_path: Optional[str] = None,
                  machine_name: Optional[str] = None):
         self.db_path, self.event, self.unload, self.clock = db_path, event, unload, clock
+        self.defaults_provider = None
         self._lock = threading.RLock()
         self._rr: dict[tuple, int] = {}
         self.machine_name = str(machine_name or os.environ.get("FLEET_SELF_NAME") or socket.gethostname())
@@ -684,16 +685,45 @@ class PlacementEngine:
         return unloaded
 
     def expected_preloads(self, devices, now=None):
-        if not self.setting("preload_enabled"):
-            return []
         now = self.clock() if now is None else now
         future = now + self.setting("preload_lead_min") * 60
         hour = time.localtime(future).tm_hour
-        hist = self.conn.execute("SELECT model,COUNT(*) n FROM placement_usage WHERE hour=? GROUP BY model HAVING COUNT(*)>=? ORDER BY n DESC",
-                                 (hour, self.setting("preload_min_events"))).fetchall()
+        hist = (self.conn.execute("SELECT model,COUNT(*) n FROM placement_usage WHERE hour=? GROUP BY model HAVING COUNT(*)>=? ORDER BY n DESC",
+                                  (hour, self.setting("preload_min_events"))).fetchall()
+                if self.setting("preload_enabled") else [])
         result = []
-        planned_used = {(str(d.get("host") or d.get("name")), _gpu_index(d)): float(d.get("vram_used_mb") or 0)
-                        for d in devices}
+        devices = list(devices)
+        planned_used = {(str(d.get("host") or d.get("name")), _gpu_index(d)):
+                        d.get("vram_used_mb", d.get("memory_used_mb")) for d in devices}
+        planned_models = set()
+        defaults = self.defaults_provider() if self.defaults_provider else {}
+        for (host, gpu), models in sorted(defaults.items()):
+            device = next((d for d in devices if str(d.get("host") or d.get("name")) == host and _gpu_index(d) == gpu), None)
+            if not device:
+                continue
+            key = (host, gpu)
+            for model in models:
+                if any(_model_name(r) == model for r in _loaded(device)) or (key, model) in planned_models:
+                    continue
+                size = next(((r.get("size") or r.get("size_bytes")) for r in (device.get("inventory") or [])
+                             if isinstance(r, dict) and _model_name(r) == model
+                             and isinstance(r.get("size") or r.get("size_bytes"), (int, float))
+                             and not isinstance(r.get("size") or r.get("size_bytes"), bool)
+                             and math.isfinite(r.get("size") or r.get("size_bytes"))
+                             and (r.get("size") or r.get("size_bytes")) > 0), None)
+                if not size:
+                    continue
+                simulated = {**device, "vram_used_mb": planned_used[key], "reclaimable_mb": 0}
+                ctx = max(self.observed_num_ctx(model), int(device.get("num_ctx") or 4096))
+                try:
+                    choice = self.choose([simulated], model, size, num_ctx=ctx, explicit_pin=f"{host}:{gpu}")
+                except PlacementError:
+                    continue
+                if choice.device:
+                    result.append({"model": model, "device": choice.device, "reason": "settings default"})
+                    planned_models.add((key, model))
+                    planned_used[key] += required_mb(size, ctx, device.get("num_parallel") or 1,
+                                                   device.get("kv_type") or "f16", self.setting("kv_bytes_per_token"))
         for row in hist:
             model = row["model"]
             # A size must come from measured inventory, never a static machine spec.
@@ -702,7 +732,7 @@ class PlacementEngine:
             if not size:
                 continue
             simulated = [{**d, "vram_used_mb": planned_used[(str(d.get("host") or d.get("name")), _gpu_index(d))]}
-                         for d in devices if any(_model_name(r) == model for r in
+                         for d in devices if ((str(d.get("host") or d.get("name")), _gpu_index(d)), model) not in planned_models and any(_model_name(r) == model for r in
                                                   (_loaded(d) + list(d.get("inventory") or [])))]
             if not simulated:
                 continue
