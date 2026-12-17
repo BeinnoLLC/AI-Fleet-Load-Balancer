@@ -21,6 +21,7 @@ from fastapi import Request
 import host_models
 import fleet_pins
 import fleet_nas_jobs
+import fleet_gpu_defaults
 
 NOT_COLLECTED = "not collected"
 DEFAULT_ROOTS = ("/media", "/mnt", "/home", "/")
@@ -347,7 +348,7 @@ def build_models_overview(devices=None, strata=None):
         device = d.get("id") or d.get("name") or NOT_COLLECTED
         gpus = d.get("gpus") or []
         if not gpus:
-            gpus = [{"index": 0}]
+            gpus = [{"index": 0, "_not_collected": True}]
         installed = d.get("models") if isinstance(d.get("models"), list) else NOT_COLLECTED
         if isinstance(installed, list):
             installed = [dict(x) if isinstance(x, dict) else {"name": str(x), "size": None} for x in installed]
@@ -374,7 +375,7 @@ def build_models_overview(devices=None, strata=None):
                     card_models.append(row)
                     if name and name not in seen_models:
                         seen_models[name] = {"name": name, **classify_model_source(name)}
-            out.append({"device": device, "gpu_index": g.get("index", 0), "gpu_name": g.get("name", NOT_COLLECTED),
+            out.append({"device": device, "gpu_index": g.get("index", 0), "gpu_collected": not g.get("_not_collected", False), "gpu_name": g.get("name", NOT_COLLECTED),
                         "vram_total_mb": total if total is not None else NOT_COLLECTED,
                         "vram_used_mb": used if used is not None else NOT_COLLECTED,
                         "installed_models": card_models, "loaded_models": loaded,
@@ -666,6 +667,8 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             card["suggestions"] = fleet_pins.suggestions(
                 {"vram_total_mb": card["vram_total_mb"]}, installed)
         return data
+
+    fleet_gpu_defaults.register(app, db_path, refuse, audit, overview, body, bad_json)
 
     @app.get("/gpu/settings/models/overview")
     async def models_overview(request: Request):

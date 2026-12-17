@@ -989,9 +989,12 @@ def _build_app() -> FastAPI:
         return response
 
     import fleet_settings_wizard
+    import fleet_gpu_defaults
+    fleet_gpu_defaults.init(events.db_path)
     placement = fleet_placement.PlacementEngine(
         events.db_path, event=events.log, unload=_placement_unload,
         wizard_path=fleet_settings_wizard.settings_path(), machine_name=FLEET_SELF_NAME or socket.gethostname())
+    placement.defaults_provider = lambda: fleet_gpu_defaults.get_defaults_map(events.db_path)
     state["placement"] = placement
     try:
         from fleet_modelctl import manage_allowed as _placement_manage_allowed
@@ -1144,6 +1147,7 @@ def _build_app() -> FastAPI:
                     try:
                         await asyncio.sleep(max(0.05, float(os.environ.get("FLEET_PLACEMENT_HOUSEKEEPING_S", "30"))))
                         devices = []
+                        extra_preload_devices = []
                         for h in gpu.snapshot():
                             cards = h.get("gpus") or []
                             card = max(cards, key=lambda x: x.get("memory_total_mb") or 0, default=None)
@@ -1166,7 +1170,7 @@ def _build_app() -> FastAPI:
                                  "num_parallel": h.get("num_parallel") or 1, "slots": _target_cap(gpu, h.get("url")),
                                  "inflight": gpu.inflight_counts().get(h.get("url"), 0), "loaded": loaded,
                                  "inventory": [row for row in (h.get("models") or [])
-                                               if isinstance(row, dict) and row.get("name") and row.get("size")],
+                                               if isinstance(row, dict) and row.get("name") and (row.get("size") or row.get("size_bytes"))],
                                  "kv_type": (gpu.host_cfg(h.get("url")) or {}).get("kv_type") or
                                             (os.environ.get("OLLAMA_KV_CACHE_TYPE") if h.get("is_self") else None)}
                             devices.append(d)
@@ -1191,6 +1195,14 @@ def _build_app() -> FastAPI:
                             await placement.memory_guard(d)
                             if isinstance(d.get("temperature_c"), (int, float)) and d["temperature_c"] >= placement.setting("hot_temp_c"):
                                 placement.breaker_result(d["host"], d["gpu"], False, "hot telemetry", hot=True)
+                            # Ollama exposes residency per host; keep that conservative view on each card.
+                            for other in cards:
+                                if other is card:
+                                    continue
+                                extra_preload_devices.append({**d, "gpu": other.get("index", 0), "gpu_name": other.get("name"),
+                                                "vram_total_mb": other.get("memory_total_mb"),
+                                                "vram_used_mb": other.get("memory_used_mb"),
+                                                "temperature_c": other.get("temperature_c")})
                         now = time.time()
                         if now - last_rebalance >= placement.setting("rebalance_interval_s"):
                             # Claim this interval before planning: one bad model/pin must not
@@ -1206,7 +1218,7 @@ def _build_app() -> FastAPI:
                                         placement.breaker_result(device["host"], device["gpu"], False, f"rebalance load: {type(exc).__name__}")
                                         events.log("error", model=move["model"], chosen_upstream=device["host"],
                                                    why=f"rebalance execution failed: {type(exc).__name__}: {exc}"[:500])
-                        for warm in placement.expected_preloads(devices, now=now):
+                        for warm in placement.expected_preloads(devices + extra_preload_devices, now=now):
                                 d, name = warm["device"], warm["model"]
                                 try:
                                     await load_on(d, name, f"usage preload: {warm['reason']}")
