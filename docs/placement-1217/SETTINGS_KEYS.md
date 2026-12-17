@@ -38,3 +38,7 @@ The five routing-safety controls owned by the settings wizard are the exception:
 | `preload_keep_alive_s` | number | `900` | global | `/fleet/placement/settings` |
 
 Drain state is exposed by `GET /fleet/placement/status`, `GET /gpu/settings/wizard` (`routing_live.drained_machines`), and the local `/gpu/status` response. Placement values are bounded: spill tolerance cannot exceed `0.25`, memory guard must be `0.50–0.90`, ratios must be `0–1`, and `residency_min_s` cannot exceed `residency_max_s`. Cold loads have a fixed 90% measured-used ceiling independent of the memory guard. Existing wizard values above 90 are clamped to 90 when read; new values above 90 are rejected.
+
+`hot_temp_c` is read live by admission and placement from SQLite; the site controller also accepts the front's current threshold on routed requests. If unset, `FLEET_HOT_TEMP_C` applies, then 83 °C. `FLEET_SLOW_LATENCY_MS` (default 30000 ms) is the measured-history slow threshold; at least three successful durations are required. Unknown history remains not collected and does not mark a host slow. `FLEET_PLACEMENT_DB` can point an independently running site controller at its local placement settings DB.
+
+For a spill row with no reported context and no usage observation, 4096 tokens is an **inferred default**, not a measured context window. It is used only to key the not-fitting observation and to estimate unknown context in background planning.
