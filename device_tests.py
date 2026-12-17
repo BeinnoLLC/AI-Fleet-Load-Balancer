@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 from datetime import datetime, timezone
 
 import httpx
+import client_errors
 import fleet_vramfit as vramfit
 from gpu_monitor import SERVER_INVENTORY_MAX_AGE_S
 from fleet_diagnostic import result, timeout_s, error_code
@@ -280,6 +281,8 @@ def inventory(hosts, nodes, sessions):
                 if s.get("online") is not True or not (sessions.get(name) or s.get("tunnel") is True):
                     p = {**p, "online": False}
                 devices.append(row(p, identity, ctrl, "pc"))
+    for device in devices:
+        device["models"] = [m for m in device["models"] if not client_errors.is_cloud(m.get("name"))]
     return {"devices": devices, "controllers": controllers}
 
 
@@ -328,6 +331,12 @@ async def run(body, data, hosts, client, upstream, staging=False, *, local_resps
         out["user_active"] = d["states"].get("user_active")
         if body.get("manual") is not True and out["user_active"]:
             return fail("reserved_for_user", "Device is reserved for its user")
+        if client_errors.is_cloud(body.get("model")):
+            # Ollama Cloud stubs run on ollama.com, not on this GPU: a device test of them measures nothing
+            # (and on a host that is not signed in to ollama.com every one fails with 401).
+            fail("not_applicable", "Cloud model: runs on ollama.com, not on this device's GPU")
+            out["status"] = "skipped"
+            return out
         if d.get("kind") == "controller":
             return fail("device_unknown", "Controllers are not testable devices")
         inventory_error = pc_inventory_error(d)
@@ -336,10 +345,6 @@ async def run(body, data, hosts, client, upstream, staging=False, *, local_resps
         model = next((m for m in d["models"] if m["name"] == body.get("model")), None)
         if model is None:
             return fail("model_unavailable", "Model is not installed on this device")
-        if ":cloud" in str(body.get("model") or ""):
-            # Ollama Cloud stubs run on ollama.com, not on this GPU: a device test of them measures nothing
-            # (and on a host that is not signed in to ollama.com every one fails with 401).
-            return fail("not_applicable", "Cloud model: runs on ollama.com, not on this device's GPU")
         out["digest"] = model.get("digest")
         if cid:
             c = next((c for c in data["controllers"] if c["id"] == cid), {})

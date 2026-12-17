@@ -27,6 +27,7 @@ import subprocess
 import time
 
 import asyncio
+import functools
 import httpx
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, StreamingResponse, HTMLResponse, FileResponse, Response
@@ -2070,8 +2071,7 @@ def _build_app() -> FastAPI:
             for rows in lists:
                 for m in rows:
                     name = m.get("name") if isinstance(m, dict) else m
-                    if (isinstance(name, str) and client_errors.is_cloud(name)
-                            and _CLOUD_REFUSALS.refused(hkey, name)):
+                    if isinstance(name, str) and client_errors.is_cloud(name):
                         continue  # that host is not signed in to ollama.com: do not advertise it
                     if isinstance(name, str) and name.strip() and name not in out:
                         d = m if isinstance(m, dict) else {}
@@ -2099,7 +2099,7 @@ def _build_app() -> FastAPI:
                     except Exception:
                         pass  # keep the last-known-good snapshot
                     _TAGS_CACHE["ts"] = time.monotonic()
-        data = {"models": list(_TAGS_CACHE["models"])}
+        data = {"models": [m for m in _TAGS_CACHE["models"] if not client_errors.is_cloud(m.get("name") or m.get("model"))]}
         models = data["models"]
         try:
             have = {m.get("name") or m.get("model") for m in models}
@@ -2140,6 +2140,7 @@ def _build_app() -> FastAPI:
             out = (r.json() or {}).get("data", []) or []
         except Exception:
             pass
+        out = [m for m in out if not client_errors.is_cloud(m.get("id"))]
         ids = {m.get("id") for m in out}
         try:
             # Same fleet models /api/tags merges (verified inventories, routable Medianet PC lists):
@@ -2992,7 +2993,8 @@ def _build_app() -> FastAPI:
                           "models": [{"name": m.get("name"), "digest": m.get("digest"), "size": m.get("size"), "size_gb": round((m.get("size") or 0)/1e9, 1),
                                       "params": (m.get("details") or {}).get("parameter_size"),
                                       "quant": (m.get("details") or {}).get("quantization_level"),
-                                      "family": (m.get("details") or {}).get("family")} for m in models]})
+                          "family": (m.get("details") or {}).get("family")} for m in models
+                          if not client_errors.is_cloud(m.get("name"))]})
         # Per-model request trends + avg response time from event log
         recent = events.recent(limit=200, kind="request")
         model_stats = {}
@@ -3025,7 +3027,13 @@ def _build_app() -> FastAPI:
         p = {**p, 'run_id': __import__('uuid').uuid4().hex}
         route_started = None
         route_queued = time.time()
-        route_event(events, p['run_id'], p.get('model'), 'queued', device=p.get('device'), queued_at=route_queued)
+        def log_guard(fn, *args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except Exception as exc:
+                print(f"[fleet] test event persistence failed: {type(exc).__name__}: {exc}", flush=True)
+
+        log_guard(route_event, events, p['run_id'], p.get('model'), 'queued', device=p.get('device'), queued_at=route_queued)
 
         async def targeted():
             nonlocal route_started
@@ -3040,10 +3048,13 @@ def _build_app() -> FastAPI:
                 return None
             # PASS K: admission has completed; GPU remains unknown until confirmed.
             route_started = time.time()
-            route_event(events, p['run_id'], p.get('model'), 'routed', device=p.get('device'),
-                        queued_at=route_queued)
-            route_event(events, p['run_id'], p.get('model'), 'started', device=p.get('device'),
-                        queued_at=route_queued, started_at=route_started)
+            try:
+                route_event(events, p['run_id'], p.get('model'), 'routed', device=p.get('device'),
+                            queued_at=route_queued)
+                route_event(events, p['run_id'], p.get('model'), 'started', device=p.get('device'),
+                            queued_at=route_queued, started_at=route_started)
+            except Exception as exc:
+                print(f"[fleet] test event persistence failed: {type(exc).__name__}: {exc}", flush=True)
             return await device_tests.run(p, data, hosts, state["client"], UPSTREAM, staging,
                                           local_resps=state.setdefault("local_resps", set()),
                                           yield_status=_yield_status)
@@ -3066,22 +3077,36 @@ def _build_app() -> FastAPI:
             out = device_tests.result(p)
             out["error"] = {"code": "controller_unreachable", "message": "Device inventory unavailable"}
         out["elapsed_ms"] = round((time.monotonic() - t0) * 1000, 1)
-        event_id = events.log("test", path="/gpu/test", model=p.get("model"),
+        event_id = log_guard(events.log, "test", path="/gpu/test", model=p.get("model"),
                    why=json.dumps({"selected": out["selected"], "actual": out["actual"], "error": out["error"], "tokens_per_s": out["tokens_per_s"]}),
                    status=200 if out["ok"] else 502, duration_ms=out["elapsed_ms"],
                    prompt=str(p.get("prompt") or "")[:2000], reply=out["response"])
         # PASS K: completion identity comes only from the actual diagnostic result.
-        route_event(events, p['run_id'], p.get('model'), 'finished' if out['ok'] else 'error',
-                    device=out['actual'].get('device') or p.get('device'), gpu_index=out['actual'].get('gpu'),
-                    queued_at=route_queued, started_at=route_started)
+        log_guard(route_event, events, p['run_id'], p.get('model'), 'finished' if out['ok'] else 'error',
+                  device=out['actual'].get('device') or p.get('device'), gpu_index=out['actual'].get('gpu'),
+                  queued_at=route_queued, started_at=route_started)
         out['source_event_id'] = event_id
-        store.save_test(p, out)
+        log_guard(store.save_test, p, out)
         if cancelled:
             raise asyncio.CancelledError
         return out
 
     from diagnostic_batches import DiagnosticBatches
     batches = DiagnosticBatches(store, targeted_test, scheduled_execute=targeted_test)
+
+    def _safe_endpoint(handler):
+        from starlette.exceptions import HTTPException as _StarletteHTTPException
+        @functools.wraps(handler)
+        async def guarded(*args, **kwargs):
+            try:
+                return await handler(*args, **kwargs)
+            except _StarletteHTTPException:
+                raise
+            except Exception as exc:
+                print(f"[fleet] test endpoint error in {handler.__name__}: {type(exc).__name__}: {exc}", flush=True)
+                return JSONResponse({"ok": False, "error": {"code": "internal_error",
+                                     "message": "Internal server error"}}, status_code=500)
+        return guarded
 
     @app.get("/gpu/test/batches/active")
     async def active_test_batches():
@@ -3093,6 +3118,7 @@ def _build_app() -> FastAPI:
         return state if state else JSONResponse({"error": "Batch not found"}, status_code=404)
 
     @app.post("/gpu/test/batches")
+    @_safe_endpoint
     async def start_test_batch(request: Request):
         try:
             body = await request.json()
@@ -3115,13 +3141,14 @@ def _build_app() -> FastAPI:
     @app.get("/gpu/tests/latest")
     @app.get("/gpu/test/results")
     async def test_results():
-        return {"results": store.latest()}
+        return {"results": [r for r in store.latest() if not client_errors.is_cloud(r.get("model"))]}
 
     @app.get("/gpu/test/presets")
     async def test_presets():
         return {"presets": device_tests.presets()}
 
     @app.post("/gpu/test/batch")
+    @_safe_endpoint
     async def test_batch(request: Request):
         try:
             body = await request.json()
@@ -3133,6 +3160,7 @@ def _build_app() -> FastAPI:
             return JSONResponse({"error": str(exc)}, status_code=400)
 
     @app.post("/gpu/test")
+    @_safe_endpoint
     async def gpu_test(request: Request):
         """Quick smoke-test: send 'Reply with OK only' to a model on a host.
 
@@ -3145,6 +3173,16 @@ def _build_app() -> FastAPI:
             return JSONResponse({"error": "bad json"}, status_code=400)
         if not isinstance(p, dict):
             return JSONResponse({"error": "JSON object required"}, status_code=400)
+        from client_errors import is_cloud as _is_cloud
+        if _is_cloud(p.get("model")):
+            out = device_tests.result(p)
+            out["error"] = {"code": "not_applicable", "message": "Cloud model: runs on ollama.com, not on a fleet GPU"}
+            out["status"] = "skipped"
+            try:
+                store.save_test(p, out)
+            except Exception as exc:
+                print(f"[fleet] cloud test persistence failed: {type(exc).__name__}: {exc}", flush=True)
+            return JSONResponse(out)
         if p.get("device") is not None:
             try:
                 p = device_tests.prompt_body(p)

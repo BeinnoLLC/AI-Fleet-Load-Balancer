@@ -127,7 +127,7 @@ class FleetStore:
         now = time.time()
         code = e.get('code', '')
         status = ('pass' if out.get('ok') else 'timeout' if code == 'timeout' else
-                  'skipped' if code in ('cancelled', 'interrupted', 'model_not_installed', 'reserved_for_user') else 'fail')
+                  'skipped' if code in ('not_applicable', 'cancelled', 'interrupted', 'model_not_installed', 'reserved_for_user') else 'fail')
         out.update(run_id=out.get('run_id') or p.get('run_id') or uuid.uuid4().hex,
                    device_id=p.get('device'), model=p.get('model'), preset=p.get('preset', 'ping'),
                    finished_at=now, finished_at_iso=datetime.fromtimestamp(now, timezone.utc).isoformat(),
@@ -136,7 +136,7 @@ class FleetStore:
                    confirmed_device=a.get('device') if a.get('confirmed') is True else None)
         out.setdefault('selected', {'device': p.get('device')})
         prompt = p.get('prompt', '')
-        values = dict(observed_at=time.time(), device_id=p.get('device'), gpu=json.dumps(p.get('gpu')), model=p.get('model'), preset=p.get('preset'), prompt=prompt, prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), actual_device=a.get('device'), actual_host=a.get('host'), actual_gpu=json.dumps(a.get('gpu')), confirmed=a.get('confirmed') is True, confirmation=a.get('confirmation'), actual_model=a.get('model'), digest=out.get('digest'), actual_digest=a.get('digest'), selected_controller=out.get('selected', {}).get('controller'), actual_controller=a.get('controller'), ttft_ms=out.get('ttft_ms'), latency_ms=out.get('elapsed_ms'), tokens=out.get('eval_count'), prompt_tokens=out.get('prompt_eval_count'), tokens_per_s=out.get('tokens_per_s'), answer_snippet=(out.get('response') or '')[:2000], error_code=e.get('code'), error_message=e.get('message'), manual=p.get('manual') is True, batch_id=p.get('batch_id'), result_json=json.dumps(out))
+        values = dict(observed_at=time.time(), device_id=p.get('device'), gpu=json.dumps(p.get('gpu')), model=p.get('model'), preset=p.get('preset'), prompt=prompt, prompt_hash=hashlib.sha256(prompt.encode()).hexdigest(), actual_device=a.get('device'), actual_host=a.get('host'), actual_gpu=json.dumps(a.get('gpu')), confirmed=int(a.get('confirmed') is True), confirmation=a.get('confirmation'), actual_model=a.get('model'), digest=out.get('digest'), actual_digest=a.get('digest'), selected_controller=out.get('selected', {}).get('controller'), actual_controller=a.get('controller'), ttft_ms=out.get('ttft_ms'), latency_ms=out.get('elapsed_ms'), tokens=out.get('eval_count'), prompt_tokens=out.get('prompt_eval_count'), tokens_per_s=out.get('tokens_per_s'), answer_snippet=(out.get('response') or '')[:2000], error_code=e.get('code'), error_message=e.get('message'), manual=int(p.get('manual') is True), batch_id=p.get('batch_id'), result_json=json.dumps(out))
         with self.lock, self.db:
             self.insert('test_runs', values)
 
