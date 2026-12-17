@@ -3480,7 +3480,10 @@ def _build_app() -> FastAPI:
         fleet_admission.REQUEST_CTX.set(_site_ctx(path, with_suppress) if routed else None)
         fleet_admission.REQUEST_VARIANT.set(_send_variants(path, with_suppress) if routed else None)
         fleet_admission.REQUEST_PATH.set(path if routed else None)
-        fleet_placement.REQUEST_PIN.set((request.headers.get("x-fleet-device-pin") or "").strip() or None)
+        # __import__ keeps the extracted-function safety tests self-contained:
+        # they compile _proxy_once without the _build_app closure globals.
+        __import__("fleet_placement").REQUEST_PIN.set(
+            (request.headers.get("x-fleet-device-pin") or "").strip() or None)
         hint = {}
         hermes_req = False
         zed_req = False
@@ -3489,8 +3492,9 @@ def _build_app() -> FastAPI:
             had_route = "hermes_route" in with_suppress
             hint = device_select.request_hint(with_suppress, request.headers.get("X-Hermes-Route"))
             caller = (request.headers.get("user-agent", "") + " " + request.headers.get("x-fleet-client", "")).lower()
-            if not getattr(request.state, "placement_usage_recorded", False) and model:
-                placement.record_usage(placement.caller(request.headers), model)
+            _placement = state.get("placement")
+            if _placement is not None and not getattr(request.state, "placement_usage_recorded", False) and model:
+                _placement.record_usage(_placement.caller(request.headers), model)
                 request.state.placement_usage_recorded = True
             # NOTE: Hermes detection is client-controlled (X-Hermes-Route, a hermes_route
             # body key, or "hermes" in User-Agent / X-Fleet-Client). It only unlocks the
