@@ -136,6 +136,8 @@ curl -s http://127.0.0.1:8080/v1/systemone -H 'Content-Type: application/json' -
 | `JEV_OLLAMA_TOP_LOGPROBS` | `20` | Candidate tokens read per question |
 | `JEV_PROXY_CONCURRENCY` | VRAM-derived (2–4) | Max concurrent proxied inferences (0 disables admission control) |
 | `JEV_QUEUE_MAX_WAIT` | `20` | Max seconds a request may wait for a free proxy slot before shedding (0 = shed immediately) |
+| `FLEET_HOLD_TRANSIENT` | `1` | A request whose capable hosts are only temporarily blocked (yielded to a user, busy with another model, leased, hot, cooling down) is held in the fleet-wide queue for the normal wait and served the moment one frees; `0` restores the old immediate refusal. "No GPU in the fleet can run X" is answered only when nothing could ever run it |
+| `FLEET_PEER_NOCONTENT_MAX_S` | `900` | A peer front that answers a hub-forwarded request with only keepalive bytes (no response content) for this long is abandoned: slot released, failure recorded for that host/model (0 = off) |
 | `JEV_BUSY_RETRY_AFTER` | Dynamic queue wait | `Retry-After` seconds advertised when shedding due to full concurrency |
 | `JEV_LEASE_RETRY_AFTER` | `60` | `Retry-After` seconds advertised when GPU is reserved for a render lease |
 

@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import re
 import socket
 import threading
@@ -205,6 +206,7 @@ class _SiteResponse:
         self.response = None
         self.closed = False
         self.outcome = None          # "finished" | "error"; None when closed before the reply ended ("closed")
+        self.started_at = time.monotonic()
 
     def __iter__(self):
         return self
@@ -234,6 +236,9 @@ class _SiteResponse:
             self.worker["inflight"] = max(0, int(self.worker.get("inflight") or 1) - 1)
             self.site.conns.get(self.name, set()).discard(self.conn)
         fleet_site_pcactivity.on_end(self.site, self.name, self, self.outcome or "closed")   # outside the lock; never raises
+        if self.outcome in ("finished", "error"):
+            self.site._record_performance(self.name, self.outcome == "finished",
+                                          (time.monotonic() - self.started_at) * 1000)
         self.site.busy_changed()
         for resource in (self.response, self.conn):
             if resource is not None:
@@ -283,6 +288,9 @@ class Site:
         self.controller_id = fp.load_conf().get("FLEET_NODE_NAME") or socket.gethostname().lower()
         self.lock = threading.RLock()
         self.pcs: dict[str, dict] = {}       # name -> live info (ip, last sync, models, gpus, yielded, inflight, fails)
+        self.performance_db = sqlite3.connect(os.path.join(self.dir, "performance.db"), check_same_thread=False)
+        self.performance_db.execute("CREATE TABLE IF NOT EXISTS pc_performance (ts REAL NOT NULL, name TEXT NOT NULL, ok INTEGER NOT NULL, duration_ms REAL)")
+        self.performance_db.execute("CREATE INDEX IF NOT EXISTS pc_performance_name_ts ON pc_performance(name,ts)")
         self.meta_path = os.path.join(self.dir, "site.json")
         self.meta = self._load_meta()
         # Gizmo is THE activity signal for the cafe PCs: eligible only when Gizmo says locked AND no session (fail closed)
@@ -500,6 +508,39 @@ class Site:
         n, v = self.fst.node_by_token(token)
         return (n, v) if n and v.get("role") == "pc" else (None, None)
 
+    def _record_performance(self, name: str, ok: bool, duration_ms):
+        if not hasattr(self, "performance_db"):
+            return
+        with self.lock, self.performance_db:
+            self.performance_db.execute("INSERT INTO pc_performance(ts,name,ok,duration_ms) VALUES(?,?,?,?)",
+                                        (time.time(), name, int(ok), duration_ms))
+            self.pcs.setdefault(name, {}).update(self._performance_flags(name))
+
+    def _performance_flags(self, name: str) -> dict:
+        if not hasattr(self, "performance_db"):
+            return {"failing": False, "slow": False, "latency_ms": None,
+                    "performance_status": "not collected"}
+        rows = self.performance_db.execute(
+            "SELECT ok,duration_ms FROM pc_performance WHERE name=? AND ts>=? ORDER BY rowid DESC LIMIT 20",
+            (name, time.time() - 3600)).fetchall()
+        errors = 0
+        for ok, _ in rows:
+            if not ok:
+                errors += 1
+            else:
+                break
+        durations = [float(ms) for ok, ms in rows if ok and ms is not None]
+        try:
+            limit = float(os.environ.get("FLEET_SLOW_LATENCY_MS", "30000"))
+        except ValueError:
+            limit = 30000.0
+        p = self.pcs.get(name, {})
+        breaker_open = (p.get("open_until") or 0) > time.time()
+        return {"failing": breaker_open or errors >= 3 or (p.get("fails") or 0) >= 3,
+                "slow": len(durations) >= 3 and sum(durations) / len(durations) >= limit,
+                "latency_ms": sum(durations) / len(durations) if durations else None,
+                "performance_status": "measured" if rows else "not collected"}
+
     def sync(self, name: str, status: dict) -> dict:
         v = self.fst._read()["nodes"][name]
         with self.lock:
@@ -511,6 +552,7 @@ class Site:
             p.update({key: status.get(key) for key in ("model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_age_s", "model_inventory_error")})
             p.update(_pc_build_fields(status))
             p.update(_pc_gpu_fields(status))
+            p.update(self._performance_flags(name))
             p["_model_inventory_received_monotonic"] = time.monotonic()
             vram = max([g.get("memory_total_mb", 0) for g in p["gpus"]] + [0]) / 1024.0 or p.get("vram_gb", 0)
             p["vram_gb"] = round(vram, 1)
@@ -701,6 +743,9 @@ class Site:
                         "installed": self.install_wanted(n, p.get("ip") or v.get("serve_url", "").split("//")[-1].split(":")[0]), "yielded": self.effective_yield(n, p) if p else None,
                         "yield_reason": self.eligibility(n)[1] or p.get("yield_reason"), "yield_until": self.eligibility(n)[2] or p.get("yield_until"),
                         "gizmo": self._gizmo_view(n), "inflight": max(0, int(p.get("inflight") or 0)) if self.online(p) else None,
+                        "slow": bool(p.get("slow")), "failing": bool(p.get("failing")),
+                        "latency_ms": p.get("latency_ms"), "performance_status": p.get("performance_status", "not collected"),
+                        "open_until": p.get("open_until") if isinstance(p.get("open_until"), (int, float)) else None,
                         "loaded": _loaded_view(p.get("loaded")) if self.online(p) else None, "loaded_at": p.get("ts") if self.online(p) else None, "vram_gb": p.get("vram_gb"), "gpu": (p.get("gpus") or [{}])[0].get("name"),
                         "models": [m.get("name") for m in p.get("models", [])] if self.inventory_status(p) == "verified" else [], "user": (v.get("info") or {}).get("user"), "persistent": (v.get("info") or {}).get("persistent"),
                         "agent": p.get("version"), "uptime_s": p.get("uptime_s"),
@@ -714,7 +759,7 @@ class Site:
                         "last_enroll_s_ago": round(time.time() - p["enrolled"]) if p.get("enrolled") else None, "last_seen_s_ago": round(time.time() - p["ts"]) if p.get("ts") else None})
         return out
 
-    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
+    NODE_FIELDS = ("routable_models", "model_inventory_routing", "model_inventory_age_s", "model_inventory_source", "model_inventory_status", "model_inventory_at", "model_inventory_error", "node_id", "heartbeat_at", "inventory_at", "gizmo_at", "gpus", "ollama_ok", "model_inventory", "ip", "gpu", "models", "yield_reason", "yield_until", "gizmo", "agent", "last_enroll_s_ago", "last_seen_s_ago", "uptime_s", "status", "installed", "inflight", "slow", "failing", "latency_ms", "performance_status", "open_until", "loaded", "loaded_at", "warm_assigned", "warm_model", "warm_state", "warm_reason",
                    "ts", "enrolled_id", "models_last_seen", "inventory_provenance", "agent_hash", "ollama_version", "asset_sha", "up_to_date", "models_path",
                    "gpu_procs", "max_loaded_models")
     PROTECTED_NODE_KEYS = frozenset(NODE_FIELDS) | {"name", "online", "yielded", "vram_gb", "locked", "session_user", "customer_active"}
@@ -798,13 +843,36 @@ class Site:
         util = max([self._finite_num(g.get("utilization_pct")) or 0.0 for g in (p.get("gpus") or []) if isinstance(g, dict)] + [0.0])
         return (len(p.get("_pc_jobs") or {}), int(max(0.0, min(util, 100.0)) // 25), self._finite_num(p.get("_last_pick")) or 0.0)
 
-    def pick(self, model: str | None, exclude=(), num_ctx: int | None = None):
+    def pick(self, model: str | None, exclude=(), num_ctx: int | None = None, hot_c: float | None = None):
         """The WEAKEST free PC that can hold the model (smallest card whose VRAM fits the weights plus the
         KV cache of num_ctx, the daemon floor when unknown), so the bigger cards stay free for bigger models.
         When no card is known to fit (size or VRAM not reported), the largest card is taken, as before."""
         now, best = time.time(), None
+        if hot_c is None:
+            db_path = os.environ.get("FLEET_PLACEMENT_DB") or os.environ.get("JEV_EVENT_DB")
+            hot_c = None
+            if db_path and os.path.exists(db_path):
+                try:
+                    with sqlite3.connect(db_path) as db:
+                        row = db.execute("SELECT value_json FROM placement_settings WHERE scope='global' AND target='' AND key='hot_temp_c'").fetchone()
+                    if row:
+                        hot_c = float(json.loads(row[0]))
+                except (sqlite3.Error, TypeError, ValueError):
+                    pass
+            if hot_c is None:
+                try:
+                    hot_c = float(os.environ.get("FLEET_HOT_TEMP_C", "83"))
+                except ValueError:
+                    hot_c = 83.0
+        ties = []
         for n, p in self.pcs.items():
-            if n in exclude or not self.online(p) or self.effective_yield(n, p) or (p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked") or p.get("open_until", 0) > now:
+            if (n in exclude or not self.online(p) or self.effective_yield(n, p)
+                    or p.get("slow") or p.get("failing")
+                    or (p.get("ollama_ok") is not True or self.inventory_routing(p) == "blocked")
+                    or p.get("open_until", 0) > now
+                    or any(isinstance(g.get("temperature_c"), (int, float)) and
+                           g["temperature_c"] >= hot_c
+                           for g in p.get("gpus") or [])):
                 continue
             if self.fst._read()["nodes"].get(n, {}).get("status") != "approved":
                 continue
@@ -816,16 +884,28 @@ class Site:
             gb, vram = self._model_gb(p, model), p.get("vram_gb") or 0
             if not vram and not p.get("gpus") and not _is_embedding(model):
                 continue   # no GPU detected (e.g. medianet5): embeddings only, never generation on its CPU
-            fits = bool(gb and vram and vram >= self._need_gb(gb, num_ctx))
+            # Node agents clamp requested context to their configured window.
+            # Fit the window they can actually serve, including direct site calls.
+            configured_ctx = self.config_for(vram).get("ctx") if vram and p.get("version") else None
+            served_ctx = min(num_ctx, configured_ctx) if num_ctx and configured_ctx else num_ctx
+            fits = bool(gb and vram and vram >= self._need_gb(gb, served_ctx))
+            if gb and vram and not fits:
+                continue
             # the model already resident first (no load), then a card with nothing else loaded (no eviction of an
             # idle model, e.g. another PC's warm default), then the weakest card that fits
             res = _resident(p, model)
             evict = 0 if res or not (p.get("loaded") or []) else 1
             # equally good PCs (same card class): the least loaded one, so the same PC is not taken every time
-            key = (p.get("inflight", 0), 0 if res else 1, 0 if fits else 1, evict, vram if fits else -vram, self._pc_load(p), n)
-            if best is None or key < best[0]:
-                best = (key, n)
-        return best[1] if best else None
+            key = (p.get("inflight", 0), 0 if res else 1, 0 if fits else 1, evict, vram if fits else -vram, self._pc_load(p))
+            if best is None or key < best:
+                best, ties = key, [n]
+            elif key == best:
+                ties.append(n)
+        if not ties:
+            return None
+        # The route handler records _last_pick after reserving the PC. That
+        # yields a stable least-recently-used rotation within equal card bands.
+        return min(ties)
 
     def handle(self, method: str, path: str, headers: dict, body: bytes, notify=None):
         """Tunnel/router entry: -> (status, headers, iterator).
@@ -860,6 +940,13 @@ class Site:
         except (ValueError, AttributeError):
             model = None
         pinned = next((v.strip() for k, v in (headers or {}).items() if str(k).lower() == "x-fleet-pc" and isinstance(v, str) and v.strip()), None)
+        hot_header = next((v for k, v in (headers or {}).items() if str(k).lower() == "x-fleet-hot-temp-c"), None)
+        try:
+            hot_c = float(hot_header) if hot_header is not None else None
+            if hot_c is not None and (not math.isfinite(hot_c) or not 30 <= hot_c <= 120):
+                hot_c = None
+        except (TypeError, ValueError):
+            hot_c = None
         if pinned:      # the caller named the PC: that PC or a concrete refusal, never another one
             refusal = self._pinned_reserve(pinned, model)
             if refusal:
@@ -871,7 +958,10 @@ class Site:
                 p = self.pcs[n]
             else:
                 with self.lock:      # pick and take the slot in one step: two requests never land on one PC
-                    n = self.pick(model, tried, num_ctx) if num_ctx else self.pick(model, tried)
+                    if hot_c is None:
+                        n = self.pick(model, tried, num_ctx) if num_ctx is not None else self.pick(model, tried)
+                    else:
+                        n = self.pick(model, tried, num_ctx, hot_c=hot_c)
                     if not n:
                         break
                     p = self.pcs[n]
@@ -919,6 +1009,7 @@ class Site:
                     p["fails"] = p.get("fails", 0) + 1
                     if p["fails"] >= 3:
                         p["open_until"] = time.time() + 30
+                self._record_performance(n, False, None)
                 log.warning("route %s via %s failed: %s", path, n, e)
                 if pinned:
                     return self._pinned_error(502, "pinned_pc_unreachable", n, f"pinned PC unreachable ({type(e).__name__}) - no fallback")

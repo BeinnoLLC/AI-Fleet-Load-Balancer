@@ -134,6 +134,33 @@ def heartbeat(k: Kind) -> bytes:
     return (json.dumps(doc) + "\n").encode()
 
 
+_NOOP_KEYS = {"model", "created_at", "message", "response", "done"}
+
+
+def is_heartbeat_only(chunk: bytes) -> bool:
+    """True when `chunk` is nothing but keepalive output of heartbeat(): whitespace, an SSE comment line, or
+    Ollama no-op NDJSON lines (done=false, empty response / assistant content, nothing else). Anything that
+    does not parse as exactly that (partial lines, real tokens, errors, thinking text) is real content."""
+    if not chunk.strip():
+        return True
+    for line in chunk.split(b"\n"):
+        line = line.strip()
+        if not line or line.startswith(b":"):
+            continue
+        try:
+            d = json.loads(line)
+        except ValueError:
+            return False
+        if not isinstance(d, dict) or not set(d) <= _NOOP_KEYS or d.get("done") is not False:
+            return False
+        if d.get("response", "") != "":
+            return False
+        m = d.get("message")
+        if m is not None and not (isinstance(m, dict) and set(m) <= {"role", "content"} and m.get("content", "") == ""):
+            return False
+    return True
+
+
 def _can_beat(k: Kind, sent: bytes, body_started: bool) -> bool:
     """A heartbeat may only go where it keeps the payload valid."""
     if k.fmt == "json":

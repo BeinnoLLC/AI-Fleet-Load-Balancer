@@ -247,6 +247,8 @@ class _FrontNoYield(_BaseFront):
         self.front, self.local, self.peer = _free(), _free(), _free()
         self.counts = {"local": 0, "peer": 0}
         self.tmp = tempfile.mkdtemp()
+        state_dir = os.path.join(self.tmp, "state")
+        os.makedirs(state_dir)
         hosts = [{"name": "selfhost", "url": f"http://127.0.0.1:{self.front}"},
                  {"name": "peer", "url": f"http://127.0.0.2:{self.peer}"}]
         hf = os.path.join(self.tmp, "hosts.json")
@@ -256,7 +258,10 @@ class _FrontNoYield(_BaseFront):
         env = {**os.environ, "OLLAMA_UPSTREAM": f"http://127.0.0.1:{self.local}", "ENABLE_GPU_ROUTE": "1",
                "FLEET_SELF_NAME": "selfhost", "FLEET_HOSTS_FILE": hf, "JEV_PORT": str(self.front), "JEV_HOST": "127.0.0.1",
                "JEV_EVENT_DB": os.path.join(self.tmp, "e.db"), "GPU_POLL_INTERVAL": "1", "JEV_V1_MAX_WAIT": "4",
-               "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192", "FLEET_HOST_MODELS": hm_path}
+               "JEV_QUEUE_MAX_WAIT": "4", "FLEET_MAX_NUM_CTX": "8192", "FLEET_HOST_MODELS": hm_path,
+               "FLEET_STATE_DIR": state_dir}
+        from tests.fake_local_gpu import install as fake_local_gpu
+        fake_local_gpu(self.tmp, env)
         self.proc = subprocess.Popen([sys.executable, os.path.join(HERE, "ollama_front.py")], cwd=HERE, env=env,
                                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(60):

@@ -950,6 +950,8 @@ class FleetMonitor:
                        ram_offload_mb=cfg.get("ram_offload_mb"), backend=cfg.get("backend"),
                        reserved_heavy=cfg.get("reserved_heavy", "raider" in h["name"].lower() and cfg.get("backend") != LLAMA_SERVER),
                        **metrics)
+            if callable(getattr(self, "performance_flags", None)):
+                row.update(self.performance_flags(h["name"], url))
             # Successful model observations are also real health samples.
             row["health"] = "KNOWN" if metrics.get("samples") else status
             if not self._upstream_ok(url, time.time()) or not self._serve_probe_ok(url, time.time()):
@@ -963,12 +965,12 @@ class FleetMonitor:
                 # stale_grace / honest legacy controller list) and free VRAM per PC.
                 from fleet_admission import REQUEST_CTX, controller_members, knobs as _fa_knobs
                 size = self.model_sizes.get(model) or self.model_sizes.get(f"{model}:latest")
-                slots, eligible, _skipped = controller_members(members, model, size, _fa_knobs(),
+                slots, eligible, _skipped = controller_members(members, model, size, _fa_knobs(getattr(self, "placement", None)),
                                                                aggregate=h.get("models"), ctx=REQUEST_CTX.get())
                 row.update(controller=True, cafe=True, slots=slots, has_model=bool(eligible))
                 # Bottom band while any PC can take it (FLEET_SITE_RANK, fleet_admission.site_rank).
                 from fleet_admission import site_rank
-                row["power_rank"] = site_rank(eligible, _fa_knobs())
+                row["power_rank"] = site_rank(eligible, _fa_knobs(getattr(self, "placement", None)))
                 # Unavailable members must not make the whole controller hot.
                 row["temp"] = max((g["temp"] for g in eligible if g.get("temp") is not None), default=None)
             else:

@@ -35,6 +35,11 @@ Policy (unchanged from the scheduler, applied to the fallbacks):
     longer than the cold-load estimate (size GB x FLEET_COLD_LOAD_S_PER_GB) or
     than what is left of the caller's wait window. A warm host never outranks a
     free host of a weaker band.
+  * permanent vs transient: a host that cannot take the request is PERMANENT (routing disabled, offline, model not on
+    its verified inventory, too small, backend cannot serve the path, a controller none of whose PCs can ever hold the
+    model) or TRANSIENT (yielded, leased, hot, circuit / cool-down / recent failures, busy with another model, a
+    controller whose PCs carry the model but are only yielded / busy / offline). Plan.transient lists the hosts blocked
+    only transiently; Plan.permanent_only is "nothing could ever run it". The front holds a request for transient hosts.
   * trials: when every eligible host is full (or none is eligible), every
     soft-excluded host (circuit, recent model failure, upstream cool-down) with
     a free slot is offered, weakest band first, before queueing or shedding.
@@ -44,6 +49,7 @@ from __future__ import annotations
 import contextvars
 import os
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -56,6 +62,9 @@ from gpu_monitor import usable_models
 
 
 SOFT_EXCLUSIONS = ("circuit", "failing this model recently", "cooling down after an upstream error")
+# The exclusion reason the front records for a host that already failed THIS request (ollama_front._fleet_chooser):
+# never a trial and never transient. One text, shared by the front and plan().
+ALREADY_FAILED = "already failed this request"
 
 # A site controller (fleet_site.py) answers 503 "no PC available for this request" when none of
 # its PCs can take THIS model right now: a per-model capacity answer, never a sick host. Its
@@ -75,6 +84,33 @@ def is_site_yield(status, text) -> bool:
     return status in (429, 503) and bool(SITE_YIELD.search(text or "")) and not is_site_refusal(status, text)
 
 
+class Blocker(str):
+    """A per-PC skip reason that also says whether it can lift by itself (`transient`): a PC that is
+    yielded, busy, leased, hot or offline but DOES carry the model comes back; one without the model,
+    too small for it or not approved does not. Compares and prints as the plain reason text."""
+    transient: bool = False
+
+    def __new__(cls, text, transient: bool = False):
+        o = super().__new__(cls, text)
+        o.transient = bool(transient)
+        return o
+
+
+_FREE_OF = re.compile(r"([\d.]+) GB free of ([\d.]+) GB, needs ([\d.]+) GB")
+_PLACEMENT_FREE = re.compile(r"needs ([\d.]+) MB, only ([\d.]+) MB measured free")
+
+
+def fit_reason_transient(why: str) -> bool:
+    """True when a VRAM-fit reason can lift later: a hot card, or a card that is big enough but not free
+    right now. A card (or PC) too small for the model, or with no GPU reported, never fits."""
+    if why.startswith("hot"):
+        return True
+    m = _FREE_OF.search(why)
+    if m:
+        return float(m.group(2)) + 0.5 >= float(m.group(3))
+    return bool(_PLACEMENT_FREE.search(why) or why.startswith("blocked: measured VRAM"))
+
+
 def _num(name: str, default: float) -> float:
     try:
         return float(os.environ.get(name, default))
@@ -82,11 +118,12 @@ def _num(name: str, default: float) -> float:
         return float(default)
 
 
-def knobs() -> dict:
+def knobs(placement=None) -> dict:
+    from fleet_placement import hot_temp_c
     return {
         "enabled": os.environ.get("FLEET_WIDE_ADMISSION", "1") != "0",
         "cold_s_per_gb": _num("FLEET_COLD_LOAD_S_PER_GB", 2.0),
-        "hot_c": _num("FLEET_HOT_TEMP_C", 83.0),
+        "hot_c": hot_temp_c(placement),
         "self_reserve": max(0, int(_num("FLEET_SELF_HERMES_RESERVE", 1))),
         "default_hold_s": _num("FLEET_DEFAULT_HOLD_S", 30.0),
         "pc_slots": max(1, int(_num("FLEET_MEDIANET_PC_SLOTS", 1))),
@@ -340,6 +377,7 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             continue
         name = m.get("name") or m.get("node_id") or "?"
         rows, source, why = member_inventory(m, aggregate, k.get("accept_legacy", True))
+        has_m = why is None and (not want or want in _names(rows))   # carries the model on its own inventory
         if m.get("online") is not True:
             why = "offline" if m.get("online") is False else "heartbeat not reported online"
         elif m.get("status") not in (None, "approved"):
@@ -351,10 +389,14 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
             why = "yield state not reported"
         elif m.get("leased"):
             why = "leased"
+        elif (m.get("slow") or m.get("failing") or
+              (isinstance(m.get("open_until"), (int, float)) and m["open_until"] > time.time())):
+            why = "unhealthy"
         elif m.get("ollama_ok") is False:
             why = "Ollama not ready"
         elif why is None and want and want not in _names(rows):
             why = "model not on this PC"
+        soft = why is not None and has_m and not str(why).startswith("not approved")   # offline / yielded / leased / not ready
         if why is None and size_gb and size_gb * 1e9 > vf.pc_ceiling():   # cafe PC ceiling (the card fit is _fits below)
             why = f"{size_gb:.1f} GB model over the {vf.pc_ceiling() / 1e9:g} GB cafe PC limit"
         card, win = None, None
@@ -380,8 +422,10 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
                     why = f"{why2} (counting {reclaim / 1024:.1f} GB held by idle models; {_reclaim_note(detail)})"
             elif why and detail and (detail["ps_mb"] or detail["runner_mb"] or detail["estimate"] or m.get("loaded")):
                 why = f"{why} ({_reclaim_note(detail)})"
+        if why is None and isinstance(m.get("inflight"), (int, float)) and m["inflight"] >= 1:
+            why = f"busy (inflight {m['inflight']})"
         if why:
-            skipped[name] = why
+            skipped[name] = Blocker(why, soft or (has_m and fit_reason_transient(why)))
             continue
         fitted.append((m, name, card, source, win, evict))
     # The floor every candidate can hold: a PC is skipped only when _ctx_fits already found no
@@ -417,6 +461,12 @@ class Plan:
     candidates: list = field(default_factory=list)  # every capable url in policy order, busy or not
     cold_load_s: float = 0.0
     best_warm_wait_s: Optional[float] = None
+    transient: list = field(default_factory=list)   # urls blocked ONLY by a temporary reason (weakest band first, reserved last)
+
+    @property
+    def permanent_only(self) -> bool:
+        """True when nothing can take the request and nothing is merely waiting: no host could ever run it."""
+        return not self.candidates and not self.transient
 
     def why(self) -> str:
         """One line per host (Medianet PCs listed under their controller) and why it could not take the request."""
@@ -550,11 +600,26 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         trial = False
         if why is None and circuit_block:
             why, trial = circuit_block, True
+        # PERMANENT blockers never lift by themselves, whatever reason is reported first (a yielded host
+        # that lacks the model is still permanent); everything else that blocks a host is TRANSIENT.
+        permanent = bool(
+            r.get("route") is False or r.get("online") is False
+            or str(why or "").startswith("model disabled on this host")
+            or (r.get("backend") == "llama_server" and path and not str(path).startswith("/v1/"))
+            or (url in members_of and members_of[url][0] <= 0
+                and not any(getattr(w, "transient", False) for w in members_of[url][2].values()))
+            or (url not in members_of and not has_model(r, model)
+                and not (url == primary and (r.get("is_self") or usable_models(r) is None)))
+            or (size_gb and r.get("max_model_gb") and size_gb > float(r["max_model_gb"])))
+        if str(excluded.get(url) or "").startswith("not-fitting:"):
+            permanent = permanent or not fit_reason_transient(str(excluded[url]))
+        transient = bool(why is not None and not permanent
+                         and not str(excluded.get(url) or "").startswith(ALREADY_FAILED))
         band = (bands.get(url) or (reserved, 0))[1]
         row = {"name": r.get("name") or url, "url": url, "inflight": inflight, "cap": cap, "eff_cap": eff,
                "est_wait_s": round(est, 1), "band": band,
                "warm": (url == primary or url in loaded) and url not in other_variant,
-               "reserved": reserved, "reason": why, "trial": trial, "offload": offload}
+               "reserved": reserved, "reason": why, "trial": trial, "offload": offload, "transient": transient}
         if url in members_of:
             row["pcs"] = {"eligible": [g["name"] + _LABEL.get(g["routing"], "") for g in members_of[url][1]],
                           "skipped": members_of[url][2]}
@@ -646,6 +711,8 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
             e["reason"] = (f"free {e['inflight']}/{e['eff_cap']}" + (" (warm)" if e["warm"] else " (cold)")
                            + (" - light last resort: every other capable host is full" if e["reserved"] and tier != "heavy" else ""))
     out.choices = [(e["url"], e["eff_cap"] if e["cap"] > 0 else None) for e in final]
+    out.transient = [r["url"] for r in sorted((r for r in out.report.values() if r["transient"] and r["url"] not in out.candidates),
+                                              key=lambda r: (r["reserved"], r["band"], r["name"]))]
     return out
 
 

@@ -19,6 +19,7 @@ import threading
 import time
 import unittest
 import urllib.request
+from tests.fake_local_gpu import install as fake_local_gpu
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -36,6 +37,7 @@ class Peer:
     def __init__(self, name, models=(MODEL,)):
         self.name, self.delay, self.served, self.posts = name, 0.2, [], []
         self.broken = False   # True: send half a stream, then drop the connection
+        self.resident = False
         self.active = self.max_active = 0
         self.lock = threading.Lock()
         outer = self
@@ -61,7 +63,8 @@ class Peer:
                                                  "memory_total_mb": 8192.0, "temperature_c": 45.0}],
                                        "models": rows, "num_parallel": 1})
                 if self.path.startswith("/api/ps"):
-                    return self._json({"models": []})
+                    return self._json({"models": ([{**rows[0], "size_vram": rows[0]["size"]}]
+                                                    if outer.resident and rows else [])})
                 return self._json({"models": rows})
 
             def do_POST(self):
@@ -125,6 +128,7 @@ class HubCase(unittest.TestCase):
                "FLEET_STATE_DIR": os.path.join(cls.d, "state")}
         env.pop("DEVICE_SELECT", None)
         env.update(cls.ENV)
+        fake_local_gpu(cls.d, env)
         cls.proc = subprocess.Popen([PY, os.path.join(ROOT, "ollama_front.py")],
                                     cwd=cls.d, env=env, stdout=subprocess.DEVNULL,
                                     stderr=open(os.path.join(tempfile.gettempdir(), f"fleet-e2e-{cls.__name__}.log"), "w"))
@@ -309,6 +313,7 @@ class LocalServes(HubCase):
     @classmethod
     def prepare(cls):
         cls.local = Peer("local")
+        cls.local.resident = True
 
     @classmethod
     def upstream(cls):

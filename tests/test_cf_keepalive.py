@@ -477,3 +477,36 @@ def test_relay_hops_default_to_the_same_budget(monkeypatch):
         assert mod._request_max_s() == 3600.0
     monkeypatch.setenv("FLEET_REQUEST_MAX_S", "7200")
     assert {m._request_max_s() for m in (ollama_front, fleet_site, fleet_nodeagent, fleet_tunnel)} == {7200.0}
+
+
+# ------------------------------------------------------------------ is_heartbeat_only vs heartbeat()
+_PATHS = ("/api/generate", "/api/chat", "/api/embed", "/api/embeddings", "/v1/chat/completions", "/v1/completions", "/v1/embeddings")
+# every Kind the proxy can produce (kind_of over each endpoint, streaming or not)
+ALL_KINDS = sorted({K.kind_of("POST", path, json.dumps({"model": M, "stream": stream}).encode())
+                    for path in _PATHS for stream in (True, False)}, key=lambda k: (k.api, k.fmt, k.chat))
+
+REAL_CHUNKS = {
+    ("ollama", "json"): [b'{"model":"m","message":{"role":"assistant","content":"hi"},"done":true}',
+                         b'{"model":"m","response":"hi","done":true}', b'{"embeddings":[[0.1,0.2]]}'],
+    ("openai", "json"): [b'{"choices":[{"message":{"role":"assistant","content":"hi"}}]}', b'{"data":[{"embedding":[0.1]}]}'],
+    ("ollama", "ndjson"): [b'{"model":"m","created_at":"t","message":{"role":"assistant","content":"hi"},"done":false}\n',
+                           b'{"model":"m","created_at":"t","response":"hi","done":false}\n',
+                           b'{"model":"m","created_at":"t","response":"","done":true,"eval_count":3}\n'],
+    ("openai", "sse"): [b'data: {"choices":[{"delta":{"content":"x"}}]}\n\n',
+                        b'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":2}}\n\n', b"data: [DONE]\n\n"],
+}
+
+
+@pytest.mark.parametrize("kind", ALL_KINDS, ids=lambda k: f"{k.api}-{k.fmt}-{'chat' if k.chat else 'gen'}")
+def test_is_heartbeat_only_matches_heartbeat_output_for_every_kind(kind):
+    beat = K.heartbeat(kind)
+    assert K.is_heartbeat_only(beat) is True
+    assert K.is_heartbeat_only(beat * 3) is True
+    for real in REAL_CHUNKS[(kind.api, kind.fmt)]:
+        assert K.is_heartbeat_only(real) is False, real
+        assert K.is_heartbeat_only(beat + real) is False, real       # a beat followed by real content is content
+
+
+def test_all_supported_kinds_are_covered():
+    seen = {(k.api, k.fmt) for k in ALL_KINDS}
+    assert seen == set(REAL_CHUNKS) and all(K.heartbeat(k) for k in ALL_KINDS)

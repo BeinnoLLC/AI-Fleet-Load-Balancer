@@ -515,12 +515,12 @@ class Part2(_Tmp):
         with self.assertRaises(ValueError):
             hm.set_machine("raider", warm=["qwen*"])
         out = subprocess.run(["bash", os.path.join(ROOT, "fleet", "warm-models.sh"), "fallback:1b"], capture_output=True, text=True, timeout=60,
-                             env=dict(os.environ, WARM_MACHINE="raider", WARM_FRONT="http://127.0.0.1:9", WARM_TIMEOUT="2")).stdout
+                             env=dict(os.environ, WARM_MACHINE="raider", WARM_FRONT="http://127.0.0.1:9", WARM_TIMEOUT="2", FLEET_LOCAL_FRONTS="9")).stdout
         self.assertIn("warm list for raider from host-models.json: gemma3:12b llama3.2:3b", out)
         self.assertIn("warm gemma3:12b", out)
         self.assertNotIn("fallback:1b", out)
         out = subprocess.run(["bash", os.path.join(ROOT, "fleet", "warm-models.sh"), "fallback:1b"], capture_output=True, text=True, timeout=60,
-                             env=dict(os.environ, WARM_MACHINE="sonic", WARM_FRONT="http://127.0.0.1:9", WARM_TIMEOUT="2")).stdout
+                             env=dict(os.environ, WARM_MACHINE="sonic", WARM_FRONT="http://127.0.0.1:9", WARM_TIMEOUT="2", FLEET_LOCAL_FRONTS="9")).stdout
         self.assertIn("warm fallback:1b", out)
 
     def test_no_silent_ollama_upgrades(self):
