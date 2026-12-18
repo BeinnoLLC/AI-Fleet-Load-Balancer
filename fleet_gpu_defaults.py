@@ -124,7 +124,7 @@ def recommend(host, gpu_card, installed_models):
     return {"models": [name], "reason": f"Measured VRAM {total:g} MB; model size {size / 1e9:.2f} GB ({band}).", "band": band}
 
 
-def register(app, db_path, refuse, audit, overview, body, bad_json):
+def register(app, db_path, refuse, audit, overview, body, bad_json, read_refuse=None):
     init(db_path)
 
     async def cards():
@@ -151,7 +151,7 @@ def register(app, db_path, refuse, audit, overview, body, bad_json):
 
     @app.get("/gpu/settings/gpu-defaults")
     async def defaults_get(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         result = await cards()

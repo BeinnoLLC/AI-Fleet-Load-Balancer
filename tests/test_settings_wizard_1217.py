@@ -227,6 +227,24 @@ def test_nas_targets_come_from_hosts_gpus_and_controller_inventory(tmp_path, mon
     assert next(row for row in rows if row["id"] == "medianet4")["via_controller"] is True
 
 
+def test_get_endpoints_use_the_read_guard(tmp_path):
+    from fastapi.responses import JSONResponse
+
+    def write_refuse(request):
+        return JSONResponse({"ok": False, "error": "write guard was used"}, status_code=403)
+
+    app = FastAPI()
+    sw.register(app, {"gpu": None}, None, tmp_path / "state.db", write_refuse,
+                read_refuse=lambda request: None)
+    client = TestClient(app)
+    for path in ("/gpu/settings/models/overview", "/gpu/settings/pins",
+                 "/gpu/settings/nas/jobs", "/gpu/settings/jobs/live",
+                 "/gpu/settings/gpu-models", "/gpu/settings/nas/autoupdate",
+                 "/gpu/settings/gpu-defaults", "/gpu/settings/creds"):
+        response = client.get(path)
+        assert response.status_code == 200, (path, response.text)
+
+
 def test_guarded_read_endpoints_refuse_non_lan_requests(tmp_path):
     from fastapi.responses import JSONResponse
 
