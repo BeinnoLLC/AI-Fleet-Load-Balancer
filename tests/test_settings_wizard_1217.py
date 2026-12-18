@@ -5,6 +5,7 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from pathlib import Path
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -577,3 +578,46 @@ def test_build_models_overview_includes_source_metadata_and_counts():
     assert by_name["qwen3:8b"]["fit"] is True
     assert by_name["qwen3:8b"]["fit_reason"] == "fits fully in measured VRAM"
     assert out["strata_front"] == {"ok": True}
+
+
+def test_hub_manifest_paths_become_model_refs():
+    root = "/mnt/user/AIModels/ollama/manifests"
+    assert sw.hub_ref_from_manifest_path(root, root + "/registry.ollama.ai/library/qwen3/14b") == "qwen3:14b"
+    assert sw.hub_ref_from_manifest_path(root, root + "/hf.co/unsloth/Qwen3-8B-GGUF/UD-Q4_K_XL") == "hf.co/unsloth/Qwen3-8B-GGUF:UD-Q4_K_XL"
+    assert sw.hub_ref_from_manifest_path(root, "/other/qwen3/14b") is None
+    assert sw.hub_ref_from_manifest_path(root, root + "/bad") is None
+
+
+def test_host_model_roots_persist_and_override_environment(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "settings_path", lambda: str(tmp_path / "settings.json"))
+    monkeypatch.setenv("FLEET_MODEL_STORES", "raider=/old/raider;sonic=/old/sonic")
+    out = sw.save_settings({"host_model_roots": {"raider": "/mnt/models", "sonic": "/media/models/"}})
+    assert out["host_model_roots"] == {"raider": "/mnt/models", "sonic": "/media/models"}
+    assert sw.configured_model_stores() == {"raider": "/mnt/models", "sonic": "/media/models"}
+    with pytest.raises(ValueError, match="invalid model-store path"):
+        sw.save_settings({"host_model_roots": {"raider": "relative"}})
+    with pytest.raises(ValueError, match="invalid host"):
+        sw.save_settings({"host_model_roots": {"bad host": "/mnt/models"}})
+    with pytest.raises(ValueError, match="invalid model-store path"):
+        sw.save_settings({"host_model_roots": {"raider": "/dev/sda"}})
+
+
+def test_nas_catalog_route_reports_manifest_inventory(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "configured_hub_spec", lambda: "root@nas:/models")
+    monkeypatch.setattr(sw, "list_hub_models", lambda spec: ["qwen3:14b", "hf.co/unsloth/Test:Q4"])
+    app = FastAPI()
+    sw.register(app, {"gpu": None}, None, tmp_path / "state.db", lambda request: None)
+    body = TestClient(app).get("/gpu/settings/nas/catalog").json()
+    assert body == {"configured": True, "hub": "root@nas:/models",
+                    "models": ["qwen3:14b", "hf.co/unsloth/Test:Q4"], "error": None}
+
+
+def test_single_page_settings_exposes_host_access_storage_and_nas_models():
+    src = open(Path(__file__).resolve().parent.parent / "dashboard_page.py", encoding="utf-8").read()
+    for marker in ("sw-host-card", "swq-cred-user", "sw-cred-test", "sw-cred-save",
+                   "swq-host-root", "sw-save-roots", "host_model_roots",
+                   "/gpu/settings/nas/catalog", "Shared NAS models",
+                   "Auto-set all recommended", "Show all fleet models"):
+        assert marker in src, marker
+    nas = src[src.index("function swNasSimple()"):src.index("function renderSettings()")]
+    assert "const w=((SW.wizard||{}).settings)||{}" in nas

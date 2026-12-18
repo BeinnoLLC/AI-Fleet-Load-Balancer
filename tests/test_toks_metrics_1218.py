@@ -513,6 +513,18 @@ def _dashboard_script():
     return dashboard_page.DASHBOARD_HTML.split("<script>")[-1].split("</script>")[0]
 
 
+def test_average_speed_is_the_second_overview_kpi_and_updates_with_toks_data():
+    script = _dashboard_script()
+    render = _js_function(script, "renderKPIs", "gpuBlock")
+    app = render.index("kpi('Requests · '")
+    average = render.index("kpi('Average speed'")
+    success = render.index("kpi('Success rate'")
+    assert app < average < success
+    assert 'id="toks-kpi-value"' in render and 'id="toks-kpi-sub"' in render
+    updater = _js_function(script, "toksKPI", "toksNote")
+    assert "$('#toks-kpi-value')" in updater and "$('#toks-kpi-sub')" in updater
+
+
 def _js_function(script, name, next_name):
     start = script.index("function " + name + "(")
     return script[start:script.index("function " + next_name + "(", start)]

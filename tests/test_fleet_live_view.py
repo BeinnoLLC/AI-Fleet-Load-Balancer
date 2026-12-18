@@ -337,6 +337,8 @@ const row=flTickerHTML({id:1,ts:1,outcome:'shed',model:'glm',host:null,client:nu
 assert(row.includes('fl-oc shed')&&row.includes('Shed')&&row.includes('all &lt;busy&gt;'));
 assert(flTickerHTML({id:2,ts:1,outcome:'not_reported'}).includes('Outcome not reported'));
 assert(flKpis(null,[]).includes('not collected'));
+const speedHtml=flKpis({hosts:[{inflight:[{request_id:'a',tokens_per_s:20},{request_id:'b',tokens_per_s:40}]}],pcs:[{name:'p',inflight:[{request_id:'a',tokens_per_s:20}]}],sites:[],queue:{depth:0,entries:[]},decisions:[]},[]);
+assert(speedHtml.includes('Current avg speed')&&speedHtml.includes('30.0')&&speedHtml.includes('2 active requests'),speedHtml);
 const cards=flCards({hosts:[{name:'Gone'}]},{hosts:[{name:'A'},{name:'PC',tunnel:true}]});
 assert.deepEqual(cards.map(c=>c.key),['A','Gone']);
 console.log('render ok');

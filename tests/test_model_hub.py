@@ -171,3 +171,19 @@ def test_fleet_sync_uses_the_hub_first_and_keeps_the_internet_fallback():
     assert subprocess.run(["bash", "-n", str(ROOT / "fleet" / "model-hub.sh")]).returncode == 0
     env = (ROOT / "fleet" / "fleet.env").read_text()
     assert 'FLEET_MODEL_HUB="${FLEET_MODEL_HUB:-}"' in env and "192.168.1.12=/media/hazemhagrass/Master/llm-models" in env     # Vulcan: one store for g0 and g1
+
+
+def test_ssh_opts_tries_fleet_then_default_identity(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    sshdir = home / ".ssh"
+    sshdir.mkdir(parents=True)
+    (sshdir / "id_fleet").write_text("fleet")
+    (sshdir / "id_rsa").write_text("default")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("FLEET_SSH_KEY", raising=False)
+    opts = H.ssh_opts(fallback=True)
+    pairs = [(opts[i], opts[i + 1]) for i in range(len(opts) - 1) if opts[i] == "-i"]
+    assert [path for _, path in pairs] == [str(sshdir / "id_fleet"), str(sshdir / "id_rsa")]
+    assert "IdentitiesOnly=yes" in opts
+    strict = H.ssh_opts()
+    assert strict[strict.index("-i") + 1] == str(sshdir / "id_fleet")
