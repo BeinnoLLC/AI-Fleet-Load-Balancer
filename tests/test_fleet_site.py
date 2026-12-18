@@ -142,8 +142,9 @@ class SiteSim(unittest.TestCase):
         site.gizmo_failed("credentials not set", configured=False)
         self.assertIn("fail closed", site.eligibility("pc-test")[1])
         gz()
+        # wait until both the site and the PC agent have processed the eligible state
+        self.wait(lambda: site.pick("qwen2.5:3b") and not a.gizmo_yield)
         # routed inference through router -> agent proxy -> fake ollama (token enforced, ctx clamped)
-        self.wait(lambda: site.pick("qwen2.5:3b"))
         st, hdrs, it = site.handle("POST", "/api/chat", {"content-type": "application/json"}, json.dumps({"model": "qwen2.5:3b", "options": {"num_ctx": 131072}}).encode())
         body = b"".join(it).decode()
         self.assertEqual(st, 200); self.assertIn("t2", body)
