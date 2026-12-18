@@ -541,10 +541,25 @@ def kv_map(raw: str, sep=None):
     return out
 
 
-def ssh_opts():
-    key = os.environ.get("FLEET_SSH_KEY") or os.path.expanduser("~/.ssh/id_fleet")
-    o = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new", "-o", "ConnectTimeout=10"]
-    return (["-i", key] if os.path.exists(key) else []) + o
+def ssh_opts(fallback=False):
+    configured = os.environ.get("FLEET_SSH_KEY")
+    if configured:
+        keys = [configured]
+    elif fallback:
+        keys = [x.strip() for x in os.environ.get(
+            "FLEET_SSH_KEY_FALLBACK", "~/.ssh/id_fleet,~/.ssh/id_rsa,~/.ssh/id_ed25519"
+        ).split(",") if x.strip()]
+        keys = [os.path.expanduser(x) for x in keys]
+    else:
+        keys = [os.path.expanduser("~/.ssh/id_fleet")]
+    o = ["-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new",
+         "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=10"]
+    ident = [arg for key in keys if key and os.path.exists(key) for arg in ("-i", key)]
+    return ident + o
+
+
+def hub_ssh_opts():
+    return ssh_opts(fallback=True)
 
 
 def host_node(host: str) -> Node:
@@ -560,7 +575,7 @@ def hub_node() -> Node:
     spec = os.environ.get("FLEET_MODEL_HUB")
     if not spec:
         raise SystemExit("FLEET_MODEL_HUB is not set (user@nas:/path/to/share)")
-    return Node(spec, ssh_opts())
+    return Node(spec, hub_ssh_opts())
 
 
 def default_models():

@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 from fastapi import Request
+from starlette.concurrency import run_in_threadpool
 
 import host_models
 import fleet_pins
@@ -29,6 +30,45 @@ DENIED_ROOTS = ("/proc", "/sys", "/dev")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
 HOST_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?|(?:[0-9]{1,3}\.){3}[0-9]{1,3})$")
 NAS_AUTOUPDATE_INTERVALS = {"6h": 21600, "12h": 43200, "24h": 86400, "7d": 604800}
+MODEL_STORE_PATH_RE = re.compile(r"^/[A-Za-z0-9._ /:@+,-]+$")
+_HUB_MODEL_CACHE = {}
+_HUB_MODEL_CACHE_TTL = 30.0
+
+
+def hub_ref_from_manifest_path(root: str, path: str) -> str | None:
+    """Translate a model-hub manifest filename into an Ollama model reference."""
+    root = str(root or "").rstrip("/") + "/"
+    value = str(path or "")
+    if not value.startswith(root):
+        return None
+    rel = value[len(root):].strip("/")
+    parts = rel.split("/")
+    if len(parts) < 4 or any(not x for x in parts):
+        return None
+    registry, repo, tag = parts[0], parts[1:-1], parts[-1]
+    if registry == "registry.ollama.ai":
+        if repo and repo[0] == "library":
+            repo = repo[1:]
+        if not repo:
+            return None
+        return "/".join(repo) + ":" + tag
+    return registry + "/" + "/".join(repo) + ":" + tag
+
+
+def list_hub_models(spec: str) -> list[str]:
+    """Read model refs from the NAS hub manifest tree without downloading blobs."""
+    cached = _HUB_MODEL_CACHE.get(spec)
+    if cached and time.time() - cached[0] < _HUB_MODEL_CACHE_TTL:
+        return list(cached[1])
+    from fleet import model_hub
+    hub = model_hub.Node(spec, getattr(model_hub, "hub_ssh_opts", model_hub.ssh_opts)())
+    root = hub.p("manifests").rstrip("/")
+    proc = hub.run(["find", root, "-type", "f"], timeout=15)
+    if proc.returncode:
+        raise ValueError(fleet_nas_jobs.scrub_text((proc.stderr or "cannot read NAS manifest tree").strip()[-300:]))
+    refs = sorted({ref for line in proc.stdout.splitlines() if (ref := hub_ref_from_manifest_path(root, line))}, key=str.casefold)
+    _HUB_MODEL_CACHE[spec] = (time.time(), tuple(refs))
+    return refs
 
 
 def classify_model_source(name: str, strata_tag: str | None = None) -> dict:
@@ -189,6 +229,20 @@ def save_settings(changes):
         if not isinstance(changes["mount_disks"], list) or not all(isinstance(x, str) for x in changes["mount_disks"]):
             raise ValueError("mount_disks must be a list of device paths")
         doc["mount_disks"] = sorted(set(changes["mount_disks"]))
+    if "host_model_roots" in changes:
+        roots = changes["host_model_roots"]
+        if not isinstance(roots, dict) or len(roots) > 256:
+            raise ValueError("host_model_roots must be a machine-to-path object")
+        clean = {}
+        for host, path in roots.items():
+            if not isinstance(host, str) or not fleet_nas_jobs.TARGET_RE.fullmatch(host):
+                raise ValueError(f"invalid host in host_model_roots: {host!r}")
+            if (not isinstance(path, str) or len(path) > 512 or ".." in path
+                    or not MODEL_STORE_PATH_RE.fullmatch(path)
+                    or any(path == denied or path.startswith(denied + "/") for denied in DENIED_ROOTS)):
+                raise ValueError(f"invalid model-store path for {host}: {path!r}")
+            clean[host] = path.rstrip("/") or "/"
+        doc["host_model_roots"] = clean
     if "breaker_cooldown" in changes and (isinstance(changes["breaker_cooldown"], bool)
             or not isinstance(changes["breaker_cooldown"], (int, float))
             or not 1 <= changes["breaker_cooldown"] <= 86400):
@@ -268,6 +322,16 @@ def configured_hub_spec():
     if not match or ".." in match.group("host"):
         raise ValueError("invalid NAS hub target")
     return spec
+
+
+def configured_model_stores() -> dict:
+    """Environment mappings with explicit dashboard paths layered on top."""
+    from fleet import model_hub
+    stores = model_hub.kv_map(os.environ.get("FLEET_MODEL_STORES", ""), ";")
+    for host, path in (_read_json(settings_path(), {}).get("host_model_roots") or {}).items():
+        if isinstance(host, str) and isinstance(path, str) and path.startswith("/"):
+            stores[host] = path
+    return stores
 
 
 def _scrub(text, password):
@@ -521,7 +585,7 @@ def copy_models_from_hub(model_hub, hub_spec, store_target, refs, known_targets,
     """Plan, digest-gate and space-gate a hub copy before applying anything."""
     refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in refs]
     fleet_nas_jobs.validate_target(store_target, known_targets)
-    src = model_hub.Node(hub_spec, model_hub.ssh_opts())
+    src = model_hub.Node(hub_spec, getattr(model_hub, "hub_ssh_opts", model_hub.ssh_opts)())
     dst = model_hub.host_node(store_target)
     plan = model_hub.plan_models(src, dst, refs)
     for item in plan:
@@ -786,6 +850,21 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
                 targets[pc] = {"kind": "medianet_pc", "via_controller": True, "pc": pc}
         return targets
 
+    @app.get("/gpu/settings/nas/catalog")
+    async def nas_catalog(request: Request):
+        denied = (read_refuse or refuse)(request)
+        if denied is not None:
+            return denied
+        try:
+            spec = configured_hub_spec()
+        except ValueError as e:
+            return {"configured": False, "hub": "", "models": [], "error": str(e)}
+        try:
+            models = await run_in_threadpool(list_hub_models, spec)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            return {"configured": True, "hub": spec, "models": [], "error": str(e)}
+        return {"configured": True, "hub": spec, "models": models, "error": None}
+
     @app.get("/gpu/settings/nas/targets")
     async def nas_targets(request: Request):
         denied = refuse(request)
@@ -828,7 +907,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             if proc.returncode:
                 raise RuntimeError("model_hub update failed: " + (proc.stderr.strip()[-300:] or f"exit {proc.returncode}"))
             from fleet import model_hub
-            hub = model_hub.Node(hub_spec, model_hub.ssh_opts())
+            hub = model_hub.Node(hub_spec, getattr(model_hub, "hub_ssh_opts", model_hub.ssh_opts)())
             outcomes = [{"ref": ref, "state": "available" if hub.read_text(model_hub.manifest_rel(ref)) else "missing"}
                         for ref in refs]
             missing = [row["ref"] for row in outcomes if row["state"] != "available"]
@@ -854,7 +933,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             log("Medianet controller queue complete")
             return {"queued_via": "medianet-vm"}
         from fleet import model_hub
-        stores = model_hub.kv_map(os.environ.get("FLEET_MODEL_STORES", ""), ";")
+        stores = configured_model_stores()
         store_target = meta.get("store_target") or target
         if store_target not in stores:
             raise RuntimeError("target has no FLEET_MODEL_STORES mapping")
