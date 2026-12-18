@@ -2730,6 +2730,40 @@ def _build_app() -> FastAPI:
                 "hosts_total": view.get("hosts_total"), "routing_policy": view.get("routing_policy"),
                 "hosts": hosts, "queue": queue, "stats": stats, "page_build": PAGE_BUILD}
 
+    @app.get("/gpu/metrics/toks")
+    async def gpu_metrics_toks(hours: str = "24"):
+        """Average measured tok/s across devices running now, plus a gap-aware history."""
+        import fleet_toks_metrics
+        try:
+            hours = int(hours)
+        except (TypeError, ValueError):
+            hours = None
+        if hours not in fleet_toks_metrics.HOURS_ALLOWED:
+            return JSONResponse({"error": "hours must be one of 1, 6, 24, 168"}, status_code=400)
+        try:
+            gpu = state.get("gpu")
+            hosts, seen_hosts = [], set()
+            for source in ((gpu.hosts.load() if gpu else []), (gpu.snapshot() if gpu else [])):
+                for h in source or []:
+                    url = (h.get("url") or "").rstrip("/")
+                    name = h.get("name")
+                    key = (url, name)
+                    if not url or not name or key in seen_hosts:
+                        continue
+                    seen_hosts.add(key)
+                    hosts.append({"name": name, "url": url, "device_id": h.get("device_id"),
+                                  "kind": h.get("kind") or h.get("role")})
+            try:
+                inventory = await device_inventory()
+                devices_now = inventory.get("devices") or []
+            except Exception:
+                devices_now = []
+            data = await asyncio.to_thread(fleet_toks_metrics.load, events.db_path, hosts,
+                                           devices_now, hours)
+            return JSONResponse(data)
+        except Exception as exc:
+            return JSONResponse({"error": type(exc).__name__}, status_code=500)
+
     @app.get("/gpu/nodes")
     async def gpu_nodes():
         """Every server connected to the fleet: home GPU hosts (router view), site controllers from the

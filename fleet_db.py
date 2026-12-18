@@ -337,6 +337,8 @@ def translate_sql(sql: str) -> str:
                                         "WHERE table_schema=current_schema() AND table_type='BASE TABLE')")
     body = re.sub(r"(?<![\w.])\+(?=kind\b)", "", body, flags=re.I)
     body = _rewrite_functions(body)
+    body = re.sub(r"CAST\(\s*\(([^()]+?)\)\s*/\s*(\d+)\s+AS\s+INTEGER\s*\)",
+                  r"FLOOR((\1)::double precision / \2)::BIGINT", body, flags=re.I)
     body = re.sub(r"CAST\(\s*([^()]+?)\s*/\s*(\d+)\s+AS\s+INTEGER\s*\)",
                   r"FLOOR((\1)::double precision / \2)::BIGINT", body, flags=re.I)
     body = re.sub(r"\bLIKE\b", "ILIKE", body, flags=re.I)

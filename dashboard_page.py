@@ -962,6 +962,29 @@ header{background:var(--background);backdrop-filter:none}.logo,.brand .sub,#flee
   <div class="toolbar range-toolbar"><label>Traffic range <select id="o-range" class="in"><option value="1">Last hour</option><option value="6">Last 6 hours</option><option value="24" selected>Last 24 hours</option></select></label><span class="muted">Recorded fleet activity · 30-minute buckets</span></div>
   <div class="kpis" id="kpis"></div>
 
+  <div class="card toks-card" id="toks-card">
+    <div class="toks-head">
+      <div><h2>Fleet tok/s</h2><p class="muted">Measured generation speed · devices online now</p></div>
+      <div class="toks-pills" id="toks-pills" role="group" aria-label="Fleet tok/s time range">
+        <button type="button" class="toks-pill" data-toks-hours="1">1h</button>
+        <button type="button" class="toks-pill" data-toks-hours="6">6h</button>
+        <button type="button" class="toks-pill active" data-toks-hours="24">24h</button>
+        <button type="button" class="toks-pill" data-toks-hours="168">7d</button>
+      </div>
+    </div>
+    <div class="toks-kpis">
+      <div class="toks-kpi"><div class="toks-kpi-label">Running devices avg tok/s</div><div class="toks-kpi-value" id="toks-running">not collected</div><div class="toks-kpi-sub" id="toks-running-sub">0 of 0 running devices with samples</div></div>
+      <div class="toks-kpi"><div class="toks-kpi-label">Overall avg tok/s</div><div class="toks-kpi-value" id="toks-overall">not collected</div><div class="toks-kpi-sub" id="toks-overall-sub">0 samples</div></div>
+    </div>
+    <div class="toks-chart-wrap">
+      <div class="toks-chart" id="toks-chart" role="img" aria-label="Fleet tok/s over time"></div>
+      <div class="toks-tip hide" id="toks-tip" role="status"></div>
+    </div>
+    <div class="toks-legend"><span><i class="toks-swatch toks-running-line"></i>Running devices avg tok/s</span><span><i class="toks-swatch toks-overall-line"></i>Overall avg tok/s</span></div>
+    <div class="toks-devices" id="toks-devices"></div>
+    <div class="muted toks-note" id="toks-note"></div>
+  </div>
+
 
   <div class="card workers-summary"><h2>Workers · VRAM summary</h2><div id="fleetvram2" class="fv"></div></div>
   <div class="section-title">Traffic</div>
@@ -1508,6 +1531,115 @@ function renderOverviewGpu(){
 }
 $('#o-range').onchange=()=>{if(OV){renderKPIs(OV);renderTraffic(OV)}};
 $('#o-gpu').onchange=renderOverviewGpu;$('#o-gpu-range').onchange=renderOverviewGpu;
+/* ---------- Fleet tok/s: measured model_perf samples, running vs overall ---------- */
+const TOKS={hours:24,data:null,err:null,timer:null};
+const TOKS_HOURS=[1,6,24,168];
+function toksFmt(v){return v==null||!Number.isFinite(Number(v))?'not collected':Number(v).toFixed(1)}
+function toksStep(raw){if(!(raw>0))return 1;const p=Math.pow(10,Math.floor(Math.log10(raw)));const n=raw/p;return (n<=1?1:n<=2?2:n<=2.5?2.5:n<=5?5:10)*p}
+function toksNiceMax(v){if(!(v>0))return 1;const step=toksStep(v/4);return Math.ceil(v/step-1e-9)*step}
+function toksKPI(){
+  const d=TOKS.data;
+  setText($('#toks-running'),toksFmt(d&&d.running_avg_tok_s));
+  setText($('#toks-running-sub'),d?`${d.running_with_data||0} of ${d.running_total||0} running devices with samples`:'0 of 0 running devices with samples');
+  setText($('#toks-overall'),toksFmt(d&&d.overall_avg_tok_s));
+  setText($('#toks-overall-sub'),d?`${d.overall_samples||0} samples`:'0 samples');
+}
+function toksNote(){
+  const d=TOKS.data,parts=[];
+  if(d&&d.uncollected_samples>0)parts.push(`${d.uncollected_samples} samples not collected`);
+  if(d&&d.excluded_invalid>0)parts.push(`${d.excluded_invalid} invalid samples excluded`);
+  if(TOKS.err)parts.push(TOKS.err);
+  setText($('#toks-note'),parts.join(' · '));
+}
+function toksDevices(){
+  const d=TOKS.data,box=$('#toks-devices');
+  if(!d){setHTML(box,'');return}
+  const rows=d.running_devices||[];
+  if(!rows.length){setHTML(box,'<span class="toks-chip empty">No devices running now</span>');return}
+  setHTML(box,rows.map(x=>{
+    const val=x.avg_tok_s==null?'<span class="val nc">not collected</span>':`<span class="val">${esc(Number(x.avg_tok_s).toFixed(1))} tok/s</span>`;
+    const yld=x.yielded?' yielded':'';
+    return `<span class="toks-chip" title="${esc(x.id||x.name||'')}${x.yielded?' · yielded':''}"><i class="dot${yld}"></i><b>${esc(x.name||x.id||'device')}</b>${val}</span>`;
+  }).join(''));
+}
+function toksTipHTML(i){
+  const b=(TOKS.data&&TOKS.data.series||[])[i];
+  if(!b)return '';
+  const val=v=>v==null||!Number.isFinite(Number(v))?'not collected':toksFmt(v)+' tok/s';
+  return `<b>${esc(new Date(b.ts*1000).toLocaleString())}</b><br>`+
+    `Running devices avg: ${esc(val(b.running_devices_avg_tok_s))}<br>`+
+    `Overall avg: ${esc(val(b.overall_avg_tok_s))}<br>`+
+    `Samples: ${esc(b.samples)}`;
+}
+function toksChart(){
+  const box=$('#toks-chart'),d=TOKS.data;
+  if(!d||!d.series||!d.series.length){setHTML(box,'<div class="muted toks-empty">No tok/s samples in this range</div>');return}
+  const S=d.series,n=S.length,W=760,H=238,L=48,R=14,T=14,B=32,PW=W-L-R,PH=H-T-B;
+  const keys=['running_devices_avg_tok_s','overall_avg_tok_s'];
+  if(!S.some(b=>keys.some(k=>Number.isFinite(b[k])))){setHTML(box,'<div class="muted toks-empty">No tok/s samples in this range</div>');return}
+  let max=0;
+  for(const b of S)for(const k of keys){const v=b[k];if(Number.isFinite(v)&&v>max)max=v}
+  const ymax=toksNiceMax(max),step=toksStep(ymax/4);
+  const y=v=>T+PH-(Math.max(0,Math.min(Number(v)||0,ymax))/ymax)*PH;
+  const x=i=>L+(i+0.5)*(PW/n);
+  const path=key=>{let out='',pen=false,cur='';for(let i=0;i<n;i++){const v=S[i][key];if(v==null||!Number.isFinite(v)){if(cur){out+=cur+' ';cur='';pen=false}continue}cur+=(pen?'L':'M')+x(i).toFixed(1)+' '+y(v).toFixed(1)+' ';pen=true}if(cur)out+=cur;return out.trim()};
+  const markers=(key,color)=>S.map((b,i)=>{const v=b[key];if(v==null||!Number.isFinite(v))return '';return `<circle cx="${x(i).toFixed(1)}" cy="${y(v).toFixed(1)}" r="2.5" fill="${color}" pointer-events="none"/>`}).join('');
+  const long=d.hours>=168;
+  const xfmt=ts=>{const dt=new Date(ts*1000);return long?dt.toLocaleString([],{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):dt.toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})};
+  let grid='',ticks='';
+  for(let t=0;t<=ymax+1e-9;t+=step){const gy=y(t);grid+=`<line x1="${L}" y1="${gy.toFixed(1)}" x2="${W-R}" y2="${gy.toFixed(1)}" stroke="var(--line)" stroke-width="1" vector-effect="non-scaling-stroke"/>`;ticks+=`<text x="${L-8}" y="${(gy+4).toFixed(1)}" text-anchor="end">${esc(t%1?t.toFixed(1):t)}</text>`}
+  const lx=i=>Math.max(L+2,Math.min(x(i),W-R-2));
+  const xl=[];const want=Math.min(7,n);for(let j=0;j<want;j++){const i=Math.round(j*(n-1)/Math.max(1,want-1));xl.push(`<text x="${lx(i).toFixed(1)}" y="${H-10}" text-anchor="${j===0?'start':j===want-1?'end':'middle'}">${esc(xfmt(S[i].ts))}</text>`)}
+  const hits=S.map((b,i)=>`<rect data-ti="${i}" x="${(L+i*PW/n).toFixed(1)}" y="${T}" width="${(PW/n).toFixed(1)}" height="${PH}" fill="transparent" style="cursor:crosshair"/>`).join('');
+  const svg=`<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Fleet tok/s over time">${grid}${ticks}${xl}
+    <path d="${path('overall_avg_tok_s')}" fill="none" stroke="var(--purple)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+    <path d="${path('running_devices_avg_tok_s')}" fill="none" stroke="var(--cyan)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" vector-effect="non-scaling-stroke"/>
+    ${markers('overall_avg_tok_s','var(--purple)')}${markers('running_devices_avg_tok_s','var(--cyan)')}
+    ${hits}</svg>`;
+  setHTML(box,svg);
+}
+function toksRender(){toksKPI();toksNote();toksDevices();toksChart()}
+async function loadToks(){
+  const hours=TOKS.hours;
+  try{
+    const r=await fetch('/gpu/metrics/toks?hours='+hours,{cache:'no-store'});
+    let data=null;try{data=await r.json()}catch(_){}
+    if(!r.ok)throw new Error((data&&data.error)||('HTTP '+r.status));
+    if(hours!==TOKS.hours)return;
+    TOKS.data=data;TOKS.err=null;
+  }catch(e){
+    if(hours!==TOKS.hours)return;
+    TOKS.data=null;
+    TOKS.err='Fleet tok/s unavailable'+(e&&e.message?': '+e.message:'');
+  }
+  toksRender();
+}
+function toksPlaceTip(e){
+  const tip=$('#toks-tip');if(tip.classList.contains('hide'))return;
+  const wrap=tip.parentElement.getBoundingClientRect();
+  let left=e.clientX-wrap.left+14,top=e.clientY-wrap.top+14;
+  const tw=tip.offsetWidth,th=tip.offsetHeight;
+  left=Math.max(4,Math.min(left,wrap.width-tw-4));
+  top=Math.max(4,Math.min(top,wrap.height-th-4));
+  tip.style.left=left+'px';tip.style.top=top+'px';
+}
+$('#toks-chart').addEventListener('mouseover',e=>{
+  const r=e.target.closest('[data-ti]');if(!r)return;
+  const tip=$('#toks-tip');tip.innerHTML=toksTipHTML(Number(r.dataset.ti));tip.classList.remove('hide');
+  toksPlaceTip(e);
+});
+$('#toks-chart').addEventListener('mousemove',e=>{
+  toksPlaceTip(e);
+});
+$('#toks-chart').addEventListener('mouseleave',()=>$('#toks-tip').classList.add('hide'));
+$('#toks-pills').addEventListener('click',e=>{
+  const b=e.target.closest('[data-toks-hours]');if(!b)return;
+  const h=Number(b.dataset.toksHours);if(!TOKS_HOURS.includes(h))return;
+  TOKS.hours=h;
+  $('#toks-pills').querySelectorAll('[data-toks-hours]').forEach(x=>x.classList.toggle('active',Number(x.dataset.toksHours)===h));
+  TOKS.data=null;TOKS.err=null;toksRender();loadToks();
+});
+setInterval(()=>{if(!document.hidden&&tab==='overview')loadToks()},30000);
 /* ---------- GPU workers: small multiples (one panel per worker GPU) ---------- */
 const WCOL={};  // worker key -> colour, assigned once so it stays the same across every chart
 function wColor(k){if(!WCOL[k]){const p=PAL();WCOL[k]=p[Object.keys(WCOL).length%p.length]}return WCOL[k]}
@@ -3943,7 +4075,7 @@ function show(t){
   tab=t;document.querySelectorAll('.tab').forEach(b=>{const on=b.dataset.tab===t;if(b.classList.contains('active')!==on)b.classList.toggle('active',on)});
   ['overview','live','nodes','models','tests','events','achievements','settings'].forEach(x=>$('#tab-'+x).classList.toggle('hide',x!==t));
   if(t!=='settings'&&typeof swStopLivePoll==='function')swStopLivePoll();
-  if(t==='overview'&&OV){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);loadHistory();loadMiniEvents();Object.values(charts).forEach(c=>c.resize())}
+  if(t==='overview'&&OV){renderKPIs(OV);renderHosts(OV);renderQueue(OV);renderTraffic(OV);loadHistory();loadMiniEvents();loadToks();Object.values(charts).forEach(c=>c.resize())}
   if(t==='live'){routingLayout();refreshDevices().then(routingLayout);loadWorkloads();FL.primed=false;flKick()}
   if(t==='models')loadRouterStats(true).then(renderModels);
   if(t==='nodes')loadNodes();
@@ -3967,7 +4099,7 @@ $('#ev-clear').onclick=()=>{for(const id of ['evtype','evseverity','evdevice','e
 $('#ev-export').onclick=()=>{const p=eventParams();p.set('export','csv');location.href='/gpu/events/history?'+p};
 $('#ev-prev').onclick=()=>{eventsPage=Math.max(1,eventsPage-1);loadEvents()};$('#ev-next').onclick=()=>{eventsPage++;loadEvents()};$('#ev-new').onclick=()=>{eventsPage=1;$('#ev-new').classList.add('hide');loadEvents()};
 renderEvCats();applyView();
-(async()=>{await Promise.all([tick(),loadHistory()]);if(OV&&tab==='overview')renderHosts(OV);loadMiniEvents();schedule();
+(async()=>{await Promise.all([tick(),loadHistory(),loadToks()]);if(OV&&tab==='overview')renderHosts(OV);loadMiniEvents();schedule();
   routeHash()})();
 </script>
 </body></html>"""
@@ -3995,6 +4127,40 @@ DASHBOARD_UI_OVERRIDES = """
 @media(max-width:640px){.rt-queue{max-width:none;width:100%;box-sizing:border-box}}
 #lb-board{display:grid;gap:24px}.lb-section h3{font-size:14px;margin:0 0 14px;display:flex;gap:10px;align-items:baseline;flex-wrap:wrap}.lb-section h3 small,.lb-section h3 span{font-size:12px;font-weight:400;color:var(--muted-foreground)}.lb-requests{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,230px),1fr));gap:10px;max-height:360px;overflow:auto;padding:3px}.lb-workers{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,280px),1fr));gap:14px;max-height:650px;overflow:auto;padding:3px}.lb-worker{border:1px solid var(--border);border-radius:10px;background:var(--card);min-width:0;overflow-wrap:anywhere}.lb-worker header{padding:16px;border-bottom:1px solid var(--border);background:var(--surface-raised)}.lb-worker h4{font-size:14px;margin:0 0 6px}.lb-worker header p{font-size:13px;margin:0 0 8px}.lb-worker header small{font-size:11px;color:var(--muted-foreground);line-height:1.6}.lb-worker-jobs{display:grid;gap:10px;padding:12px}.lb-worker-jobs:empty{padding:0}.lb-empty{font-size:12px;color:var(--muted-foreground);padding:16px;margin:0}.lb-request{min-width:0;border:1px solid var(--border);border-left:3px solid hsl(var(--request-hue) 60% 48%);border-radius:8px;background:var(--background);overflow-wrap:anywhere}.lb-request summary{cursor:pointer;padding:12px;min-height:44px;box-sizing:border-box;list-style:none}.lb-request summary::after{content:'Details ＋';display:block;font-size:11px;color:var(--muted-foreground);margin-top:8px}.lb-request[open] summary::after{content:'Details −'}.lb-request summary strong{display:block;font-size:13px;font-weight:500;line-height:1.5}.lb-request summary span{display:block;font:11px/1.5 var(--font-mono);color:var(--muted-foreground);margin-top:8px}.lb-request summary:focus-visible{outline:2px solid var(--ring);outline-offset:-2px;border-radius:7px}.lb-detail{padding:0 12px 12px}.lb-detail dl{display:grid;grid-template-columns:85px minmax(0,1fr);gap:8px;font-size:12px;margin:0}.lb-detail dt{color:var(--muted-foreground)}.lb-detail dd{margin:0}.lb-request[data-state=error]{border-left-color:var(--destructive)}.lb-request[data-state=finished]{border-left-color:var(--success)}.lb-request[data-state=started]{border-left-color:var(--primary)}#lb-board[data-motion=on] .lb-request[data-state=started] summary::after{content:'Running · details ＋';animation:lb-working 1.6s ease-in-out infinite alternate}#lb-board[data-motion=on] .lb-request[data-state=started][open] summary::after{content:'Running · details −'}@keyframes lb-working{to{opacity:.45}}#lb-board[data-stale=true]{border-top:2px solid var(--warning);padding-top:14px}@media(prefers-reduced-motion:reduce){#lb-board *{animation:none!important;transition:none!important}}@media(max-width:640px){.lb-workers,.lb-requests{grid-template-columns:1fr}.lb-workers{max-height:70dvh}.lb-detail dl{grid-template-columns:75px minmax(0,1fr)}}
 
+/* ---------- Fleet tok/s card ---------- */
+.toks-card{margin:16px 0}
+.toks-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.toks-head h2{margin:0}
+.toks-head p{margin:4px 0 0}
+.toks-pills{display:inline-flex;gap:4px;border:1px solid var(--border);border-radius:8px;padding:3px;background:var(--card2);flex:none}
+.toks-pill{border:0;background:transparent;color:var(--muted-foreground);font:inherit;font-size:12px;padding:5px 11px;border-radius:6px;cursor:pointer;min-height:30px}
+.toks-pill:hover,.toks-pill:focus-visible{color:var(--foreground);background:var(--muted);outline:none}
+.toks-pill.active{background:var(--primary);color:var(--on-action)}
+.toks-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:14px 0}
+.toks-kpi{border:1px solid var(--border);border-radius:9px;background:var(--card2);padding:12px 14px;min-width:0}
+.toks-kpi-label{font-size:12px;color:var(--muted-foreground)}
+.toks-kpi-value{font-size:26px;font-weight:600;line-height:1.2;font-variant-numeric:tabular-nums;margin-top:4px;overflow-wrap:anywhere}
+.toks-kpi-sub{font-size:11.5px;color:var(--muted-foreground);margin-top:3px}
+.toks-chart-wrap{position:relative;width:100%;min-width:0}
+.toks-chart svg{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y}
+.toks-chart text{fill:var(--muted-foreground);font-size:11px;font-family:inherit}
+.toks-empty{font-size:12px;padding:28px 0;text-align:center}
+.toks-tip{position:absolute;z-index:5;pointer-events:none;background:var(--card);border:1px solid var(--border);border-radius:8px;padding:8px 10px;font-size:12px;line-height:1.55;box-shadow:0 6px 20px rgba(0,0,0,.4);color:var(--foreground);white-space:nowrap;max-width:calc(100vw - 32px)}
+.toks-tip.hide{display:none}
+.toks-legend{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--muted-foreground);margin:6px 0}
+.toks-legend span{display:inline-flex;align-items:center;gap:6px}
+.toks-swatch{display:inline-block;width:14px;height:3px;border-radius:2px}
+.toks-running-line{background:var(--cyan)}
+.toks-overall-line{background:var(--purple)}
+.toks-devices{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+.toks-chip{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);border-radius:999px;background:var(--card2);padding:4px 10px;font-size:12px;color:var(--foreground);max-width:100%}
+.toks-chip .dot{width:7px;height:7px;border-radius:50%;background:var(--success);flex:none}
+.toks-chip .dot.yielded{background:var(--warning)}
+.toks-chip .val{color:var(--muted-foreground);font-variant-numeric:tabular-nums}
+.toks-chip .val.nc{font-style:italic}
+.toks-chip.empty{color:var(--muted-foreground);border-style:dashed}
+.toks-note{font-size:11.5px;margin-top:8px;min-height:1em}
+@media(max-width:560px){.toks-kpi-value{font-size:22px}.toks-pills{width:100%;justify-content:space-between}.toks-pill{flex:1}}
 """
 DASHBOARD_HTML = DASHBOARD_HTML.replace("</style>", DS_CSS + DASHBOARD_UI_OVERRIDES + "</style>", 1)
 
