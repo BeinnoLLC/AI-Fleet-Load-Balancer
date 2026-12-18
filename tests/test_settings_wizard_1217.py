@@ -78,6 +78,86 @@ def test_creds_scrubs_password_timeout_and_unknown(monkeypatch):
         sw.test_credential("unknown", "u", secret)
 
 
+def test_credential_targets_group_gpus_by_machine_and_keep_store_hosts(tmp_path, monkeypatch):
+    import fleet_settings
+
+    rows = [
+        {"name": "raider", "url": "http://192.168.1.11:11434"},
+        {"name": "vulcan-g0", "url": "http://192.168.1.12:11444"},
+        {"name": "vulcan-g1", "url": "http://192.168.1.12:11445"},
+        {"name": "sonic", "url": "http://192.168.1.68:11435"},
+    ]
+    monkeypatch.setattr(fleet_settings, "read_fleet_hosts", lambda: rows)
+    assert sw.credential_targets() == ["nas", "raider", "sonic", "vulcan"]
+    assert sw.storage_targets() == ["raider", "sonic", "vulcan-g0", "vulcan-g1"]
+    assert sw.credential_hosts() == {"nas": "nas", "raider": "192.168.1.11", "sonic": "192.168.1.68", "vulcan": "192.168.1.12"}
+
+
+def test_vulcan_uses_one_ip_and_reuses_a_saved_password(tmp_path, monkeypatch):
+    import fleet_settings
+
+    rows = [
+        {"name": "vulcan-g0", "url": "http://192.168.1.12:11444"},
+        {"name": "vulcan-g1", "url": "http://192.168.1.12:11445"},
+    ]
+    monkeypatch.setattr(fleet_settings, "read_fleet_hosts", lambda: rows)
+    monkeypatch.setattr(sw, "credentials_path", lambda: str(tmp_path / "credentials.json"))
+    sw._atomic_json(sw.credentials_path(), {
+        "vulcan-g0": {"username": "fleet", "password": "saved-secret", "method": "ssh"},
+    }, 0o600)
+    calls = []
+
+    def runner(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    out = sw.test_credential("vulcan", "fleet", None, use_stored=True, runner=runner,
+                             which=lambda name: "/usr/bin/sshpass" if name == "sshpass" else None)
+    assert out["ok"] is True and out["target"] == "vulcan"
+    assert calls[0][0][-2:] == ["fleet@192.168.1.12", "true"]
+    assert calls[0][1]["env"]["SSHPASS"] == "saved-secret"
+    public = sw.public_credentials()["vulcan"]
+    assert public["username"] == "fleet" and public["has_password"] is True
+
+
+def test_saving_grouped_credentials_migrates_legacy_gpu_keys(tmp_path, monkeypatch):
+    import fleet_settings
+
+    rows = [
+        {"name": "vulcan-g0", "url": "http://192.168.1.12:11444"},
+        {"name": "vulcan-g1", "url": "http://192.168.1.12:11445"},
+    ]
+    monkeypatch.setattr(fleet_settings, "read_fleet_hosts", lambda: rows)
+    monkeypatch.setattr(sw, "credentials_path", lambda: str(tmp_path / "credentials.json"))
+    sw._atomic_json(sw.credentials_path(), {
+        "vulcan-g0": {"username": "old", "password": "old-secret", "method": "ssh"},
+        "vulcan-g1": {"username": "old", "password": "old-secret", "method": "ssh"},
+    }, 0o600)
+    saved = sw.save_credential("vulcan", "fleet", None)
+    assert saved["username"] == "fleet" and saved["has_password"] is True
+    raw = sw._read_json(sw.credentials_path(), {})
+    assert set(raw) == {"vulcan"} and raw["vulcan"]["password"] == "old-secret"
+
+
+def test_creds_test_route_forwards_saved_password_opt_in(tmp_path, monkeypatch):
+    captured = {}
+
+    def fake_test(target, username, password, method="ssh", use_stored=False):
+        captured.update(target=target, username=username, password=password,
+                        method=method, use_stored=use_stored)
+        return {"ok": True, "target": target, "method": method, "detail": "connected"}
+
+    monkeypatch.setattr(sw, "test_credential", fake_test)
+    app = FastAPI()
+    sw.register(app, {"gpu": None}, None, tmp_path / "state.db", lambda request: None)
+    response = TestClient(app).post("/gpu/settings/creds/test", json={
+        "target": "vulcan", "username": "fleet", "method": "ssh", "use_stored": True,
+    })
+    assert response.status_code == 200 and response.json()["ok"] is True
+    assert captured == {"target": "vulcan", "username": "fleet", "password": None,
+                        "method": "ssh", "use_stored": True}
+
+
 def test_save_credential_validates_username_and_target(tmp_path, monkeypatch):
     monkeypatch.setattr(sw, "credential_targets", lambda: ["nas", "host1"])
     monkeypatch.setattr(sw, "credentials_path", lambda: str(tmp_path / "credentials.json"))
@@ -363,6 +443,10 @@ def test_settings_html_has_live_progress_and_bulk_buttons_and_no_text_inputs():
     # Scope to settings-related section heuristically by checking required markers exist.
     assert 'id="sw-live-jobs"' in src
     assert 'data-sw="gpu-bulk-enable"' in src
+    assert 'storage_targets' in src and "d.use_stored=(a==='sw-cred-test')" in src
+    assert 'model_stores' in src and 'swModelWorkflow()' in src and 'swModelPolicySummary()' in src
+    assert 'credential_hosts' in src and 'data-cred-result' in src
+    assert 'class="sw-disk sw-switch"' in src and 'class="sw-nas-model sw-switch"' in src
     assert 'data-sw="gpu-bulk-disable"' in src
     assert "/gpu/settings/jobs/live" in src
     assert "/gpu/models/jobs" in src
@@ -618,6 +702,22 @@ def test_host_model_roots_persist_and_override_environment(tmp_path, monkeypatch
         sw.save_settings({"host_model_roots": {"bad host": "/mnt/models"}})
     with pytest.raises(ValueError, match="invalid model-store path"):
         sw.save_settings({"host_model_roots": {"raider": "/dev/sda"}})
+
+
+def test_wizard_route_exposes_effective_model_store_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "settings_path", lambda: str(tmp_path / "settings.json"))
+    monkeypatch.delenv("FLEET_MODEL_STORES", raising=False)
+    roots = {
+        "raider": "/media/hazemhagrass/New Volume/llm-models",
+        "sonic": "/mnt/drive1/llm-models",
+        "vulcan-g0": "/media/hazemhagrass/Master/llm-models",
+        "vulcan-g1": "/media/hazemhagrass/Master/llm-models",
+    }
+    sw.save_settings({"host_model_roots": roots})
+    app = FastAPI()
+    sw.register(app, {"gpu": None}, None, tmp_path / "state.db", lambda request: None)
+    body = TestClient(app).get("/gpu/settings/wizard").json()
+    assert body["model_stores"] == roots
 
 
 def test_nas_catalog_route_reports_manifest_inventory(tmp_path, monkeypatch):
