@@ -447,6 +447,11 @@ def test_settings_html_has_live_progress_and_bulk_buttons_and_no_text_inputs():
     assert 'model_stores' in src and 'swModelWorkflow()' in src and 'swModelPolicySummary()' in src
     assert 'credential_hosts' in src and 'data-cred-result' in src
     assert 'class="sw-disk sw-switch"' in src and 'class="sw-nas-model sw-switch"' in src
+    settings_js = src[src.index("function swHostConnections"):src.index("/* ---------- nodes:", src.index("function swHostConnections"))]
+    checkbox_tags = [tag for tag in __import__("re").findall(r'<input\b[^>]*\btype="checkbox"[^>]*>', settings_js)]
+    assert checkbox_tags and all("sw-switch" in tag for tag in checkbox_tags)
+    switch_tags = __import__("re").findall(r'<[^>]+class="[^"]*sw-switch[^"]*"[^>]*>', settings_js)
+    assert switch_tags and all(tag.startswith("<input") for tag in switch_tags)
     assert 'data-sw="gpu-bulk-disable"' in src
     assert "/gpu/settings/jobs/live" in src
     assert "/gpu/models/jobs" in src
