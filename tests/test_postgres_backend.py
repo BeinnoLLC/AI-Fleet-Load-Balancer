@@ -24,8 +24,7 @@ def _pg_env(monkeypatch):
     monkeypatch.setenv("FLEET_PG_DATABASE", "fleet_lb_test")
     monkeypatch.setenv("FLEET_PG_PASSWORD_FILE", os.path.expanduser("~/.config/openjev-fleet/postgres_password"))
 
-import psycopg
-import pytest
+psycopg = pytest.importorskip("psycopg", reason="PostgreSQL backend tests require the optional psycopg package")
 
 import fleet_db
 import copy_sqlite_to_postgres as copy_pg

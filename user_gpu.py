@@ -906,8 +906,11 @@ def evaluate(procs: list[Proc], cfg: dict, session_active, session_detail: str =
     if session_active and c.get("session_yield", True):
         gpus = {g: "display GPU, user at the keyboard" for g in disp_in}
         gpus.update({g: f"user at the keyboard + {why}" for g, why in soft.items()})
-        for g in gpus.keys() & leak_reason.keys():
-            gpus[g] = leak_reason[g] + " + " + gpus[g]
+        for g, why in leak_reason.items():
+            if g in gpus:
+                gpus[g] = why + " + " + gpus[g]
+            else:
+                gpus[g] = why + " (treated as display GPU while the session is active)"
         if scope is None or gpus:
             extra = "; " + "; ".join(sig) if sig else ""
             pres = {}
