@@ -672,7 +672,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/fs/list")
     async def fs_list(request: Request, path: str):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         try:
@@ -682,14 +682,14 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/fs/disks")
     async def fs_disks(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         return probe_disks()
 
     @app.get("/gpu/settings/creds")
     async def creds_get(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         return {"credentials": public_credentials(), "targets": credential_targets()}
@@ -732,18 +732,18 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
                 {"vram_total_mb": card["vram_total_mb"]}, installed)
         return data
 
-    fleet_gpu_defaults.register(app, db_path, refuse, audit, overview, body, bad_json)
+    fleet_gpu_defaults.register(app, db_path, refuse, audit, overview, body, bad_json, read_refuse=read_refuse)
 
     @app.get("/gpu/settings/models/overview")
     async def models_overview(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         return await overview()
 
     @app.get("/gpu/settings/pins")
     async def pins_get(request: Request, active_only: bool = True):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         return {"pins": fleet_pins.list_pins(db_path, active_only)}
@@ -867,7 +867,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/nas/targets")
     async def nas_targets(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         targets = known_nas_targets()
@@ -978,14 +978,14 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/nas/jobs")
     async def nas_jobs(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         return {"jobs": jobs.list()}
 
     @app.get("/gpu/settings/nas/jobs/{jid}")
     async def nas_job(jid: str, request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         try:
@@ -995,7 +995,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/jobs/live")
     async def jobs_live(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         rows = jobs.list()
@@ -1003,7 +1003,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/gpu-models")
     async def gpu_models_get(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         return {"toggles": list_gpu_toggles(db_path)}
@@ -1063,7 +1063,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
     @app.get("/gpu/settings/nas/autoupdate")
     async def nas_autoupdate_get(request: Request):
-        denied = refuse(request)
+        denied = (read_refuse or refuse)(request)
         if denied is not None:
             return denied
         return get_nas_autoupdate(db_path)
