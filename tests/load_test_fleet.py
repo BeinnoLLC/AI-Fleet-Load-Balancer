@@ -140,8 +140,8 @@ async def main():
         out["overflow_20"] = {"ok": sum(1 for r in res if r[0] == 200), "shed_503": len(shed)}
         ok &= len(shed) >= 1 and sum(1 for r in res if r[0] == 200) >= 14
 
-        # 5) wedge: backend accepts but never sends a byte -> slot freed at the first-byte timeout, host flagged
-        os.environ["JEV_PROXY_READ_TIMEOUT"] = "1.5"
+        # 5) wedge: backend accepts but never sends a byte -> slot freed at the request budget, host flagged
+        os.environ["FLEET_REQUEST_MAX_S"] = "1.5"
         t = time.monotonic()
         try:
             await c.post(f"{base}/api/chat", headers={"x-test-id": "hang"},
@@ -155,7 +155,7 @@ async def main():
                         "reached_backend": "hang" in live["order"],
                         "opened_by_timeout": me["opened_by_timeout"], "inflight": me["inflight"]}
         ok &= "hang" in live["order"] and wedge_s < 5 and me["state"] == "down" and me["inflight"] == 0
-        os.environ["JEV_PROXY_READ_TIMEOUT"] = "300"
+        os.environ["FLEET_REQUEST_MAX_S"] = "3600"
 
         r = await c.post(f"{base}/api/chat", headers={"x-test-id": "ra"},
                          json={"model": "glm-4.7-flash", "stream": True, "messages": []})
