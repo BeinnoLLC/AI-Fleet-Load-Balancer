@@ -15,6 +15,7 @@ import tempfile
 import time
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import Request
 from starlette.concurrency import run_in_threadpool
@@ -271,21 +272,98 @@ def save_settings(changes):
     return doc
 
 
-def credential_targets():
+_MACHINE_SUFFIX_RE = re.compile(r"[-_:]?(?:gpu|g)[-_]?\d+$", re.IGNORECASE)
+
+
+def _machine_name(name):
+    value = str(name or "").strip()
+    return _MACHINE_SUFFIX_RE.sub("", value) or value
+
+
+def _fleet_host_rows():
     import fleet_settings
-    names = []
     try:
-        names = [h.get("name") for h in fleet_settings.read_fleet_hosts() if h.get("name")]
+        return [dict(row) for row in fleet_settings.read_fleet_hosts() if isinstance(row, dict) and row.get("name")]
     except Exception:  # noqa: BLE001
-        pass
-    return ["nas"] + sorted(set(names))
+        return []
+
+
+def _machine_members():
+    members = {}
+    for row in _fleet_host_rows():
+        machine = _machine_name(row.get("name"))
+        members.setdefault(machine, []).append(row)
+    return members
+
+
+def credential_targets():
+    """One credential target per physical machine, not one per GPU/process."""
+    return ["nas"] + sorted(_machine_members())
+
+
+def storage_targets():
+    """Actual fleet host ids used by model-store mappings."""
+    return sorted({row["name"] for row in _fleet_host_rows()})
+
+
+def _credential_member_names(target):
+    if target == "nas":
+        return []
+    rows = _machine_members().get(target) or []
+    return [str(row["name"]) for row in rows]
+
+
+def _credential_record(raw, target):
+    if not isinstance(raw, dict):
+        return None
+    for key in [target] + _credential_member_names(target):
+        value = raw.get(key)
+        if isinstance(value, dict):
+            return value
+    return None
+
+
+def _connection_host(target):
+    if target == "nas":
+        try:
+            hub = configured_hub_spec()
+        except ValueError:
+            return target
+        return hub.split(":", 1)[0].split("@")[-1] if ":" in hub else target
+    for row in _machine_members().get(target) or []:
+        url = str(row.get("url") or "").strip()
+        if url:
+            parsed = urlsplit(url)
+            if parsed.scheme not in ("http", "https"):
+                raise ValueError(f"invalid fleet URL for {target}")
+            if parsed.hostname:
+                return parsed.hostname
+        for key in ("host", "address", "ip"):
+            value = str(row.get(key) or "").strip()
+            if value:
+                return value.split("@")[-1]
+    return target
+
+
+def credential_hosts():
+    out = {}
+    for target in credential_targets():
+        try:
+            out[target] = _connection_host(target)
+        except ValueError:
+            out[target] = NOT_COLLECTED
+    return out
 
 
 def public_credentials():
     raw = _read_json(credentials_path(), {})
-    return {k: {"username": str(v.get("username") or ""), "has_password": bool(v.get("password")),
-                "method": v.get("method") or "ssh"}
-            for k, v in raw.items() if k in credential_targets() and isinstance(v, dict)}
+    out = {}
+    for target in credential_targets():
+        value = _credential_record(raw, target)
+        if isinstance(value, dict):
+            out[target] = {"username": str(value.get("username") or ""), "has_password": bool(value.get("password")),
+                           "method": value.get("method") or "ssh"}
+    return out
 
 
 def save_credential(target, username, password, method="ssh"):
@@ -296,9 +374,12 @@ def save_credential(target, username, password, method="ssh"):
     if method not in ("ssh", "smb"):
         raise ValueError("method must be ssh or smb")
     doc = _read_json(credentials_path(), {})
-    old = doc.get(target) if isinstance(doc.get(target), dict) else {}
+    old = _credential_record(doc, target) or {}
     doc[target] = {"username": str(username or ""), "password": str(password) if password is not None else old.get("password", ""),
                    "method": method}
+    for legacy in _credential_member_names(target):
+        if legacy != target:
+            doc.pop(legacy, None)
     _atomic_json(credentials_path(), doc, 0o600)
     return public_credentials().get(target)
 
@@ -343,18 +424,17 @@ def _scrub(text, password):
     return fleet_nas_jobs.scrub_text(s)
 
 
-def test_credential(target, username, password, method="ssh", runner=subprocess.run, which=shutil.which):
+def test_credential(target, username, password, method="ssh", runner=subprocess.run, which=shutil.which, use_stored=False):
     if target not in credential_targets():
         raise ValueError("unknown target")
-    host = target
-    if target == "nas":
-        try:
-            hub = configured_hub_spec()
-        except ValueError:
-            return {"ok": False, "target": target, "method": method, "detail": "NAS not configured"}
-        if ":" not in hub:
-            return {"ok": False, "target": target, "method": method, "detail": "NAS SSH target not configured"}
-        host = hub.split(":", 1)[0].split("@")[-1]
+    if use_stored and not password:
+        stored = _credential_record(_read_json(credentials_path(), {}), target) or {}
+        password = stored.get("password")
+        if not password:
+            return {"ok": False, "target": target, "method": method, "detail": "no saved password"}
+    host = _connection_host(target)
+    if target == "nas" and host == target:
+        return {"ok": False, "target": target, "method": method, "detail": "NAS SSH target not configured"}
     _validate_connection_name(username, host)
     try:
         if method == "ssh" and which("sshpass"):
@@ -652,6 +732,8 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             "last_rebalance_decision": NOT_COLLECTED,
         }
         return {"settings": cfg, "credentials": public_credentials(), "credential_targets": credential_targets(),
+                "storage_targets": storage_targets(), "model_stores": configured_model_stores(),
+                "credential_hosts": credential_hosts(),
                 "nas_configured": bool(os.environ.get("FLEET_MODEL_HUB") or cfg.get("nas_hub")),
                 "routing_live": routing_live}
 
@@ -703,7 +785,8 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
         if data is None:
             return bad_json("JSON body required")
         try:
-            return test_credential(data.get("target"), data.get("username"), data.get("password"), data.get("method", "ssh"))
+            return test_credential(data.get("target"), data.get("username"), data.get("password"), data.get("method", "ssh"),
+                                   use_stored=data.get("use_stored") is True)
         except ValueError as e:
             return bad_json(str(e))
 
