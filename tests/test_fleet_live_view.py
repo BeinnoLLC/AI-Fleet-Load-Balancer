@@ -339,6 +339,10 @@ assert(flTickerHTML({id:2,ts:1,outcome:'not_reported'}).includes('Outcome not re
 assert(flKpis(null,[]).includes('not collected'));
 const speedHtml=flKpis({hosts:[{inflight:[{request_id:'a',tokens_per_s:20},{request_id:'b',tokens_per_s:40}]}],pcs:[{name:'p',inflight:[{request_id:'a',tokens_per_s:20}]}],sites:[],queue:{depth:0,entries:[]},decisions:[]},[]);
 assert(speedHtml.includes('Current avg speed')&&speedHtml.includes('30.0')&&speedHtml.includes('2 active requests'),speedHtml);
+globalThis.TOKS={data:{running_avg_tok_s:45.5,running_with_data:3,running_total:5}};
+const fallbackHtml=flKpis({hosts:[{inflight:[{request_id:'pending'}]}],pcs:[],sites:[],queue:{depth:0,entries:[]},decisions:[]},[]);
+assert(fallbackHtml.includes('45.5')&&fallbackHtml.includes('3 of 5 running devices'),fallbackHtml);
+delete globalThis.TOKS;
 const cards=flCards({hosts:[{name:'Gone'}]},{hosts:[{name:'A'},{name:'PC',tunnel:true}]});
 assert.deepEqual(cards.map(c=>c.key),['A','Gone']);
 console.log('render ok');

@@ -3232,7 +3232,10 @@ function flCurrentSpeed(live){
     const id=String((chip&&(chip.request_id||chip.short_id))||'');
     take(chip,id||`unattributed:${index}`);
   }
-  return {avg:values.length?values.reduce((a,b)=>a+b,0)/values.length:null,samples:values.length};
+  const history=(typeof TOKS==='undefined'?null:TOKS.data)||null;
+  const fallback=flNum(history&&history.running_avg_tok_s);
+  return {avg:values.length?values.reduce((a,b)=>a+b,0)/values.length:fallback,samples:values.length,
+    source:values.length?'live':(fallback==null?'none':'fleet'),running_with_data:flNum(history&&history.running_with_data),running_total:flNum(history&&history.running_total)};
 }
 function flKpis(live,cards,ov){
   const q=live&&live.collected&&live.collected.queue?live.queue.depth:null;
@@ -3241,10 +3244,11 @@ function flKpis(live,cards,ov){
   const T=flTotals(live,cards,ov),used=T.used,slots=T.slots,speed=flCurrentSpeed(live);
   const entries=(live&&live.queue&&live.queue.entries)||[];
   const oldest=entries.length?Math.max(...entries.map(e=>flNum(e.wait_s)||0)):null;
+  const speedNote=speed.avg==null?'':speed.samples?`tok/s · ${speed.samples} active ${speed.samples===1?'request':'requests'}`:`tok/s · ${speed.running_with_data||0} of ${speed.running_total||0} running devices`;
   const k=(label,val,cls,sub,tip)=>'<div class="fl-kpi '+(cls||'')+'"'+(tip?' title="'+esc(tip)+'"':'')+'><span>'+label+'</span><strong>'+val+(sub?' <small>'+sub+'</small>':'')+'</strong></div>';
   return k('Queued',q==null?'<small>not collected</small>':q,q>0?'warn':'')
    +k('In flight',used==null?'<small>not collected</small>':used,used>0?'run':'',slots!=null?'of '+slots+(T.partial?'+':'')+' slots':'',T.sites>0?T.home+' home · '+T.sites+' at sites':'')
-   +k('Current avg speed',speed.avg==null?'<small>not collected</small>':esc(speed.avg.toFixed(1)),speed.avg==null?'':'run',speed.avg==null?'':`tok/s · ${speed.samples} active ${speed.samples===1?'request':'requests'}`, 'Average tokens/s across current in-flight requests')
+   +k('Current avg speed',speed.avg==null?'<small>not collected</small>':esc(speed.avg.toFixed(1)),speed.avg==null?'':'run',speedNote,speed.samples?'Average tokens/s across current in-flight requests':'Measured average across the current running-device set')
    +k('Oldest wait',oldest==null?(q===0?'—':'<small>not collected</small>'):dur(oldest))
    +k('Shed · 5 min',live?recent('shed'):'<small>not collected</small>',live&&recent('shed')>0?'bad':'')
    +k('Rerouted · 5 min',live?recent('rerouted'):'<small>not collected</small>',live&&recent('rerouted')>0?'warn':'')
