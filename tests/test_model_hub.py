@@ -220,7 +220,7 @@ def test_fleet_sync_uses_the_hub_first_and_keeps_the_internet_fallback():
     assert subprocess.run(["bash", "-n", str(ROOT / "fleet" / "fleet-sync.sh")]).returncode == 0
     assert subprocess.run(["bash", "-n", str(ROOT / "fleet" / "model-hub.sh")]).returncode == 0
     env = (ROOT / "fleet" / "fleet.env").read_text()
-    assert 'FLEET_MODEL_HUB="${FLEET_MODEL_HUB:-}"' in env and "192.168.1.12=/media/hazemhagrass/Master/llm-models" in env     # Vulcan: one store for g0 and g1
+    assert 'FLEET_MODEL_HUB="${FLEET_MODEL_HUB:-}"' in env and "192.168.1.12=/media/hazemhagrass/Master/AI/ollama" in env     # Vulcan: one store for g0 and g1
 
 
 def test_ssh_opts_tries_fleet_then_default_identity(tmp_path, monkeypatch):

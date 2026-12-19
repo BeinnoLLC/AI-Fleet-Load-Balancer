@@ -14,7 +14,7 @@ Restart=always
 RestartSec=3
 CPUQuota=200%
 Environment="PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
-Environment="OLLAMA_MODELS=/media/hazemhagrass/Master/llm-models"
+Environment="OLLAMA_MODELS=/media/hazemhagrass/Master/AI/ollama"
 Environment="OLLAMA_IDENTITY=/usr/share/ollama/.ollama/id_ed25519"
 Environment="OLLAMA_ORIGINS=*"
 Environment="OLLAMA_HOST=127.0.0.1:11436"

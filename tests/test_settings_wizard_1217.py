@@ -715,8 +715,8 @@ def test_wizard_route_exposes_effective_model_store_paths(tmp_path, monkeypatch)
     roots = {
         "raider": "/media/hazemhagrass/New Volume/llm-models",
         "sonic": "/mnt/drive1/llm-models",
-        "vulcan-g0": "/media/hazemhagrass/Master/llm-models",
-        "vulcan-g1": "/media/hazemhagrass/Master/llm-models",
+        "vulcan-g0": "/media/hazemhagrass/Master/AI/ollama",
+        "vulcan-g1": "/media/hazemhagrass/Master/AI/ollama",
     }
     sw.save_settings({"host_model_roots": roots})
     app = FastAPI()
@@ -770,6 +770,7 @@ def test_single_page_settings_exposes_host_access_storage_and_nas_models():
     wizard = open(Path(__file__).resolve().parent.parent / "fleet_settings_wizard.py", encoding="utf-8").read()
     assert "medianet-models.txt" in wizard and "medianet_refs + fleet_refs" in wizard
     assert "FLEET_MODEL_SEED_STORES" in wizard
+    assert "_connection_host(_machine_name(host))" in wizard
 def test_bulk_apply_fitting_changes_real_machine_policy(tmp_path, monkeypatch):
     import json
     monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "fleet-state"))
