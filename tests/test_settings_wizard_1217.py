@@ -771,6 +771,7 @@ def test_single_page_settings_exposes_host_access_storage_and_nas_models():
     assert "medianet-models.txt" in wizard and "medianet_refs + fleet_refs" in wizard
     assert "FLEET_MODEL_SEED_STORES" in wizard
     assert "_connection_host(_machine_name(host))" in wizard
+    assert "address in local_addresses" in wizard and "source = path" in wizard
 def test_bulk_apply_fitting_changes_real_machine_policy(tmp_path, monkeypatch):
     import json
     monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "fleet-state"))
