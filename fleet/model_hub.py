@@ -697,12 +697,14 @@ def cmd_pull(a, log=print):
                 break
             except Exception:  # noqa: BLE001
                 time.sleep(1)
-        for ref in a.refs:
+        for index, ref in enumerate(a.refs, 1):
             parse_ref(ref)
+            log(f"model {index}/{len(a.refs)} pulling {ref}")
             rc = subprocess.run(["ollama", "pull", ref], env=env).returncode
             if rc:
                 log(f"pull failed: {ref}")
                 return rc
+            log(f"model {index}/{len(a.refs)} pulled {ref}")
     finally:
         srv.terminate()                                    # only the process we started
         try:

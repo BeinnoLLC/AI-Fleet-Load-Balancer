@@ -735,6 +735,19 @@ def test_nas_catalog_route_reports_manifest_inventory(tmp_path, monkeypatch):
                     "models": ["qwen3:14b", "hf.co/unsloth/Test:Q4"], "error": None}
 
 
+def test_nas_update_rejects_duplicate_active_job(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "configured_hub_spec", lambda: "root@nas:/models")
+    app = FastAPI()
+    db = tmp_path / "state.db"
+    sw.register(app, {"gpu": None}, None, db, lambda request: None)
+    import fleet_nas_jobs as nas
+    active = nas.Jobs(db).create("update")
+    response = TestClient(app).post("/gpu/settings/nas/update", json={})
+    assert response.status_code == 409
+    assert response.json()["job"]["id"] == active["id"]
+    assert "already running" in response.json()["error"]
+
+
 def test_single_page_settings_exposes_host_access_storage_and_nas_models():
     src = open(Path(__file__).resolve().parent.parent / "dashboard_page.py", encoding="utf-8").read()
     for marker in ("sw-host-card", "swq-cred-user", "sw-cred-test", "sw-cred-save",
@@ -745,6 +758,11 @@ def test_single_page_settings_exposes_host_access_storage_and_nas_models():
         assert marker in src, marker
     nas = src[src.index("function swNasSimple()"):src.index("function renderSettings()")]
     assert "const w=((SW.wizard||{}).settings)||{}" in nas
+    assert "swLivePanel()" in nas
+    assert "jobs.slice(0,6).map(swJobRow)" not in nas
+    render = src[src.index("function renderSettings()"):src.index("async function swPost(")]
+    assert "setHTML($('#setlist'),swHostConnections()" in render
+    assert "swLivePanel()+swHostConnections()" not in render
 def test_bulk_apply_fitting_changes_real_machine_policy(tmp_path, monkeypatch):
     import json
     monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "fleet-state"))

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shutil
 import sqlite3
@@ -704,6 +705,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
     init_gpu_toggles(db_path)
     init_nas_autoupdate(db_path)
     jobs = fleet_nas_jobs.Jobs(db_path, events=events)
+    jobs.fail_interrupted("Fleet service restarted before the NAS job reached a terminal state")
 
     def bad_json(message, status=400):
         return JSONResponse({"ok": False, "error": fleet_nas_jobs.scrub_text(message)}, status_code=status)
@@ -1140,16 +1142,59 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             hub_spec = configured_hub_spec()
             env = dict(os.environ)
             env["FLEET_MODEL_HUB"] = hub_spec
-            proc = subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "fleet", "model_hub.py"),
-                                   "pull", *refs], capture_output=True, text=True, timeout=86400, env=env)
-            for stream_name, stream in (("stdout", proc.stdout), ("stderr", proc.stderr)):
-                if not stream:
+            env["PYTHONUNBUFFERED"] = "1"
+            proc = subprocess.Popen(
+                [sys.executable, "-u", os.path.join(os.path.dirname(__file__), "fleet", "model_hub.py"), "pull", *refs],
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env,
+                start_new_session=True,
+            )
+            messages = queue.Queue()
+
+            def read_output():
+                try:
+                    for line in proc.stdout:
+                        messages.put(line.rstrip())
+                finally:
+                    messages.put(None)
+
+            import threading
+            threading.Thread(target=read_output, daemon=True, name="nas-update-output").start()
+            deadline = time.monotonic() + 86400
+            completed = 0
+            last_line = "starting model download"
+            while True:
+                try:
+                    line = messages.get(timeout=20)
+                except queue.Empty:
+                    if time.monotonic() >= deadline:
+                        try:
+                            os.killpg(proc.pid, 15)
+                        except OSError:
+                            proc.terminate()
+                        raise subprocess.TimeoutExpired(proc.args, 86400)
+                    elapsed = int(time.monotonic() - (deadline - 86400))
+                    log(f"NAS update still running: {completed}/{len(refs)} models completed, {elapsed}s elapsed")
                     continue
-                tail = [ln for ln in str(stream).splitlines() if ln.strip()][-20:]
-                for ln in tail:
-                    log(f"{stream_name}: {ln}")
-            if proc.returncode:
-                raise RuntimeError("model_hub update failed: " + (proc.stderr.strip()[-300:] or f"exit {proc.returncode}"))
+                if line is None:
+                    break
+                line = str(line).strip()
+                if not line:
+                    continue
+                last_line = line[-500:]
+                log(line)
+                lowered = line.lower()
+                if " pulled " in lowered:
+                    completed += 1
+                    progress(round(100.0 * completed / max(1, len(refs)), 1))
+                if time.monotonic() >= deadline:
+                    try:
+                        os.killpg(proc.pid, 15)
+                    except OSError:
+                        proc.terminate()
+                    raise subprocess.TimeoutExpired(proc.args, 86400)
+            returncode = proc.wait(timeout=10)
+            if returncode:
+                raise RuntimeError("model_hub update failed: " + last_line)
             from fleet import model_hub
             hub = model_hub.Node(hub_spec, getattr(model_hub, "hub_ssh_opts", model_hub.ssh_opts)())
             outcomes = [{"ref": ref, "state": "available" if hub.read_text(model_hub.manifest_rel(ref)) else "missing"}
@@ -1186,7 +1231,10 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             configured_hub_spec()
         except ValueError:
             return bad_json("NAS not configured", 409)
-        j = jobs.create("update", runner=runner)
+        try:
+            j = jobs.create_unique("update", runner=runner)
+        except fleet_nas_jobs.ActiveJobExists as e:
+            return JSONResponse({"ok": False, "error": "NAS update is already running", "job": e.job}, status_code=409)
         return JSONResponse({"ok": True, "job": j}, status_code=202)
 
     @app.post("/gpu/settings/nas/push")

@@ -123,3 +123,19 @@ def test_append_log_scrubs_and_job_view_reports_progress(tmp_path):
     assert listed["id"] == j["id"]
     assert "log_tail" in listed and len(listed["log_tail"]) <= 10
     assert listed["progress_reported"] is True
+
+
+def test_interrupted_and_duplicate_jobs_are_terminalized(tmp_path):
+    jobs = nas.Jobs(tmp_path / "jobs.db")
+    first = jobs.create("update")
+    with pytest.raises(nas.ActiveJobExists) as exc:
+        jobs.create_unique("update")
+    assert exc.value.job["id"] == first["id"]
+    changed = jobs.fail_interrupted("service restart")
+    assert changed == [first["id"]]
+    got = jobs.get(first["id"])
+    assert got["state"] == "failed"
+    assert "service restart" in got["error"]
+    assert any("service restart" in row["line"] for row in got["log_tail"])
+    second = jobs.create_unique("update")
+    assert second["state"] == "queued"
