@@ -183,7 +183,10 @@ class AutoPublisher:
         if commit == st.get("failed_commit") and not force:
             self.log("skip", reason="tests already failed for this commit", commit=commit[:12], tail=st.get("failed_tail"))
             return {"result": "skipped-failed", "commit": commit[:12]}
-        tmp = tempfile.mkdtemp(prefix="fleet-autopublish-")
+        # The release gate runs update tests that stage a small model bundle and
+        # enforce a free-space floor. /tmp is commonly a tiny tmpfs on fleet hosts;
+        # keep the clean export on the same durable filesystem as publish state.
+        tmp = tempfile.mkdtemp(prefix="fleet-autopublish-", dir=self.state_dir)
         src = os.path.join(tmp, "src")
         os.makedirs(src)
         try:
