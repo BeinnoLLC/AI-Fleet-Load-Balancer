@@ -115,7 +115,9 @@ class AutoPublisher:
     def test(self, src: str) -> tuple[bool, str]:
         """Full suite; on failure rerun ONLY the failed ids once. Both passing -> flaky pass (logged).
         self.last_test keeps {failed, summary, flaky} for the caller's log/state."""
-        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+        test_tmp = os.path.join(self.state_dir, "test-tmp")
+        os.makedirs(test_tmp, exist_ok=True)
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": test_tmp}
         env.pop("FLEET_ROLE", None)
         self.last_test = {"failed": [], "summary": "", "flaky": []}
         try:
