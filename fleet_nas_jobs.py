@@ -36,6 +36,7 @@ def scrub_text(value, limit=500):
     # carriage-return redraws. Persist the useful text instead of storing that
     # noise in the job database and sending it back to the browser forever.
     text = ANSI_OSC_RE.sub("", text)
+    text = re.sub(r"\x1b\[(?:[0-9;]*)?[AGHF]", "\n", text)
     text = ANSI_CSI_RE.sub("", text)
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     text = TERMINAL_CONTROL_RE.sub("", text)

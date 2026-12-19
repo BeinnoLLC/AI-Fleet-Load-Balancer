@@ -130,7 +130,7 @@ def test_append_log_removes_ollama_terminal_redraw_noise(tmp_path):
     j = jobs.create("update")
     jobs.append_log(
         j["id"],
-        "\x1b[?2026h\x1b[?25lpulling 3d0b7905: 46% \x1b[K\r\x1b[1Gpulling manifest \x1b[K\x1b[?25h",
+        "\x1b[?2026h\x1b[?25lpulling 3d0b7905: 46% \x1b[K\x1b[1Gpulling manifest \x1b[K\x1b[?25h",
     )
     line = jobs.get_logs(j["id"], limit=1)[0]["line"]
     assert "\x1b" not in line and "\r" not in line

@@ -1138,7 +1138,9 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             fleet_refs = fleet_settings.read_models_txt()
             medianet_path = Path(__file__).resolve().parent / "fleet" / "medianet-models.txt"
             medianet_refs = model_hub.read_models(medianet_path) if medianet_path.exists() else []
-            refs = list(dict.fromkeys(fleet_refs + medianet_refs))
+            # Shared Medianet PC models go first so the machines get their
+            # required set before a large home-fleet model download.
+            refs = list(dict.fromkeys(medianet_refs + fleet_refs))
             if not refs:
                 raise RuntimeError("no models configured in models.txt")
             refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in refs]
@@ -1147,6 +1149,15 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             env = dict(os.environ)
             env["FLEET_MODEL_HUB"] = hub_spec
             env["PYTHONUNBUFFERED"] = "1"
+            seed_sources = []
+            for host in configured_model_stores():
+                try:
+                    source = model_hub.host_node(host).spec
+                    if source not in seed_sources:
+                        seed_sources.append(source)
+                except Exception:  # noqa: BLE001 - an unavailable source is not fatal
+                    continue
+            env["FLEET_MODEL_SEED_STORES"] = ";".join(seed_sources)
             proc = subprocess.Popen(
                 [sys.executable, "-u", os.path.join(os.path.dirname(__file__), "fleet", "model_hub.py"), "pull", *refs],
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env,
@@ -1187,6 +1198,7 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
                 deadline_seconds = 43200
             started_at = time.monotonic()
             deadline = started_at + deadline_seconds
+            last_ollama_log = started_at
             completed = 0
             last_line = "starting model download"
             while True:
@@ -1208,6 +1220,11 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
                 if not line:
                     continue
                 last_line = line[-500:]
+                if re.search(r"pulling\s+[0-9a-f]+:\s+\d+%", line, re.IGNORECASE):
+                    now = time.monotonic()
+                    if now - last_ollama_log < 15:
+                        continue
+                    last_ollama_log = now
                 log(line)
                 match = re.match(r"progress\s+(\d+)/(\d+)", line, re.IGNORECASE)
                 if match:

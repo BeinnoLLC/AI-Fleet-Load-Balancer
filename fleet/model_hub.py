@@ -639,7 +639,7 @@ def apply_pins(machine, plan, pins=None):
 # ----------------------------------------------------------------------------------------------- commands
 def cmd_seed(a, log=print):
     hub = hub_node()
-    store = Node(a.from_store, [])
+    store = Node(a.from_store, ssh_opts())
     refs = a.refs or default_models()
     plan = plan_models(store, hub, refs)
     for p in plan:
@@ -719,7 +719,7 @@ def cmd_pull(a, log=print):
     refs = list(dict.fromkeys(a.refs))
     total = len(refs)
     hub = hub_node()
-    missing, present, manual = [], [], []
+    missing, present, manual, seeded = [], [], [], []
     completed = 0
     for ref in refs:
         parse_ref(ref)
@@ -734,6 +734,23 @@ def cmd_pull(a, log=print):
         else:
             missing.append(ref)
     log(f"NAS inventory: {len(present)} present, {len(missing)} missing, {len(manual)} manual-only")
+    sources = list(getattr(a, "from_store", None) or [])
+    sources.extend(x.strip() for x in os.environ.get("FLEET_MODEL_SEED_STORES", "").split(";") if x.strip())
+    for source in dict.fromkeys(sources):
+        store = Node(source, ssh_opts())
+        available = [ref for ref in missing if store.read_text(manifest_rel(ref)) is not None]
+        if not available:
+            continue
+        log(f"seeding {len(available)} model(s) from fleet store {source}")
+        cmd_seed(argparse.Namespace(from_store=source, refs=available, dry_run=False), log)
+        for ref in available:
+            if hub.read_text(manifest_rel(ref)) is not None:
+                completed += 1
+                seeded.append(ref)
+                log(f"progress {completed}/{total} seeded {ref}")
+        missing = [ref for ref in missing if ref not in seeded]
+    if seeded:
+        log(f"seeded {len(seeded)} model(s) from existing fleet stores before any download")
     if not missing:
         log("NAS hub update complete; no downloads were needed")
         return 0
@@ -780,7 +797,7 @@ def cmd_pull(a, log=print):
     if downloaded:
         seed_rc = cmd_seed(argparse.Namespace(from_store=stage, refs=downloaded, dry_run=False), log)
     log("NAS update summary: " + json.dumps({
-        "present": len(present), "downloaded": len(downloaded), "manual_only": len(manual),
+        "present": len(present), "seeded": len(seeded), "downloaded": len(downloaded), "manual_only": len(manual),
         "failed": len(failed), "seed_failed": bool(seed_rc),
     }, sort_keys=True))
     if failed:
@@ -967,6 +984,7 @@ def main(argv=None):
     s.add_argument("refs", nargs="*")
     pl = sub.add_parser("pull")
     pl.add_argument("--staging", default="~/.cache/model-hub-staging")
+    pl.add_argument("--from-store", action="append", default=[])
     pl.add_argument("refs", nargs="+")
     sy = sub.add_parser("sync")
     sy.add_argument("host")
