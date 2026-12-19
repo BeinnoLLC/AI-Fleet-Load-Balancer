@@ -92,6 +92,7 @@ def test_pull_skips_hub_manifests_before_starting_staging(tmp_path, monkeypatch)
             return present.get(rel)
 
     monkeypatch.setattr(H, "hub_node", lambda: FakeHub())
+    monkeypatch.delenv("FLEET_MODEL_SEED_STORES", raising=False)
     monkeypatch.setattr(H.subprocess, "Popen", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("staging must not start")))
     lines = []
     rc = H.cmd_pull(types.SimpleNamespace(refs=refs, staging=str(tmp_path / "stage")), log=lines.append)
@@ -99,6 +100,21 @@ def test_pull_skips_hub_manifests_before_starting_staging(tmp_path, monkeypatch)
     assert any("progress 1/2 present qwen3:4b" in line for line in lines)
     assert any("progress 2/2 manual-only medianet-fleet-helper:4b" in line for line in lines)
     assert any("no downloads were needed" in line for line in lines)
+    assert not (tmp_path / "stage").exists()
+
+
+def test_pull_seeds_from_an_existing_fleet_store_before_download(tmp_path, monkeypatch):
+    source, hub = tmp_path / "source", tmp_path / "hub"
+    make_model(source, "qwen3-coder:30b")
+    monkeypatch.setenv("FLEET_MODEL_HUB", str(hub))
+    monkeypatch.setenv("FLEET_MODEL_SEED_STORES", str(source))
+    monkeypatch.setenv("FLEET_SSH_KEY", "/nonexistent")
+    monkeypatch.setattr(H, "pull_ref", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("download must not start")))
+    lines = []
+    rc = H.cmd_pull(types.SimpleNamespace(refs=["qwen3-coder:30b"], staging=str(tmp_path / "stage"), from_store=[]), log=lines.append)
+    assert rc == 0
+    assert (hub / H.manifest_rel("qwen3-coder:30b")).exists()
+    assert any("progress 1/1 seeded qwen3-coder:30b" in line for line in lines)
     assert not (tmp_path / "stage").exists()
 
 

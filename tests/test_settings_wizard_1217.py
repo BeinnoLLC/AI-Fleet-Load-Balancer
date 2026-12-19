@@ -768,7 +768,8 @@ def test_single_page_settings_exposes_host_access_storage_and_nas_models():
     assert "data-jump=\"0\"" in render and "data-jump=\"3\"" in render
     assert "Active. Heartbeat and Ollama output stream below." in src
     wizard = open(Path(__file__).resolve().parent.parent / "fleet_settings_wizard.py", encoding="utf-8").read()
-    assert "medianet-models.txt" in wizard and "fleet_refs + medianet_refs" in wizard
+    assert "medianet-models.txt" in wizard and "medianet_refs + fleet_refs" in wizard
+    assert "FLEET_MODEL_SEED_STORES" in wizard
 def test_bulk_apply_fitting_changes_real_machine_policy(tmp_path, monkeypatch):
     import json
     monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "fleet-state"))
