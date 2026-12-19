@@ -1150,14 +1150,16 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             env["FLEET_MODEL_HUB"] = hub_spec
             env["PYTHONUNBUFFERED"] = "1"
             seed_sources = []
-            for host in configured_model_stores():
+            local_addresses = set(subprocess.run(["hostname", "-I"], capture_output=True, text=True, timeout=5).stdout.split())
+            ssh_user = os.environ.get("FLEET_USER") or os.environ.get("USER", "")
+            for host, path in configured_model_stores().items():
                 try:
                     # Store keys are dashboard machine names (raider,
                     # vulcan-g0, ...). Resolve those to their fleet IP first;
                     # SSHing to the display name can wait for DNS on every
                     # update even though the fleet already knows the address.
                     address = _connection_host(_machine_name(host))
-                    source = model_hub.host_node(address).spec
+                    source = path if address in local_addresses or address in model_hub.LOCAL_NAMES else f"{ssh_user}@{address}:{path}"
                     if source not in seed_sources:
                         seed_sources.append(source)
                 except Exception:  # noqa: BLE001 - an unavailable source is not fatal
