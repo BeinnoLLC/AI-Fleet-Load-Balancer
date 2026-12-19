@@ -251,8 +251,10 @@ class AutopublishTests(unittest.TestCase):
         sent = []
         n = mock.Mock(); n.notify.side_effect = lambda kind, text, lines=(): sent.append((kind, text, list(lines)))
         a = self.mk([(0, "abc123\n"), (1, self.OUT_FAIL), (1, self.OUT_FAIL)], notifier=n)
-        a.export = lambda commit, dest: None
+        exports = []
+        a.export = lambda commit, dest: exports.append(dest)
         res = a.once()
+        self.assertEqual(os.path.commonpath([exports[0], a.state_dir]), a.state_dir)
         self.assertEqual(res["result"], "tests-failed")
         self.assertEqual(res["failed"], ["tests/test_a.py::A::test_x", "tests/test_b.py::B::test_y"])
         self.assertEqual(sent[0][0], "autopublish_failed")
