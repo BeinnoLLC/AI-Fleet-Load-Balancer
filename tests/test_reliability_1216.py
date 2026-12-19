@@ -206,10 +206,12 @@ class AutopublishTests(unittest.TestCase):
     def mk(self, outputs, notifier=None):
         self.tmp = tempfile.mkdtemp(prefix="ap1216-")
         self.calls = []
+        self.envs = []
         it = iter(outputs)
 
         def runner(cmd, cwd=None, timeout=600, env=None):
             self.calls.append(cmd)
+            self.envs.append(env)
             return next(it)
         a = ap.AutoPublisher(self.tmp, os.path.join(self.tmp, "st"), os.path.join(self.tmp, "fs"), "py", runner=runner, notifier=notifier)
         a.log = lambda event, **kw: self.logs.append((event, kw))
@@ -232,6 +234,11 @@ class AutopublishTests(unittest.TestCase):
         self.assertEqual(self.calls[1][-2:], ["tests/test_a.py::A::test_x", "tests/test_b.py::B::test_y"])
         self.assertNotIn("--ignore=tests/test_load_fleet.py", self.calls[1])
         self.assertIn("tests_flaky_pass", [e for e, _ in self.logs])
+
+    def test_tests_run_with_durable_tmpdir(self):
+        a = self.mk([(0, "1 passed in 1.0s")])
+        self.assertTrue(a.test("/src")[0])
+        self.assertEqual(self.envs[0]["TMPDIR"], os.path.join(a.state_dir, "test-tmp"))
 
     def test_real_failure_logs_ids_and_summary(self):
         a = self.mk([(1, self.OUT_FAIL), (1, "FAILED tests/test_a.py::A::test_x - boom\n1 failed, 1 passed in 1.0s")])
