@@ -50,9 +50,9 @@ AUTOPUBLISH_CHOICES = {"6h": "6h", "12h": "12h", "24h": "24h"}
 INTERVAL_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hr|d|day)?\s*$", re.I)
 
 
-HOST_EDIT_KEYS = ("route", "slots", "max_model_gb", "mode", "user_yield")
+HOST_EDIT_KEYS = ("route", "slots", "capacity_mode", "max_model_gb", "mode", "user_yield")
 YIELD_EDIT_KEYS = ("enabled", "minutes", "idle_s", "inflight_abort_s")
-HOST_SHOW_KEYS = ("name", "url", "mode", "role", "route", "secondary", "slots", "max_model_gb", "max_model_hard", "gpu_index", "ctx_fit", "user_yield")
+HOST_SHOW_KEYS = ("name", "url", "mode", "role", "route", "secondary", "slots", "capacity_mode", "max_model_gb", "max_model_hard", "gpu_index", "ctx_fit", "user_yield")
 ADMISSION_ENV = re.compile(r"^(JEV_QUEUE|JEV_BUSY|JEV_PROXY|FLEET_(MAX|MIN|FAIL|ADMISSION|YIELD|REQUEST|QUEUE|SLOT)|USER_YIELD|GPU_)")
 OLLAMA_UPGRADE_CMD = "sudo /usr/local/sbin/ollama-update && sudo systemctl restart ollama   # only when the host is idle"
 

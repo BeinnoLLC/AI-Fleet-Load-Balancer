@@ -536,16 +536,16 @@ class Part2(_Tmp):
             shown = json.dumps(fset.read_fleet_hosts())
             self.assertNotIn("hft-SECRET", shown)
             self.assertNotIn("u@h", shown)
-            ch, det = fset.set_fleet_host("sonic", {"route": False, "slots": 3})
+            ch, det = fset.set_fleet_host("sonic", {"route": False, "slots": 3, "capacity_mode": "auto"})
             self.assertTrue(ch)
             self.assertEqual(det["needs_restart"], [])
             ch, det = fset.set_fleet_host("raider", {"user_yield": {"minutes": 10, "inflight_abort_s": 30}, "max_model_gb": None})
             self.assertEqual(det["needs_restart"], ["user_yield"])
             d = json.load(open(p))
             self.assertEqual(d[1]["token"], "hft-SECRET")
-            self.assertEqual((d[1]["route"], d[1]["slots"]), (False, 3))
+            self.assertEqual((d[1]["route"], d[1]["slots"], d[1]["capacity_mode"]), (False, 3, "auto"))
             self.assertEqual(d[0]["user_yield"], {"enabled": True, "minutes": 10, "deny": ["x"], "inflight_abort_s": 30})
-            for bad in ({"token": "x"}, {"slots": 0}, {"slots": True}, {"mode": "weird"}, {"user_yield": {"ignore": []}},
+            for bad in ({"token": "x"}, {"slots": 0}, {"slots": True}, {"capacity_mode": "sometimes"}, {"mode": "weird"}, {"user_yield": {"ignore": []}},
                         {"user_yield": {"minutes": 0}}, {"route": "yes"}, {}):
                 with self.assertRaises(ValueError):
                     fset.set_fleet_host("sonic", bad)
