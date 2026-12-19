@@ -118,6 +118,44 @@ def test_pull_seeds_from_an_existing_fleet_store_before_download(tmp_path, monke
     assert not (tmp_path / "stage").exists()
 
 
+def test_manifest_hydrates_over_matching_blobs_with_a_stale_declared_size(tmp_path):
+    hub = tmp_path / "hub"
+    digest, _size = make_model(hub, "qwen3-coder:30b")[0][0]
+    manifest_path = hub / H.manifest_rel("qwen3-coder:30b")
+    doc = json.loads(manifest_path.read_text())
+    doc["config"]["size"] -= 3  # registry metadata can disagree on a tiny config blob
+    text = json.dumps(doc)
+    assert H.blob_ok(H.Node(str(hub)), digest, H.manifest_blobs(text)[0][1])
+    manifest_path.unlink()
+    assert H.hydrate_manifest(H.Node(str(hub)), "qwen3-coder:30b", text) is True
+    assert manifest_path.read_text() == text
+
+
+def test_fetch_registry_manifest_requests_oci_manifest_without_layers(monkeypatch):
+    seen = {}
+    body = json.dumps({"schemaVersion": 2, "config": {"digest": "sha256:" + "a" * 64, "size": 1}, "layers": []})
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return body.encode()
+
+    def urlopen(req, timeout):
+        seen.update(url=req.full_url, accept=req.get_header("Accept"), timeout=timeout)
+        return Response()
+
+    monkeypatch.setattr(H.urllib.request, "urlopen", urlopen)
+    assert H.fetch_registry_manifest("qwen3-coder:30b") == body
+    assert seen["url"] == "https://registry.ollama.ai/v2/library/qwen3-coder/manifests/30b"
+    assert "application/vnd.docker.distribution.manifest.v2+json" in seen["accept"]
+    assert seen["timeout"] == 20
+
+
 def test_sync_copies_blobs_verifies_and_writes_manifest_last(tmp_path):
     hub, host = tmp_path / "hub", tmp_path / "host dir"          # a space in the path on purpose
     digs, text = make_model(hub, "qwen3:4b")

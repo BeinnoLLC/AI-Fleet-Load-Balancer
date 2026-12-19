@@ -225,7 +225,38 @@ def copy_blob(src: Node, dst: Node, digest: str, size: int, log=print):
 
 # ----------------------------------------------------------------------------------------------- planning and syncing
 def blob_ok(node: Node, digest: str, size: int) -> bool:
-    return node.size("blobs/" + blob_name(digest)) == size
+    rel = "blobs/" + blob_name(digest)
+    actual = node.size(rel)
+    if actual == size:
+        return True
+    # Some registry manifests declare a slightly stale size for tiny config
+    # blobs. The digest is authoritative when the size does not match.
+    return actual is not None and node.sha256(rel) == digest_hex(digest)
+
+
+def fetch_registry_manifest(ref: str, timeout=20) -> str:
+    """Fetch an Ollama manifest without downloading any layers."""
+    _host, path, tag = parse_ref(ref)
+    url = f"https://registry.ollama.ai/v2/{path}/manifests/{tag}"
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.docker.distribution.manifest.v2+json,application/vnd.oci.image.manifest.v1+json",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as response:
+        text = response.read().decode("utf-8")
+    manifest_blobs(text)
+    return text
+
+
+def hydrate_manifest(hub: Node, ref: str, text: str) -> bool:
+    """Install a downloaded manifest only when every referenced blob is already present."""
+    try:
+        blobs = manifest_blobs(text)
+    except (ValueError, TypeError, json.JSONDecodeError):
+        return False
+    if any(not blob_ok(hub, digest, size) for digest, size in blobs):
+        return False
+    hub.write_text(manifest_rel(ref), text)
+    return True
 
 
 def plan_models(src: Node, dst: Node, refs, vram_gb=None):
@@ -751,6 +782,22 @@ def cmd_pull(a, log=print):
         missing = [ref for ref in missing if ref not in seeded]
     if seeded:
         log(f"seeded {len(seeded)} model(s) from existing fleet stores before any download")
+    manifest_only = []
+    for ref in list(missing):
+        try:
+            text = fetch_registry_manifest(ref)
+        except Exception as e:  # noqa: BLE001 - a normal full pull remains available
+            log(f"manifest check skipped for {ref}: {e}")
+            continue
+        if hydrate_manifest(hub, ref, text):
+            completed += 1
+            manifest_only.append(ref)
+            missing.remove(ref)
+            log(f"progress {completed}/{total} manifest-only {ref}")
+        else:
+            log(f"manifest checked for {ref}; one or more layers are still missing")
+    if manifest_only:
+        log(f"installed {len(manifest_only)} manifest(s) over existing NAS blobs; no model download was needed")
     if not missing:
         log("NAS hub update complete; no downloads were needed")
         return 0
@@ -797,7 +844,8 @@ def cmd_pull(a, log=print):
     if downloaded:
         seed_rc = cmd_seed(argparse.Namespace(from_store=stage, refs=downloaded, dry_run=False), log)
     log("NAS update summary: " + json.dumps({
-        "present": len(present), "seeded": len(seeded), "downloaded": len(downloaded), "manual_only": len(manual),
+        "present": len(present), "seeded": len(seeded), "manifest_only": len(manifest_only),
+        "downloaded": len(downloaded), "manual_only": len(manual),
         "failed": len(failed), "seed_failed": bool(seed_rc),
     }, sort_keys=True))
     if failed:
