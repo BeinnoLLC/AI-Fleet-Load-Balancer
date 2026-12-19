@@ -583,7 +583,7 @@ def test_toks_controls_are_buttons_not_form_fields():
 def test_settings_tab_still_has_no_native_form_controls():
     html = dashboard_page.DASHBOARD_HTML
     tab = html[html.index('<section id="tab-settings"'):html.index('</section>', html.index('<section id="tab-settings"'))]
-    start = html.index('/* ---------- six-step settings wizard ---------- */')
+    start = html.index('/* ---------- fleet settings ---------- */')
     end = html.index('/* ---------- nodes: servers -> workers ---------- */', start)
     settings = (tab + html[start:end]).lower()
     for bad in ('<input type="text"', "<input type='text'", '<input type="number"',

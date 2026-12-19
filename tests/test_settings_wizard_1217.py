@@ -458,7 +458,7 @@ def test_settings_html_has_live_progress_and_bulk_buttons_and_no_text_inputs():
 
     # Extract the settings tab block roughly (from settings tab marker to end of renderSettings block vicinity not trivial);
     # enforce the zero-input rule on settings-rendering JS/HTML literals by scanning lines that are in the settings functions.
-    start = src.find("/* ---------- six-step settings wizard ---------- */")
+    start = src.find("/* ---------- fleet settings ---------- */")
     end = src.find("/* ---------- nodes: servers -> workers ---------- */")
     assert start != -1 and end != -1 and end > start
     block = src[start:end]
@@ -760,9 +760,15 @@ def test_single_page_settings_exposes_host_access_storage_and_nas_models():
     assert "const w=((SW.wizard||{}).settings)||{}" in nas
     assert "swLivePanel()" in nas
     assert "jobs.slice(0,6).map(swJobRow)" not in nas
+    assert "section.outerHTML=swNasSimple()" in src
+    assert "setHTML(section,swNasSimple())" not in src
     render = src[src.index("function renderSettings()"):src.index("async function swPost(")]
-    assert "setHTML($('#setlist'),swHostConnections()" in render
+    assert "setHTML($('#setlist'),swNasSimple()+swHostConnections()" in render
     assert "swLivePanel()+swHostConnections()" not in render
+    assert "data-jump=\"0\"" in render and "data-jump=\"3\"" in render
+    assert "Active. Heartbeat and Ollama output stream below." in src
+    wizard = open(Path(__file__).resolve().parent.parent / "fleet_settings_wizard.py", encoding="utf-8").read()
+    assert "medianet-models.txt" in wizard and "fleet_refs + medianet_refs" in wizard
 def test_bulk_apply_fitting_changes_real_machine_policy(tmp_path, monkeypatch):
     import json
     monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "fleet-state"))

@@ -3,7 +3,7 @@
 
 The hub is a plain Ollama model store (blobs/ + manifests/) on the NAS, reached over SSH. Hosts never mount the NAS.
   seed  [--from-store PATH] [ref...]   copy models from a local Ollama store into the hub (default: models in models.txt)
-  pull  ref...                         download with a private staging Ollama (OLLAMA_MODELS=staging), then seed the hub
+  pull  ref...                         inventory the hub, download only missing refs with a private staging Ollama, then seed it
   sync  HOST [--dry-run] [ref...]      hub -> HOST's own OLLAMA_MODELS: missing blobs first, manifests last
   fits HOST ref                        exit 1 when the hub proves ref is too big for HOST
   status [HOST]                        what the hub (and HOST) hold of models.txt
@@ -41,6 +41,11 @@ PART = ".model-hub-part"
 GB = 1e9
 CHUNK = 1 << 20
 LOCAL_NAMES = {"", "local", "localhost", "127.0.0.1", "::1"}
+PULL_ATTEMPTS = 3
+PULL_RETRY_DELAYS = (2, 8)
+# A local fine-tune cannot be fetched from a public registry. An NAS update
+# should still complete the rest of the catalogue and report this as manual-only.
+MANUAL_ONLY_REFS = {"medianet-fleet-helper:4b"}
 
 
 # ----------------------------------------------------------------------------------------------- names and manifests
@@ -683,35 +688,104 @@ def cmd_fits(a, log=print):
         return 0
 
 
+def pull_ref(ref: str, env, log=print, run=subprocess.run, sleep=time.sleep,
+             attempts=PULL_ATTEMPTS, timeout=None):
+    """Pull one ref with bounded retries. ``run`` and ``sleep`` are injectable for tests."""
+    attempts = max(1, int(attempts))
+    for attempt in range(1, attempts + 1):
+        if attempt > 1:
+            delay = PULL_RETRY_DELAYS[min(attempt - 2, len(PULL_RETRY_DELAYS) - 1)]
+            log(f"retry {attempt}/{attempts} for {ref} after {delay}s")
+            sleep(delay)
+        try:
+            rc = int(run(["ollama", "pull", ref], env=env, timeout=timeout).returncode)
+        except subprocess.TimeoutExpired:
+            rc = 124
+        except OSError as e:
+            rc = 127
+            log(f"cannot start ollama pull: {e}")
+        if rc == 0:
+            return 0
+        log(f"attempt {attempt}/{attempts} failed for {ref} (exit {rc})")
+    return rc
+
+
 def cmd_pull(a, log=print):
-    """Download into a private staging store with its own short-lived `ollama serve` (never the production daemons), then seed the hub."""
+    """Download only refs missing from the hub, then seed the successfully downloaded refs.
+
+    Present manifests are skipped before the staging server is started. This keeps
+    repeated dashboard updates idempotent and avoids re-downloading the catalogue.
+    """
+    refs = list(dict.fromkeys(a.refs))
+    total = len(refs)
+    hub = hub_node()
+    missing, present, manual = [], [], []
+    completed = 0
+    for ref in refs:
+        parse_ref(ref)
+        if ref in MANUAL_ONLY_REFS:
+            completed += 1
+            manual.append(ref)
+            log(f"progress {completed}/{total} manual-only {ref}")
+        elif hub.read_text(manifest_rel(ref)) is not None:
+            completed += 1
+            present.append(ref)
+            log(f"progress {completed}/{total} present {ref}")
+        else:
+            missing.append(ref)
+    log(f"NAS inventory: {len(present)} present, {len(missing)} missing, {len(manual)} manual-only")
+    if not missing:
+        log("NAS hub update complete; no downloads were needed")
+        return 0
+
     stage = os.path.expanduser(a.staging)
     os.makedirs(stage, exist_ok=True)
     port = "127.0.0.1:11499"
     env = dict(os.environ, OLLAMA_MODELS=stage, OLLAMA_HOST=port)
     srv = subprocess.Popen(["ollama", "serve"], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    downloaded, failed = [], []
     try:
+        ready = False
         for _ in range(60):
             try:
                 urllib.request.urlopen(f"http://{port}/api/tags", timeout=2).read()
+                ready = True
                 break
             except Exception:  # noqa: BLE001
                 time.sleep(1)
-        for index, ref in enumerate(a.refs, 1):
-            parse_ref(ref)
-            log(f"model {index}/{len(a.refs)} pulling {ref}")
-            rc = subprocess.run(["ollama", "pull", ref], env=env).returncode
+        if not ready:
+            raise RuntimeError("private Ollama staging server did not become ready")
+        try:
+            timeout = max(60, int(os.environ.get("FLEET_MODEL_PULL_TIMEOUT_SECONDS", "21600")))
+        except ValueError:
+            timeout = 21600
+        for ref in missing:
+            log(f"pulling {ref}")
+            rc = pull_ref(ref, env, log=log, timeout=timeout)
             if rc:
-                log(f"pull failed: {ref}")
-                return rc
-            log(f"model {index}/{len(a.refs)} pulled {ref}")
+                failed.append(ref)
+                log(f"pull failed after retries: {ref}")
+                continue
+            downloaded.append(ref)
+            completed += 1
+            log(f"progress {completed}/{total} pulled {ref}")
     finally:
         srv.terminate()                                    # only the process we started
         try:
             srv.wait(timeout=20)
         except subprocess.TimeoutExpired:
             srv.kill()
-    return cmd_seed(argparse.Namespace(from_store=stage, refs=a.refs, dry_run=False), log)
+
+    seed_rc = 0
+    if downloaded:
+        seed_rc = cmd_seed(argparse.Namespace(from_store=stage, refs=downloaded, dry_run=False), log)
+    log("NAS update summary: " + json.dumps({
+        "present": len(present), "downloaded": len(downloaded), "manual_only": len(manual),
+        "failed": len(failed), "seed_failed": bool(seed_rc),
+    }, sort_keys=True))
+    if failed:
+        log("NAS update final failures: " + ", ".join(failed))
+    return 1 if failed or seed_rc else 0
 
 
 # ----------------------------------------------------------------------------------------------- config file + nightly run

@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -66,6 +67,39 @@ def test_models_file_parsing(tmp_path):
     assert H.read_models(f) == ["qwen3:4b", "hf.co/unsloth/x-GGUF:Q4_K_M"]
     assert "hf.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF:UD-Q4_K_XL" in H.read_models(ROOT / "fleet" / "models.txt")
     assert "hf.co/unsloth/gpt-oss-20b-GGUF:UD-Q4_K_XL" in H.read_models(ROOT / "fleet" / "models.txt")
+
+
+def test_pull_with_retries_is_bounded_and_reports_each_attempt():
+    results = iter([17, 17, 0])
+    delays, lines = [], []
+
+    def run(*_args, **_kwargs):
+        return types.SimpleNamespace(returncode=next(results))
+
+    rc = H.pull_ref("qwen3:4b", {}, log=lines.append, run=run, sleep=delays.append, attempts=3)
+    assert rc == 0
+    assert delays == [2, 8]
+    assert any("attempt 1/3 failed" in line for line in lines)
+    assert any("retry 3/3" in line for line in lines)
+
+
+def test_pull_skips_hub_manifests_before_starting_staging(tmp_path, monkeypatch):
+    refs = ["qwen3:4b", "medianet-fleet-helper:4b"]
+    present = {H.manifest_rel(refs[0]): "{}"}
+
+    class FakeHub:
+        def read_text(self, rel):
+            return present.get(rel)
+
+    monkeypatch.setattr(H, "hub_node", lambda: FakeHub())
+    monkeypatch.setattr(H.subprocess, "Popen", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("staging must not start")))
+    lines = []
+    rc = H.cmd_pull(types.SimpleNamespace(refs=refs, staging=str(tmp_path / "stage")), log=lines.append)
+    assert rc == 0
+    assert any("progress 1/2 present qwen3:4b" in line for line in lines)
+    assert any("progress 2/2 manual-only medianet-fleet-helper:4b" in line for line in lines)
+    assert any("no downloads were needed" in line for line in lines)
+    assert not (tmp_path / "stage").exists()
 
 
 def test_sync_copies_blobs_verifies_and_writes_manifest_last(tmp_path):

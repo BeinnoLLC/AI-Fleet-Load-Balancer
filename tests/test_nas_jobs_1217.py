@@ -125,6 +125,19 @@ def test_append_log_scrubs_and_job_view_reports_progress(tmp_path):
     assert listed["progress_reported"] is True
 
 
+def test_append_log_removes_ollama_terminal_redraw_noise(tmp_path):
+    jobs = nas.Jobs(tmp_path / "jobs.db")
+    j = jobs.create("update")
+    jobs.append_log(
+        j["id"],
+        "\x1b[?2026h\x1b[?25lpulling 3d0b7905: 46% \x1b[K\r\x1b[1Gpulling manifest \x1b[K\x1b[?25h",
+    )
+    line = jobs.get_logs(j["id"], limit=1)[0]["line"]
+    assert "\x1b" not in line and "\r" not in line
+    assert "pulling 3d0b7905: 46%" in line
+    assert "pulling manifest" in line
+
+
 def test_interrupted_and_duplicate_jobs_are_terminalized(tmp_path):
     jobs = nas.Jobs(tmp_path / "jobs.db")
     first = jobs.create("update")
