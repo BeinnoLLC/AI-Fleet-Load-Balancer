@@ -1152,7 +1152,12 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             seed_sources = []
             for host in configured_model_stores():
                 try:
-                    source = model_hub.host_node(host).spec
+                    # Store keys are dashboard machine names (raider,
+                    # vulcan-g0, ...). Resolve those to their fleet IP first;
+                    # SSHing to the display name can wait for DNS on every
+                    # update even though the fleet already knows the address.
+                    address = _connection_host(_machine_name(host))
+                    source = model_hub.host_node(address).spec
                     if source not in seed_sources:
                         seed_sources.append(source)
                 except Exception:  # noqa: BLE001 - an unavailable source is not fatal

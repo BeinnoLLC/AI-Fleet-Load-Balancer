@@ -39,7 +39,7 @@ TSTORE="$TR"
 STORE_CANDIDATES=(
   "$VOL/llm-models"
   "$VOL/relocated/llm-models"
-  "/media/hazemhagrass/Master/llm-models"
+  "/media/hazemhagrass/Master/AI/ollama"
   "/usr/share/ollama/.ollama/models"
 )
 store_of() { # store_of HOST — first candidate whose manifests/ exists on that host
