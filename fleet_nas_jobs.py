@@ -24,11 +24,22 @@ TRANSITIONS = {"queued": {"running", "failed"}, "running": {"done", "failed"}, "
 ACTIVE_STATES = ("queued", "running")
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}(?::g(?:0|[1-9][0-9]{0,2}))?$")
 IP_RE = re.compile(r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::g[0-9]+)?$")
+ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+ANSI_OSC_RE = re.compile(r"\x1b\][^\x07]*(?:\x07|\x1b\\)")
+TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
 def scrub_text(value, limit=500):
     """Remove common credential forms before text reaches storage or an API."""
     text = str(value or "")
+    # Ollama renders a terminal dashboard with ANSI control sequences and
+    # carriage-return redraws. Persist the useful text instead of storing that
+    # noise in the job database and sending it back to the browser forever.
+    text = ANSI_OSC_RE.sub("", text)
+    text = ANSI_CSI_RE.sub("", text)
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = TERMINAL_CONTROL_RE.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text)
     text = re.sub(r"(?i)\b[A-Za-z0-9._-]+:[^@\s]+@", "[hidden]@", text)
     text = re.sub(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[hidden]", text)
     text = re.sub(

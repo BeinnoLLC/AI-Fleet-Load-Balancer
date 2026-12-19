@@ -142,7 +142,7 @@ def test_explicit_defaults_preload_with_usage_disabled(tmp_path):
 def test_dashboard_settings_controls():
     html = dashboard_page.DASHBOARD_HTML
     tab = html[html.index('<section id="tab-settings"'):html.index('</section>', html.index('<section id="tab-settings"'))]
-    start = html.index('/* ---------- six-step settings wizard ---------- */')
+    start = html.index('/* ---------- fleet settings ---------- */')
     end = html.index('/* ---------- nodes: servers -> workers ---------- */', start)
     settings = (tab + html[start:end]).lower()
     for bad in ('<input type="text"', "<input type='text'", '<input type="number"', "<input type='number'", '<textarea'):

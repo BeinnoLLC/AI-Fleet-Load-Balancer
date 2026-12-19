@@ -1134,11 +1134,15 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
 
         if job["kind"] == "update":
             log("starting NAS hub update")
-            refs = fleet_settings.read_models_txt()
+            from fleet import model_hub
+            fleet_refs = fleet_settings.read_models_txt()
+            medianet_path = Path(__file__).resolve().parent / "fleet" / "medianet-models.txt"
+            medianet_refs = model_hub.read_models(medianet_path) if medianet_path.exists() else []
+            refs = list(dict.fromkeys(fleet_refs + medianet_refs))
             if not refs:
                 raise RuntimeError("no models configured in models.txt")
             refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in refs]
-            log(f"updating {len(refs)} model(s) on NAS hub")
+            log(f"updating {len(refs)} model(s) on NAS hub ({len(fleet_refs)} fleet, {len(medianet_refs)} Medianet PC)")
             hub_spec = configured_hub_spec()
             env = dict(os.environ)
             env["FLEET_MODEL_HUB"] = hub_spec
@@ -1151,15 +1155,38 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             messages = queue.Queue()
 
             def read_output():
+                buffer = ""
+
+                def emit(value):
+                    clean = fleet_nas_jobs.scrub_text(value, limit=1000).strip()
+                    if clean:
+                        messages.put(clean)
+
                 try:
-                    for line in proc.stdout:
-                        messages.put(line.rstrip())
+                    while True:
+                        chunk = proc.stdout.read(4096)
+                        if not chunk:
+                            break
+                        buffer += chunk
+                        # Ollama redraws progress with CR and ANSI controls. Split
+                        # both forms so the dashboard receives current output
+                        # instead of one enormous line when the process exits.
+                        parts = re.split(r"[\r\n]+", buffer)
+                        buffer = parts.pop()
+                        for part in parts:
+                            emit(part)
+                    emit(buffer)
                 finally:
                     messages.put(None)
 
             import threading
             threading.Thread(target=read_output, daemon=True, name="nas-update-output").start()
-            deadline = time.monotonic() + 86400
+            try:
+                deadline_seconds = max(60, int(os.environ.get("FLEET_NAS_UPDATE_TIMEOUT_SECONDS", "43200")))
+            except ValueError:
+                deadline_seconds = 43200
+            started_at = time.monotonic()
+            deadline = started_at + deadline_seconds
             completed = 0
             last_line = "starting model download"
             while True:
@@ -1171,8 +1198,8 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
                             os.killpg(proc.pid, 15)
                         except OSError:
                             proc.terminate()
-                        raise subprocess.TimeoutExpired(proc.args, 86400)
-                    elapsed = int(time.monotonic() - (deadline - 86400))
+                        raise subprocess.TimeoutExpired(proc.args, deadline_seconds)
+                    elapsed = int(time.monotonic() - started_at)
                     log(f"NAS update still running: {completed}/{len(refs)} models completed, {elapsed}s elapsed")
                     continue
                 if line is None:
@@ -1182,24 +1209,30 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
                     continue
                 last_line = line[-500:]
                 log(line)
-                lowered = line.lower()
-                if " pulled " in lowered:
-                    completed += 1
+                match = re.match(r"progress\s+(\d+)/(\d+)", line, re.IGNORECASE)
+                if match:
+                    completed = min(len(refs), int(match.group(1)))
                     progress(round(100.0 * completed / max(1, len(refs)), 1))
                 if time.monotonic() >= deadline:
                     try:
                         os.killpg(proc.pid, 15)
                     except OSError:
                         proc.terminate()
-                    raise subprocess.TimeoutExpired(proc.args, 86400)
+                    raise subprocess.TimeoutExpired(proc.args, deadline_seconds)
             returncode = proc.wait(timeout=10)
             if returncode:
                 raise RuntimeError("model_hub update failed: " + last_line)
-            from fleet import model_hub
             hub = model_hub.Node(hub_spec, getattr(model_hub, "hub_ssh_opts", model_hub.ssh_opts)())
-            outcomes = [{"ref": ref, "state": "available" if hub.read_text(model_hub.manifest_rel(ref)) else "missing"}
-                        for ref in refs]
-            missing = [row["ref"] for row in outcomes if row["state"] != "available"]
+            outcomes = []
+            for ref in refs:
+                if hub.read_text(model_hub.manifest_rel(ref)):
+                    state = "available"
+                elif ref in model_hub.MANUAL_ONLY_REFS:
+                    state = "manual-required"
+                else:
+                    state = "missing"
+                outcomes.append({"ref": ref, "state": state})
+            missing = [row["ref"] for row in outcomes if row["state"] == "missing"]
             if missing:
                 raise RuntimeError("update completed without hub manifests for: " + ", ".join(missing))
             log("NAS hub update complete")
