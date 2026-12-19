@@ -516,6 +516,7 @@ def build_models_overview(devices=None, strata=None):
                     row["fit"] = allowed if isinstance(size, (int, float)) and not isinstance(size, bool) and size > 0 \
                         and isinstance(total, (int, float)) and not isinstance(total, bool) and total > 0 else None
                     row["fit_reason"] = reason
+                    row["enabled"] = host_models.model_enabled(device, name)
                     card_models.append(row)
                     if name and name not in seen_models:
                         seen_models[name] = {"name": name, **classify_model_source(name)}
@@ -809,11 +810,176 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
         gpu = state.get("gpu")
         devices = gpu.snapshot() if gpu else []
         data = build_models_overview(devices, fleet_settings.strata_info())
+        # A PC detected by the site remains configurable after it goes offline or
+        # moves networks. The controller's matrix carries the last known group and
+        # VRAM; use its shared-group inventory as the model card until telemetry
+        # returns. No per-PC store is created or assumed.
+        if matrix_fn is not None:
+            try:
+                matrix = await matrix_fn()
+                cols = matrix.get("_cols") or matrix.get("columns") or []
+                present = {str(row.get("gpu_name") or "").split(":", 1)[0].strip() for row in data["devices"]}
+                by_device = {}
+                for row in data["devices"]:
+                    by_device.setdefault(row.get("device"), []).append(row)
+                groups = {row.get("group"): row for row in cols if row.get("kind") == "cafe"}
+                for col in cols:
+                    if col.get("kind") != "cafe_pc" or not col.get("pc") or col.get("pc") in present:
+                        continue
+                    node = str(col.get("node") or (site_node_fn() if site_node_fn else "medianet-vm"))
+                    group = groups.get(col.get("group")) or {}
+                    template = next((row for row in data["devices"]
+                                     if row.get("device") == node and str(row.get("gpu_name") or "").startswith(
+                                         str(group.get("pcs") or "").split("-", 1)[0] + ":")), None)
+                    used_indices = [int(row.get("gpu_index")) for row in by_device.get(node, [])
+                                    if isinstance(row.get("gpu_index"), int) and not isinstance(row.get("gpu_index"), bool)]
+                    index = max(used_indices, default=-1) + 1
+                    base = dict(template or {})
+                    base.update({
+                        "device": node,
+                        "gpu_index": index,
+                        "gpu_collected": col.get("vram_mb") is not None,
+                        "gpu_name": f"{col['pc']}: {col.get('gpu') or 'GPU details not collected'}",
+                        "vram_total_mb": col.get("vram_mb") if col.get("vram_mb") is not None else NOT_COLLECTED,
+                        "vram_used_mb": NOT_COLLECTED,
+                        "installed_models": base.get("installed_models") or [],
+                        "loaded_models": [],
+                        "source": "shared Medianet group (last detected PC)",
+                        "observed_at": col.get("restart") or NOT_COLLECTED,
+                    })
+                    data["devices"].append(base)
+                    by_device.setdefault(node, []).append(base)
+                    present.add(col["pc"])
+            except Exception:
+                # Persistence is an enhancement; a temporary matrix failure must not hide live telemetry.
+                pass
         for card in data["devices"]:
             installed = card["installed_models"] if isinstance(card["installed_models"], list) else []
             card["suggestions"] = fleet_pins.suggestions(
                 {"vram_total_mb": card["vram_total_mb"]}, installed)
         return data
+
+    def find_card(ov, host, gpu):
+        card = next((row for row in (ov.get("devices") or [])
+                     if row.get("device") == host and row.get("gpu_index") == gpu), None)
+        if card is None:
+            raise ValueError("host/GPU not found")
+        return card
+
+    async def medianet_shared_target(card):
+        """Map a controller GPU card to the shared cafe group that actually stores its models."""
+        name = str(card.get("gpu_name") or "")
+        pc = name.split(":", 1)[0].strip()
+        if not pc:
+            raise ValueError("Medianet PC name not reported for this GPU")
+        if matrix_fn is None:
+            raise ValueError("Medianet model matrix unavailable")
+        matrix = await matrix_fn()
+        cols = matrix.get("_cols") or matrix.get("columns") or []
+        col = next((row for row in cols if row.get("kind") == "cafe_pc" and row.get("pc") == pc), None)
+        if col is None:
+            raise ValueError(f"unknown Medianet PC {pc!r}")
+        if col.get("own"):
+            raise ValueError(f"{pc} has its own model set; return it to its shared group before applying fit models")
+        group = str(col.get("group") or "")
+        if not group:
+            raise ValueError(f"shared model group not reported for {pc}")
+        return pc, str(col.get("node") or (site_node_fn() if site_node_fn else "medianet-vm")), group
+
+    def queue_shared_profile(node, group, add, remove):
+        f = fleet_state_fn() if fleet_state_fn else None
+        if f is None:
+            raise ValueError("Medianet controller unavailable")
+        commands = []
+        for action, refs in (("add", add), ("remove", remove)):
+            for ref in refs:
+                command = f.queue_command(node, "profile_model",
+                                          {"action": action, "profile": group, "model": ref},
+                                          3600, by="settings-fit")
+                commands.append(command)
+        return commands
+
+    def record_toggles(host, gpu, enabled_refs, disabled_refs):
+        for ref in enabled_refs:
+            set_gpu_toggle(db_path, host, gpu, ref, True)
+        for ref in disabled_refs:
+            set_gpu_toggle(db_path, host, gpu, ref, False)
+
+    async def apply_model_action(host, gpu, action, requested_models=None):
+        if not isinstance(host, str) or not host.strip():
+            raise ValueError("host must be a non-empty string")
+        if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0:
+            raise ValueError("gpu must be an integer >= 0")
+        if action not in ("enable_fitting", "disable_all", "apply_fitting"):
+            raise ValueError("action must be enable_fitting, disable_all or apply_fitting")
+        ov = await overview()
+        try:
+            card = find_card(ov, host.strip(), gpu)
+        except ValueError:
+            # Older callers may post an explicit list before telemetry is available.
+            # Preserve that API without making the toggle table authoritative: the
+            # requested refs still update the real host policy.
+            refs = requested_models if isinstance(requested_models, list) else []
+            try:
+                refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in refs]
+            except ValueError as exc:
+                raise ValueError("host/GPU not found and no valid models[] fallback was supplied") from exc
+            if not refs:
+                raise ValueError("host/GPU not found")
+            if action == "apply_fitting":
+                raise ValueError("live GPU fit telemetry is required for apply_fitting")
+            machine = host_models.machine_of(host.strip())
+            changed, detail = host_models.set_enabled_many(machine, refs, action == "enable_fitting")
+            record_toggles(host.strip(), gpu, refs if action == "enable_fitting" else [], refs if action == "disable_all" else [])
+            return {"scope": "machine_policy", "machine": machine, "changed": changed, **detail,
+                    "updated": len(refs)}
+        installed = [str(row.get("name") or row.get("model") or "") for row in card.get("installed_models") or []
+                     if isinstance(row, dict) and (row.get("name") or row.get("model"))]
+        fitting = [str(row.get("name") or row.get("model") or "") for row in card.get("installed_models") or []
+                   if isinstance(row, dict) and row.get("fit") is True and (row.get("name") or row.get("model"))]
+        if not installed:
+            raise ValueError("no installed models reported for this GPU")
+        enable = fitting if action in ("enable_fitting", "apply_fitting") else []
+        disable = installed if action == "disable_all" else (sorted(set(installed) - set(fitting)) if action == "apply_fitting" else [])
+
+        gpu_state = state.get("gpu")
+        controller = site_node_fn() if site_node_fn else "medianet-vm"
+        is_medianet = host.strip() == controller or isinstance((getattr(gpu_state, "state", {}) or {}).get(host.strip()), dict) and \
+            isinstance(((getattr(gpu_state, "state", {}) or {}).get(host.strip()) or {}).get("members"), list)
+        if is_medianet:
+            pc, node, group = await medianet_shared_target(card)
+            # The shared group already contains these installed models. Applying
+            # fit removes what is too large without queueing dozens of redundant
+            # add operations; individual switches can add a NAS model later.
+            commands = queue_shared_profile(node, group, enable if action != "apply_fitting" else [], disable)
+            record_toggles(host.strip(), gpu, enable, disable)
+            return {"scope": "shared_group", "pc": pc, "group": group,
+                    "queued": len(commands), "commands": commands}
+
+        machine = host_models.machine_of(host.strip())
+        if action == "apply_fitting":
+            # A split GPU host (Vulcan g0/g1) shares one model store and one
+            # machine policy. Use the union of what fits any card in that machine
+            # so applying on one card never disables a model the other can serve.
+            machine_cards = [row for row in ov.get("devices") or []
+                             if isinstance(row.get("device"), str) and host_models.machine_of(row["device"]) == machine]
+            installed = sorted({str(row.get("name") or row.get("model") or "")
+                                for group_card in machine_cards
+                                for row in group_card.get("installed_models") or []
+                                if isinstance(row, dict) and (row.get("name") or row.get("model"))})
+            fitting = sorted({str(row.get("name") or row.get("model") or "")
+                              for group_card in machine_cards
+                              for row in group_card.get("installed_models") or []
+                              if isinstance(row, dict) and row.get("fit") is True and (row.get("name") or row.get("model"))})
+            changed, detail = host_models.apply_enabled_set(machine, fitting, installed)
+            scope = "machine_policy"
+        else:
+            refs = enable if action == "enable_fitting" else disable
+            changed, detail = host_models.set_enabled_many(machine, refs, action == "enable_fitting")
+            scope = "machine_policy"
+        record_toggles(host.strip(), gpu, enable, disable)
+        return {"scope": scope, "machine": machine, "changed": changed, **detail,
+                "updated": len(enable) + len(disable)}
 
     fleet_gpu_defaults.register(app, db_path, refuse, audit, overview, body, bad_json, read_refuse=read_refuse)
 
@@ -921,16 +1087,11 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
                 index = card.get("index") if isinstance(card, dict) else None
                 if isinstance(index, int) and not isinstance(index, bool) and index >= 0:
                     targets[f"{name}:g{index}"] = {"kind": "host", "store_target": name, "gpu_index": index}
-        # Cafe PCs are admitted only from the controller's reported member
-        # inventory. Names that merely look like Medianet PCs are not trusted.
-        # FleetMonitor stores pushed controller members on its live state
-        # entry; snapshot() intentionally exposes only host-level fields.
-        members = ((gpu.state.get(controller) or {}).get("members") or []) if gpu else []
+        # Medianet PCs consume the shared cafe group profiles. They are valid
+        # routing and fit-application targets, but never NAS push destinations:
+        # copying a model into a per-PC store would duplicate shared data and
+        # contradict the site's shared-model design.
         targets.pop(controller, None)
-        for member in members:
-            pc = member.get("name") if isinstance(member, dict) else None
-            if allowed_name(pc):
-                targets[pc] = {"kind": "medianet_pc", "via_controller": True, "pc": pc}
         return targets
 
     @app.get("/gpu/settings/nas/catalog")
@@ -1000,21 +1161,6 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
             progress(100)
             return {"outcomes": outcomes, "work": "model_hub pull completed"}
         meta = fleet_nas_jobs.validate_target(target, known_nas_targets()) if target else None
-        if meta and meta.get("kind") == "medianet_pc":
-            models = [fleet_nas_jobs.validate_model_ref(model) for model in job["models"]]
-            f = fleet_state_fn() if fleet_state_fn else None
-            if f is None:
-                raise RuntimeError("Medianet controller unavailable")
-            pc = meta.get("pc") or target
-            log(f"queueing {len(models)} model(s) via Medianet controller for {pc}")
-            for i, model in enumerate(models):
-                f.queue_command(site_node_fn() if site_node_fn else "medianet-vm", "profile_model",
-                                {"action": "add", "profile": f"pc-{pc}", "model": model},
-                                3600, by="settings-nas")
-                log(f"queued model {model} for {pc}")
-                progress((i + 1) * 100 / max(1, len(models)))
-            log("Medianet controller queue complete")
-            return {"queued_via": "medianet-vm"}
         from fleet import model_hub
         stores = configured_model_stores()
         store_target = meta.get("store_target") or target
@@ -1099,12 +1245,41 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
         data = await body(request)
         if data is None:
             return bad_json("JSON body required")
+        enabled = data.get("enabled")
+        if not isinstance(enabled, bool):
+            return bad_json("enabled must be boolean")
         try:
-            toggle = set_gpu_toggle(db_path, data.get("host"), data.get("gpu"), data.get("model"), data.get("enabled"))
-        except (ValueError, TypeError) as e:
-            return bad_json(str(e))
-        audit(request, f"gpu model toggle {toggle['host']}:{toggle['gpu']} {toggle['model']} enabled={toggle['enabled']}")
-        return {"ok": True, "toggle": toggle}
+            ref = fleet_nas_jobs.validate_model_ref(data.get("model"))
+            action = "enable_fitting" if enabled else "disable_all"
+            ov = await overview()
+            host = str(data.get("host") or "").strip()
+            gpu_state = state.get("gpu")
+            controller = site_node_fn() if site_node_fn else "medianet-vm"
+            entry = (getattr(gpu_state, "state", {}) or {}).get(host) if gpu_state else None
+            is_medianet = host == controller or isinstance(entry, dict) and isinstance(entry.get("members"), list)
+            try:
+                card = find_card(ov, host, data.get("gpu"))
+            except ValueError:
+                if is_medianet:
+                    raise
+                card = None
+            if is_medianet:
+                if card is None:
+                    raise ValueError("Medianet PC card not found")
+                pc, node, group = await medianet_shared_target(card)
+                commands = queue_shared_profile(node, group, [ref] if enabled else [], [] if enabled else [ref])
+                record_toggles(host, int(data["gpu"]), [ref] if enabled else [], [] if enabled else [ref])
+                result = {"scope": "shared_group", "pc": pc, "group": group,
+                          "queued": len(commands), "commands": commands}
+            else:
+                machine = host_models.machine_of(host)
+                changed, detail = host_models.set_enabled_many(machine, [ref], enabled)
+                record_toggles(host, int(data["gpu"]), [ref] if enabled else [], [] if enabled else [ref])
+                result = {"scope": "machine_policy", "machine": machine, "changed": changed, **detail}
+        except (ValueError, TypeError, host_models.PolicyConflict) as e:
+            return bad_json(str(e), 409 if isinstance(e, host_models.PolicyConflict) else 400)
+        audit(request, f"gpu model toggle {host}:{data['gpu']} {ref} enabled={enabled} scope={result['scope']}")
+        return {"ok": True, "toggle": set_gpu_toggle(db_path, host, int(data["gpu"]), ref, enabled), **result}
 
     @app.post("/gpu/settings/gpu-models/bulk")
     async def gpu_models_bulk(request: Request):
@@ -1114,35 +1289,12 @@ def register(app, state, events, db_path, refuse, who=None, matrix_fn=None, flee
         data = await body(request)
         if data is None:
             return bad_json("JSON body required")
-        host = data.get("host")
-        gpu = data.get("gpu")
-        action = data.get("action")
-        models = data.get("models")
-        if not isinstance(host, str) or not host.strip():
-            return bad_json("host must be a non-empty string")
-        if isinstance(gpu, bool) or not isinstance(gpu, int) or gpu < 0:
-            return bad_json("gpu must be an integer >= 0")
-        if action not in ("enable_fitting", "disable_all"):
-            return bad_json("action must be enable_fitting or disable_all")
-        if not isinstance(models, list):
-            return bad_json("models must be a list")
         try:
-            refs = [fleet_nas_jobs.validate_model_ref(ref) for ref in models]
-        except ValueError as e:
-            return bad_json(str(e))
-        enabled = action == "enable_fitting"
-        # Apply toggles atomically in one transaction.
-        now = time.time()
-        with sqlite3.connect(str(db_path)) as c:
-            c.execute("BEGIN")
-            for ref in refs:
-                c.execute("""INSERT INTO gpu_model_toggles(host, gpu, model, enabled, updated_at)
-                             VALUES(?,?,?,?,?)
-                             ON CONFLICT(host, gpu, model) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at""",
-                          (host.strip(), int(gpu), ref, 1 if enabled else 0, now))
-            c.commit()
-        audit(request, f"gpu model bulk {action} {host}:{gpu} count={len(refs)}")
-        return {"ok": True, "updated": len(refs), "toggles": list_gpu_toggles(db_path)}
+            result = await apply_model_action(data.get("host"), data.get("gpu"), data.get("action"), data.get("models"))
+        except (ValueError, TypeError, host_models.PolicyConflict) as e:
+            return bad_json(str(e), 409 if isinstance(e, host_models.PolicyConflict) else 400)
+        audit(request, f"gpu model bulk {data.get('action')} {data.get('host')}:{data.get('gpu')} scope={result['scope']}")
+        return {"ok": True, **result, "toggles": list_gpu_toggles(db_path)}
 
     @app.get("/gpu/settings/nas/autoupdate")
     async def nas_autoupdate_get(request: Request):

@@ -78,8 +78,8 @@ def validate_target(target, known_targets):
     if target not in known_targets:
         raise ValueError("unknown target")
     meta = known_targets[target]
-    if meta.get("kind") == "medianet_pc" and not meta.get("via_controller"):
-        raise ValueError("Medianet targets must be routed via the controller")
+    if meta.get("kind") == "medianet_pc":
+        raise ValueError("Medianet PCs use shared model profiles and cannot be NAS push targets")
     return meta
 
 

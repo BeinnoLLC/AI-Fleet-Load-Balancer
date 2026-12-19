@@ -303,8 +303,8 @@ def test_nas_targets_come_from_hosts_gpus_and_controller_inventory(tmp_path, mon
                 fleet_state_fn=lambda: None, site_node_fn=lambda: "medianet-vm")
     rows = TestClient(app).get("/gpu/settings/nas/targets").json()["targets"]
     ids = {row["id"] for row in rows}
-    assert ids == {"raider", "raider:g0", "offline-host", "medianet4"}
-    assert next(row for row in rows if row["id"] == "medianet4")["via_controller"] is True
+    assert ids == {"raider", "raider:g0", "offline-host"}
+    assert "medianet4" not in ids
 
 
 def test_get_endpoints_use_the_read_guard(tmp_path):
@@ -740,7 +740,75 @@ def test_single_page_settings_exposes_host_access_storage_and_nas_models():
     for marker in ("sw-host-card", "swq-cred-user", "sw-cred-test", "sw-cred-save",
                    "swq-host-root", "sw-save-roots", "host_model_roots",
                    "/gpu/settings/nas/catalog", "Shared NAS models",
-                   "Auto-set all recommended", "Show all fleet models"):
+                   "Auto-set all recommended", "Show all fleet models",
+                   "Apply fit models to PC", "sw-save-toast", "swRunSave"):
         assert marker in src, marker
     nas = src[src.index("function swNasSimple()"):src.index("function renderSettings()")]
     assert "const w=((SW.wizard||{}).settings)||{}" in nas
+def test_bulk_apply_fitting_changes_real_machine_policy(tmp_path, monkeypatch):
+    import json
+    monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "fleet-state"))
+
+    class Gpu:
+        state = {}
+
+        def snapshot(self):
+            return [{
+                "name": "edge",
+                "gpus": [{"index": 0, "name": "GPU", "memory_total_mb": 8192}],
+                "models": [{"name": "small:latest", "size": 1_000_000_000},
+                           {"name": "large:latest", "size": 7_000_000_000}],
+            }]
+
+    app = FastAPI()
+    sw.register(app, {"gpu": Gpu()}, None, tmp_path / "state.db", lambda request: None)
+    response = TestClient(app).post("/gpu/settings/gpu-models/bulk", json={
+        "host": "edge", "gpu": 0, "action": "apply_fitting",
+    })
+    assert response.status_code == 200, response.text
+    assert response.json()["scope"] == "machine_policy"
+    import host_models
+    policy = json.loads(open(host_models.writable_path("host-models.json"), encoding="utf-8").read())
+    assert "large:latest" in policy["machines"]["edge"]["disable"]
+    assert "small:latest" not in policy["machines"]["edge"]["disable"]
+
+
+def test_medianet_fit_application_uses_shared_group_not_pc_store(tmp_path, monkeypatch):
+    monkeypatch.setenv("FLEET_STATE_DIR", str(tmp_path / "fleet-state"))
+    queued = []
+
+    class FleetState:
+        def queue_command(self, node, op, args, ttl, **kwargs):
+            queued.append((node, op, args, ttl, kwargs))
+            return {"id": f"cmd-{len(queued)}"}
+
+    class Gpu:
+        state = {"medianet-vm": {"members": [{"name": "medianet4"}]}}
+
+        def snapshot(self):
+            return [{
+                "name": "medianet-vm",
+                "gpus": [{"index": 0, "name": "medianet4: NVIDIA GeForce GTX 1650", "memory_total_mb": 4096}],
+                "models": [{"name": "small:latest", "size": 500_000_000},
+                           {"name": "large:latest", "size": 3_500_000_000}],
+            }]
+
+    async def matrix():
+        return {"_cols": [
+            {"kind": "cafe", "id": "cafe-1660", "group": "1660", "node": "medianet-vm", "pcs": "medianet1-5"},
+            {"kind": "cafe_pc", "pc": "medianet4", "group": "1660", "node": "medianet-vm", "own": False},
+        ]}
+
+    app = FastAPI()
+    sw.register(app, {"gpu": Gpu()}, None, tmp_path / "state.db", lambda request: None,
+                matrix_fn=matrix, fleet_state_fn=lambda: FleetState(), site_node_fn=lambda: "medianet-vm")
+    response = TestClient(app).post("/gpu/settings/gpu-models/bulk", json={
+        "host": "medianet-vm", "gpu": 0, "action": "apply_fitting",
+    })
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["scope"] == "shared_group" and body["group"] == "1660"
+    assert queued and all(command[2]["profile"] == "1660" for command in queued)
+    assert all(command[2]["profile"] != "pc-medianet4" for command in queued)
+    assert {command[2]["action"] for command in queued} == {"remove"}
+    assert [command[2]["model"] for command in queued] == ["large:latest"]

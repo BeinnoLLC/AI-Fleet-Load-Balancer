@@ -379,6 +379,108 @@ def set_enabled(machine, model, enabled: bool, path=None) -> tuple[bool, dict]:
     return _modify(f, path)
 
 
+def set_enabled_many(machine, models, enabled: bool, path=None) -> tuple[bool, dict]:
+    """Atomically enable or disable several concrete model refs on one machine.
+
+    This is the policy operation behind Settings' GPU bulk controls. A fitting
+    model disabled by an operator glob is reported before any change is made;
+    this helper never edits or bypasses a glob.
+    """
+    if not isinstance(models, (list, tuple)):
+        raise ValueError("models must be a list")
+    names = []
+    seen = set()
+    for model in models:
+        n = norm(model)
+        if not n or _GLOB.search(n):
+            raise ValueError(f"bad model name {model!r}")
+        if n not in seen:
+            seen.add(n)
+            names.append(n)
+
+    def f(data):
+        r = _machine_rule(data, machine)
+        out = {"added": [], "removed": []}
+        if enabled:
+            blocked = []
+            for n in names:
+                keep = [p for p in r["disable"] if _pattern(p) != n]
+                globs = [p for p in keep if fnmatch.fnmatchcase(n, _pattern(p))]
+                if globs:
+                    blocked.append((n, globs[0]))
+            if blocked:
+                n, rule = blocked[0]
+                raise PolicyConflict(
+                    f"{n} is disabled on {str(machine).lower()} by the rule {rule!r}: change that rule in Settings "
+                    "(the dashboard never edits a glob for you)",
+                    rule,
+                )
+            for n in names:
+                old = list(r["disable"])
+                r["disable"] = [p for p in r["disable"] if _pattern(p) != n]
+                for p in old:
+                    if _pattern(p) == n:
+                        out["removed"].append(("disable", p))
+                if not any(fnmatch.fnmatchcase(n, _pattern(p)) for p in r["enable"]):
+                    r["enable"].append(n)
+                    out["added"].append(("enable", n))
+        else:
+            existing = {_pattern(p) for p in r["disable"]}
+            for n in names:
+                if n not in existing:
+                    r["disable"].append(n)
+                    existing.add(n)
+                    out["added"].append(("disable", n))
+        return out
+    return _modify(f, path)
+
+
+def apply_enabled_set(machine, enabled_models, catalogue, path=None) -> tuple[bool, dict]:
+    """Atomically make ``catalogue`` follow ``enabled_models`` for one machine.
+
+    Installed models that do not fit are disabled by exact rule; fitting models
+    are enabled by removing an exact disable. Operator globs remain authoritative.
+    """
+    if not isinstance(enabled_models, (list, tuple)) or not isinstance(catalogue, (list, tuple)):
+        raise ValueError("enabled_models and catalogue must be lists")
+    desired = {norm(m) for m in enabled_models if norm(m)}
+    known = {norm(m) for m in catalogue if norm(m)}
+    disabled = known - desired
+
+    def f(data):
+        r = _machine_rule(data, machine)
+        out = {"enabled": [], "disabled": [], "kept_disabled_by_rule": []}
+        blocked = []
+        for n in sorted(desired):
+            keep = [p for p in r["disable"] if _pattern(p) != n]
+            globs = [p for p in keep if fnmatch.fnmatchcase(n, _pattern(p))]
+            if globs:
+                blocked.append((n, globs[0]))
+        if blocked:
+            n, rule = blocked[0]
+            raise PolicyConflict(
+                f"{n} is disabled on {str(machine).lower()} by the rule {rule!r}: change that rule in Settings "
+                "(the dashboard never edits a glob for you)",
+                rule,
+            )
+        for n in sorted(desired):
+            r["disable"] = [p for p in r["disable"] if _pattern(p) != n]
+            if not any(fnmatch.fnmatchcase(n, _pattern(p)) for p in r["enable"]):
+                r["enable"].append(n)
+            out["enabled"].append(n)
+        exact = {_pattern(p) for p in r["disable"]}
+        for n in sorted(disabled):
+            globs = [p for p in r["disable"] if fnmatch.fnmatchcase(n, _pattern(p))]
+            if globs:
+                out["kept_disabled_by_rule"].append({"model": n, "rule": globs[0]})
+            elif n not in exact:
+                r["disable"].append(n)
+                exact.add(n)
+            out["disabled"].append(n)
+        return out
+    return _modify(f, path)
+
+
 def set_pin(machine, model, digest, path=None) -> tuple[bool, dict]:
     """Pin a model to a digest on a machine (digest None/"" = unpin)."""
     n = norm(model)
@@ -476,6 +578,11 @@ def model_enabled(host_name, model) -> bool:
         return _default.model_enabled(host_name, model)
     except Exception:                              # noqa: BLE001 - never let routing break on this
         return True
+
+
+def machine_of(host) -> str:
+    """Public host-to-machine mapping used by Settings policy writes."""
+    return _default.machine_of(host)
 
 
 def enabled_models(machine, catalogue) -> list:

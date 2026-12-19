@@ -49,18 +49,19 @@ def test_errors_and_events_scrub_credentials(tmp_path):
     assert "[hidden]" in rendered
 
 
-def test_target_validation_and_medianet_controller():
+def test_target_validation_rejects_medianet_pcs_as_nas_targets():
     known = {"raider": {"kind": "host"}, "medianet4": {"kind": "medianet_pc", "via_controller": True},
              "medianet5": {"kind": "medianet_pc", "via_controller": False}}
     assert nas.validate_target("raider", known)["kind"] == "host"
-    assert nas.validate_target("medianet4", known)["via_controller"]
     with pytest.raises(ValueError, match="unknown"):
         nas.validate_target("other", known)
     with pytest.raises(ValueError, match="forbidden"):
         nas.validate_target("192.168.1.211", known)
     with pytest.raises(ValueError, match="forbidden"):
         nas.validate_target("10.0.0.8", {"10.0.0.8": {"kind": "host"}})
-    with pytest.raises(ValueError, match="controller"):
+    with pytest.raises(ValueError, match="shared model profiles"):
+        nas.validate_target("medianet4", known)
+    with pytest.raises(ValueError, match="shared model profiles"):
         nas.validate_target("medianet5", known)
 
 

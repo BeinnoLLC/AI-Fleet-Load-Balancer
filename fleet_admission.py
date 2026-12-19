@@ -442,6 +442,19 @@ def controller_members(members: list, model: Optional[str], size_gb: Optional[fl
     return slots, gpus, skipped
 
 
+def usable_gpu_count(row: dict, hot_c: float) -> int:
+    """GPUs that are currently cool enough to contribute admission slots."""
+    count = 0
+    for gpu in row.get("gpus") or []:
+        if not isinstance(gpu, dict):
+            continue
+        temp = gpu.get("temperature_c")
+        if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp >= hot_c:
+            continue
+        count += 1
+    return count
+
+
 def is_reserved(row: dict) -> bool:
     if row.get("backend") == "llama_server":   # a CPU/RAM llama-server on Raider is not Raider's reserved GPU
         return bool(row.get("reserved_heavy"))
@@ -531,7 +544,11 @@ def plan(rows: list, *, model: Optional[str], primary: Optional[str], tier: str,
         if reserved and not hermes and cap > 0:
             eff = max(0, cap - k["self_reserve"])
         if k.get("heavy_one_gb") and size_gb and size_gb > k["heavy_one_gb"] and url not in members_of and eff > 1:
-            eff = 1
+            # A heavy model gets at most one stream per usable GPU. Vulcan's two
+            # cards can therefore serve two heavy requests, while a single-card
+            # host is capped at one instead of using a static front-wide slot count.
+            gpu_ceiling = usable_gpu_count(r, k["hot_c"]) or 1
+            eff = min(eff, gpu_ceiling)
         inflight = counts.get(url, 0)
         temp = r.get("temp")
         full = cap > 0 and inflight >= eff

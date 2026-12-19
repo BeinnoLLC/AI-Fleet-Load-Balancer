@@ -138,10 +138,12 @@ def register(app, db_path, refuse, audit, overview, body, bad_json, read_refuse=
                 continue
             installed = card.get("installed_models")
             rec = recommend(host, card, installed)
+            installed_refs = sorted(measured_models(installed), key=str.casefold)
             result.append({"host": host, "gpu": gpu, "gpu_name": card.get("gpu_name"),
                            "vram_total_mb": card.get("vram_total_mb"), "band": rec["band"],
                            "current": defaults.get((host, gpu), []), "recommended": rec,
-                           "options": fitting_options(card, installed), "last_change": last_change(db_path, host, gpu)})
+                           "options": fitting_options(card, installed), "installed": installed_refs,
+                           "last_change": last_change(db_path, host, gpu)})
         return result
 
     async def target(data):
@@ -169,9 +171,14 @@ def register(app, db_path, refuse, audit, overview, body, bad_json, read_refuse=
             if card is None:
                 return bad_json("host/GPU not found", 409)
             models = data.get("models")
-            if not isinstance(models, list) or len(models) > 2 or any(not isinstance(m, str) or m not in card["options"] for m in models):
-                raise ValueError("models must be fitting installed non-cloud options (maximum two)")
-            saved = set_defaults(db_path, card["host"], card["gpu"], models)
+            installed = set(card.get("installed") or [])
+            allowed = set(card.get("options") or [])
+            if not isinstance(models, list) or len(models) > 2 or any(not isinstance(m, str) or m not in installed for m in models):
+                raise ValueError("models must be installed non-cloud options (maximum two)")
+            if any(m not in allowed for m in models) and data.get("force") is not True:
+                raise ValueError("model does not fully fit this GPU; set force=true for an operator override")
+            source = "manual" if all(m in allowed for m in models) else "manual-override"
+            saved = set_defaults(db_path, card["host"], card["gpu"], models, source)
         except ValueError as exc:
             return bad_json(str(exc))
         audit(request, f"GPU defaults set {card['host']}:{card['gpu']}")
