@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS nas_job_logs(
 CREATE INDEX IF NOT EXISTS nas_job_logs_job_id_id ON nas_job_logs(job_id, id);
 """
 TRANSITIONS = {"queued": {"running", "failed"}, "running": {"done", "failed"}, "done": set(), "failed": set()}
+ACTIVE_STATES = ("queued", "running")
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}(?::g(?:0|[1-9][0-9]{0,2}))?$")
 IP_RE = re.compile(r"^(?:[0-9]{1,3}\.){3}[0-9]{1,3}(?::g[0-9]+)?$")
 
@@ -83,6 +84,12 @@ def validate_target(target, known_targets):
     return meta
 
 
+class ActiveJobExists(RuntimeError):
+    def __init__(self, job):
+        super().__init__(f"active {job.get('kind') or 'job'} already exists")
+        self.job = job
+
+
 class Jobs:
     def __init__(self, db, events=None, runner=None):
         self.db, self.events, self.runner = str(db), events, runner
@@ -100,6 +107,7 @@ class Jobs:
         clean = scrub_text(line, limit=2000)
         with _connect(self.db) as c:
             c.execute("INSERT INTO nas_job_logs(job_id, ts, line) VALUES(?,?,?)", (jid, now, clean))
+            c.execute("UPDATE nas_jobs SET updated_at=? WHERE id=?", (now, jid))
         return {"job_id": jid, "ts": now, "line": clean}
 
     def get_logs(self, jid, limit=50):
@@ -113,6 +121,48 @@ class Jobs:
         out = [{"ts": float(r["ts"]), "line": r["line"]} for r in rows]
         out.reverse()
         return out
+
+    def active(self, kind=None):
+        """Return queued/running jobs, newest first."""
+        with self.lock:
+            with _connect(self.db) as c:
+                if kind is None:
+                    rows = c.execute(
+                        "SELECT * FROM nas_jobs WHERE state IN ('queued','running') ORDER BY created_at DESC"
+                    ).fetchall()
+                else:
+                    rows = c.execute(
+                        "SELECT * FROM nas_jobs WHERE state IN ('queued','running') AND kind=? ORDER BY created_at DESC",
+                        (kind,),
+                    ).fetchall()
+            return [_view(r, log_tail=self.get_logs(r["id"], limit=10)) for r in rows]
+
+    def create_unique(self, kind, target=None, models=None, runner=None):
+        """Create a job unless the same kind is already queued/running."""
+        with self.lock:
+            active = self.active(kind)
+            if active:
+                raise ActiveJobExists(active[0])
+            return self.create(kind, target, models, runner)
+
+    def fail_interrupted(self, reason="service restarted before the job reached a terminal state"):
+        """Fail old active rows once their owning server process has gone away."""
+        changed = []
+        with self.lock:
+            rows = self.active()
+            for job in rows:
+                now = time.time()
+                clean = scrub_text(reason)
+                with _connect(self.db) as c:
+                    c.execute(
+                        "UPDATE nas_jobs SET state='failed', error=?, updated_at=? WHERE id=? AND state IN ('queued','running')",
+                        (clean, now, job["id"]),
+                    )
+                updated = self.get(job["id"])
+                self._log(updated, clean)
+                self.append_log(job["id"], f"failed: {clean}")
+                changed.append(job["id"])
+        return changed
 
     def create(self, kind, target=None, models=None, runner=None):
         now, jid = time.time(), uuid.uuid4().hex
