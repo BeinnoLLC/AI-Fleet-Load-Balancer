@@ -218,3 +218,36 @@ def test_slot_hold_estimate_and_num_parallel_report(monkeypatch, tmp_path):
     assert mon.oldest_booking_age("http://a") >= 0
     mon.end_request("http://a", tok)
     assert mon.hold_estimate("http://a") < 5 and mon.hold_estimate("http://b", 30.0) == 30.0
+def test_dynamic_capacity_uses_live_gpu_pressure_and_reported_ceiling(monkeypatch):
+    monkeypatch.setenv("FLEET_DYNAMIC_CONCURRENCY", "1")
+
+    class G:
+        state = {"sonic": {"url": "http://sonic:11435", "reachable": True,
+                           "gpus": [{"memory_total_mb": 24576, "memory_used_mb": 4096,
+                                     "utilization_pct": 20, "temperature_c": 55},
+                                    {"memory_total_mb": 24576, "memory_used_mb": 4096,
+                                     "utilization_pct": 25, "temperature_c": 60}],
+                           "num_parallel": 3}}
+
+        def host_cfg(self, url):
+            return {"slots": 1, "capacity_mode": "auto"}
+
+    slots, source = ollama_front._target_cap_info(G(), "http://sonic:11435")
+    assert (slots, source) == (3, "dynamic GPU capacity")
+    G.state["sonic"]["gpus"][0]["temperature_c"] = 90
+    slots, source = ollama_front._target_cap_info(G(), "http://sonic:11435")
+    assert (slots, source) == (3, "dynamic GPU capacity")  # the cool GPU keeps its parallel capacity
+    G.state["sonic"]["gpus"][1]["temperature_c"] = 91
+    assert ollama_front._target_cap_info(G(), "http://sonic:11435") == (0, "dynamic GPU capacity")
+    fixed = G()
+    fixed.host_cfg = lambda url: {"slots": 1, "capacity_mode": "fixed"}
+    assert ollama_front._target_cap_info(fixed, "http://sonic:11435") == (1, "fleet_hosts fixed slots")
+
+
+def test_heavy_model_can_use_one_slot_per_usable_gpu():
+    rows = [host("vulcan", 11444, "RTX 3090", 24, 6,
+                 gpus=[{"memory_total_mb": 24576, "memory_used_mb": 2048, "temperature_c": 50},
+                       {"memory_total_mb": 24576, "memory_used_mb": 2048, "temperature_c": 50}])]
+    p = fa.plan(rows, model=GLM, primary=None, tier="heavy", size_gb=19.0, counts={}, loaded=set(),
+                excluded={}, remaining_s=20.0, hermes=False, k={**K, "heavy_one_gb": 12.0})
+    assert p.choices and p.choices[0][1] == 2

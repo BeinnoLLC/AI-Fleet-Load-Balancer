@@ -316,6 +316,9 @@ def validate_host_set(vals) -> dict:
         elif k == "slots":
             if isinstance(v, bool) or not isinstance(v, int) or not 1 <= v <= 32:
                 raise ValueError("slots must be an integer 1..32")
+        elif k == "capacity_mode":
+            if v not in ("auto", "fixed"):
+                raise ValueError("capacity_mode must be auto or fixed")
         elif k == "max_model_gb":
             if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 < v <= 200):
                 raise ValueError("max_model_gb must be a number of GB (0..200] or null")
@@ -606,7 +609,7 @@ def register(app, state: dict, events=None, fleet_state_fn=None, matrix_fn=None,
         except Exception as e:  # noqa: BLE001
             fh, fherr = None, [f"unreadable: {type(e).__name__}"]
         out.append(entry("fleet_hosts", "Hosts (fleet_hosts.json)", "Hosts", fleet_hosts_path(),
-                         "Per host: route (take traffic), slots, max_model_gb (placement limit), mode, user_yield. Tokens and ssh "
+                         "Per host: route (take traffic), slots, capacity_mode (auto/fixed), max_model_gb (placement limit), mode, user_yield. Tokens and ssh "
                          "targets are kept and never shown. route / slots / max_model_gb apply on the next poll; mode and user_yield need a front restart.",
                          fh, writable=True, warnings=fherr, needs_restart=False,
                          schema={"write": {"name": "host", "set": {k: "..." for k in HOST_EDIT_KEYS}}, "user_yield": list(YIELD_EDIT_KEYS)}))

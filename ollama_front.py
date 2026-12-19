@@ -281,32 +281,104 @@ def _proxy_cap() -> int:
     return cap
 
 
+def _dynamic_gpu_capacity(entry: dict) -> int:
+    """Safe parallel ceiling from live GPU headroom, pressure and health.
+
+    This is a ceiling, not a promise: model fit and heavy-model admission are
+    applied per request later. A daemon-reported OLLAMA_NUM_PARALLEL always
+    caps the result because the fleet must not queue work Ollama itself will
+    serialise.
+    """
+    if not isinstance(entry, dict):
+        return 0
+    if entry.get("reachable") is False or entry.get("leased"):
+        return 0
+    circuit = str(entry.get("circuit") or "").lower()
+    if circuit and circuit != "closed":
+        return 0
+    gpus = [g for g in (entry.get("gpus") or []) if isinstance(g, dict)]
+    if not gpus:
+        return 0
+    loaded = entry.get("loaded_models") or entry.get("loaded") or []
+    slots = 0
+    for g in gpus:
+        total = g.get("memory_total_mb", g.get("vram_total_mb"))
+        used = g.get("memory_used_mb", g.get("vram_used_mb"))
+        temp = g.get("temperature_c")
+        util = g.get("utilization_pct")
+        if not isinstance(total, (int, float)) or isinstance(total, bool) or total <= 0:
+            continue
+        if isinstance(temp, (int, float)) and not isinstance(temp, bool) and temp >= 83:
+            continue
+        free = total - used if isinstance(used, (int, float)) and not isinstance(used, bool) else total
+        pressure = util if isinstance(util, (int, float)) and not isinstance(util, bool) else 0
+        # One live request per pressured GPU; expand only when the card has room
+        # and is not already saturated. A resident model still gets one slot even
+        # when its weights make the reported free memory look small.
+        per_gpu = 1 if loaded or free >= 1024 or pressure < 85 else 0
+        if per_gpu and pressure <= 60 and free >= 4096:
+            per_gpu = 2
+        if per_gpu and pressure <= 35 and free >= 10240:
+            per_gpu = 3
+        if per_gpu and isinstance(temp, (int, float)) and temp > 75:
+            per_gpu = max(1, per_gpu - 1)
+        slots += per_gpu
+    reported = entry.get("num_parallel")
+    if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+        slots = min(slots, reported)
+    return max(0, slots)
+
+
 def _target_cap_info(gpu, queue_target) -> tuple:
-    """(slots, source) for one upstream: fleet_hosts.json "slots", else the daemon's reported
-    OLLAMA_NUM_PARALLEL (peer /gpu/status or push heartbeat), else this host's VRAM default."""
+    """(slots, source) for one upstream.
+
+    Explicit ``capacity_mode=fixed`` keeps an operator's fleet_hosts slot value.
+    Otherwise live GPU health/headroom wins; a daemon-reported
+    OLLAMA_NUM_PARALLEL caps that value. Hosts with no live GPU detail retain the
+    legacy slots -> reported -> conservative-default order.
+    """
     url = str(queue_target or "").rstrip("/")
+    cfg = {}
     try:
-        v = int((gpu.host_cfg(queue_target) or {}).get("slots") or 0)
-        if v > 0:
-            return v, "fleet_hosts slots"
+        cfg = gpu.host_cfg(queue_target) or {}
     except Exception:
         pass
+    try:
+        fixed = int(cfg.get("slots") or 0)
+    except (TypeError, ValueError):
+        fixed = 0
+    mode = str(cfg.get("capacity_mode") or "").lower()
+    if fixed > 0 and mode != "auto":
+        return fixed, "fleet_hosts fixed slots" if mode == "fixed" else "fleet_hosts slots"
     is_self = url == str(UPSTREAM).rstrip("/")
     known = False
+    entry = None
     try:
-        for entry in list((getattr(gpu, "state", None) or {}).values()):
-            if (entry.get("url") or "").rstrip("/") == url:
-                known = True
-                is_self = is_self or bool(entry.get("is_self"))
-                np_ = entry.get("num_parallel")
-                if isinstance(np_, int) and not isinstance(np_, bool) and np_ > 0:
-                    return np_, "reported OLLAMA_NUM_PARALLEL"
+        for candidate in list((getattr(gpu, "state", None) or {}).values()):
+            if (candidate.get("url") or "").rstrip("/") == url:
+                known, entry = True, candidate
+                is_self = is_self or bool(candidate.get("is_self"))
+                break
     except Exception:
         pass
+    if entry is not None and mode == "auto" and os.environ.get("FLEET_DYNAMIC_CONCURRENCY", "1") != "0":
+        dynamic = _dynamic_gpu_capacity(entry)
+        measurable_gpus = any(
+            isinstance(g.get("memory_total_mb", g.get("vram_total_mb")), (int, float))
+            and not isinstance(g.get("memory_total_mb", g.get("vram_total_mb")), bool)
+            and g.get("memory_total_mb", g.get("vram_total_mb")) > 0
+            for g in entry.get("gpus") or [] if isinstance(g, dict)
+        )
+        if dynamic > 0 or measurable_gpus:
+            return dynamic, "dynamic GPU capacity"
+    # Preserve the legacy slots -> reported order for hosts whose live frame has
+    # no per-GPU detail. Dynamic capacity takes over as soon as telemetry arrives.
+    if fixed > 0:
+        return fixed, "fleet_hosts slots"
+    reported = (entry or {}).get("num_parallel")
+    if isinstance(reported, int) and not isinstance(reported, bool) and reported > 0:
+        return reported, "reported OLLAMA_NUM_PARALLEL"
     if known and not is_self:
-        # A remote host that declares neither fleet_hosts "slots" nor its daemon's
-        # OLLAMA_NUM_PARALLEL must not inherit THIS host's VRAM-sized default
-        # (the 4090 hub's 4 slots on a small peer queued work inside its daemon).
         try:
             v = int(os.environ.get("FLEET_REMOTE_DEFAULT_SLOTS", "1"))
         except ValueError:

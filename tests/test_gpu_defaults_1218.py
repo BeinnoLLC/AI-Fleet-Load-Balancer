@@ -166,3 +166,14 @@ def test_preload_plans_cumulative_fit_without_reclaiming_pins(tmp_path):
         assert engine.expected_preloads([{**device, "vram_used_mb": 3800}]) == []
     finally:
         engine.close()
+def test_explicit_nonfitting_default_requires_force(api):
+    client, db, _ = api
+    headers = {"x-lan": "yes"}
+    root = "/gpu/settings/gpu-defaults"
+    payload = {"host": "sonic", "gpu": 1, "models": ["giant"]}
+    assert client.post(root + "/set", headers=headers, json=payload).status_code == 400
+    forced = {**payload, "force": True}
+    response = client.post(root + "/set", headers=headers, json=forced)
+    assert response.status_code == 200, response.text
+    assert response.json()["models"] == ["giant"]
+    assert defaults.last_change(db, "sonic", 1)["source"] == "manual-override"
